@@ -1,0 +1,67 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+    Registers (or removes) a scheduled task that runs tools\Update-PlanReading.ps1 on a fixed interval.
+.DESCRIPTION
+    The task runs as the current user, only while that user is logged on (it needs the Claude Code login).
+    No admin rights are needed. Each run is skipped unless Claude Code was used since the last run.
+    If the task exists already, it is replaced.
+.PARAMETER EveryMinutes
+    Interval between runs. Default: 60.
+.PARAMETER Unregister
+    Removes the task.
+.PARAMETER Start
+    Runs the task at once after it is registered.
+.PARAMETER TaskName
+    Name of the task. Default: 'Coding Buddy Dashboard - plan reading'.
+.EXAMPLE
+    pwsh -File .\tools\Register-PlanReadingTask.ps1 -Start
+.EXAMPLE
+    pwsh -File .\tools\Register-PlanReadingTask.ps1 -Unregister
+#>
+[CmdletBinding()]
+param(
+    [ValidateRange(15, 1440)][int]$EveryMinutes = 60,
+    [switch]$Unregister,
+    [switch]$Start,
+    [string]$TaskName = 'Coding Buddy Dashboard - plan reading'
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$script = Join-Path $root 'tools\Update-PlanReading.ps1'
+
+$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($Unregister) {
+    if (-not $existing) { Write-Host "No task named '$TaskName'."; return }
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    Write-Host "Removed the task '$TaskName'."
+    return
+}
+
+if (-not (Test-Path -LiteralPath $script)) { throw "Update-PlanReading.ps1 not found in $root\tools." }
+if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { Write-Warning 'The claude CLI is not on PATH. The task will find no new readings until it is.' }
+$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+if ($existing) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+}
+
+# conhost --headless gives pwsh a console with no window, so nothing flashes or takes focus.
+$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+$action = New-ScheduledTaskAction -Execute $conhost -WorkingDirectory $root `
+    -Argument "--headless `"$pwsh`" -NoProfile -WindowStyle Hidden -File `"$script`""
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes)
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -StartWhenAvailable
+$principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+    -Description 'Gets a fresh Claude plan reading for the local dashboard when Claude Code was used since the last run.' | Out-Null
+Write-Host "Registered the task '$TaskName'. It runs every $EveryMinutes minutes while you are logged on."
+
+if ($Start) {
+    Start-ScheduledTask -TaskName $TaskName
+    Write-Host 'Started the task.'
+}

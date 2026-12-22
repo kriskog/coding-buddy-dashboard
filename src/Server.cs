@@ -1,0 +1,269 @@
+// Server: loopback HTTP server for the dashboard UI and JSON API.
+// - Accepts only loopback clients with a localhost Host header (DNS-rebinding defence).
+// - /api/* needs a per-install secret token (X-Dash-Token header), so other local users
+//   and processes on a shared machine cannot read transcript data.
+// - Strict Content-Security-Policy: the page cannot load or send anything off-host.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+
+namespace CcDash
+{
+    public sealed class Server
+    {
+        readonly Store _store;
+        readonly Analytics _an;
+        readonly Config _cfg;
+        readonly object _gate = new object();
+        readonly string _token;
+        HttpListener _listener;
+        DateTime _lastScan = DateTime.MinValue;
+        volatile bool _stopping;
+
+
+        static readonly Dictionary<string, (string file, string type)> Static = new Dictionary<string, (string, string)>
+        {
+            ["/"] = ("index.html", "text/html; charset=utf-8"),
+            ["/index.html"] = ("index.html", "text/html; charset=utf-8"),
+            ["/app.js"] = ("app.js", "text/javascript; charset=utf-8"),
+            ["/style.css"] = ("style.css", "text/css; charset=utf-8"),
+            ["/favicon.svg"] = ("favicon.svg", "image/svg+xml"),
+            // Bookmarks and pinned tiles often look for an ICO or a large PNG (tools/Build-Icons.ps1).
+            ["/favicon.ico"] = ("favicon.ico", "image/x-icon"),
+            ["/icon-192.png"] = ("icon-192.png", "image/png"),
+        };
+
+        const string Csp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+                           "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+        const string ResetPath = "/api/plan-reset";
+
+        static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
+
+        public Server(Store store, Analytics an)
+        {
+            _store = store; _an = an; _cfg = store.Cfg;
+            _token = LoadOrCreateToken(Path.Combine(_cfg.DataDir, "token"));
+        }
+
+        /// <summary>The URL to open: carries the token in the fragment, which never goes to a server.</summary>
+        public string Url => $"http://localhost:{_cfg.Port}/#t={_token}";
+        public string BaseUrl => $"http://localhost:{_cfg.Port}/";
+
+        static string LoadOrCreateToken(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var t = File.ReadAllText(path).Trim();
+                    if (t.Length >= 32) return t;
+                }
+            }
+            catch (Exception) { }
+            var bytes = RandomNumberGenerator.GetBytes(32);
+            var tok = Convert.ToHexString(bytes).ToLowerInvariant();
+            try { File.WriteAllText(path, tok); } catch (Exception) { }
+            return tok;
+        }
+
+        /// <summary>Binds the port. Call before opening the browser, so the first request does not fail.</summary>
+        public void Start()
+        {
+            if (_listener != null) return;
+            _listener = new HttpListener();
+            _listener.Prefixes.Add(BaseUrl);
+            _listener.Start();
+        }
+
+        public void Run()
+        {
+            Start();
+            Console.CancelKeyPress += (s, e) => { e.Cancel = true; Stop(); };
+            Console.WriteLine($"Dashboard on {BaseUrl}  (Ctrl+C to stop)");
+            // Not the sign-in link: the output can end up in a log or an agent's transcript, and the link holds the token.
+            Console.WriteLine("To sign in a browser, run tools\\Open-Dashboard.ps1.");
+            // Keep the store current when no page is open, so transcripts that Claude Code
+            // deletes later (cleanupPeriodDays, deleted sessions) are already counted.
+            if (_cfg.BackgroundScanMinutes > 0)
+            {
+                var period = TimeSpan.FromMinutes(_cfg.BackgroundScanMinutes);
+                _bgTimer = new Timer(_ => BackgroundScan(), null, period, period);
+            }
+            int errors = 0;
+            while (!_stopping)
+            {
+                HttpListenerContext ctx;
+                try { ctx = _listener.GetContext(); errors = 0; }
+                catch (Exception)
+                {
+                    if (_stopping || !_listener.IsListening) break;
+                    // Back off on repeated failures instead of spinning a core.
+                    Thread.Sleep(Math.Min(2000, 50 * (1 << Math.Min(++errors, 6))));
+                    continue;
+                }
+                ThreadPool.QueueUserWorkItem(_ => SafeHandle(ctx));
+            }
+            try { _listener.Close(); } catch { }
+        }
+
+        public void Stop()
+        {
+            _stopping = true;
+            try { _bgTimer?.Dispose(); } catch { }
+            try { _listener?.Stop(); } catch { }
+        }
+
+        Timer _bgTimer;
+
+        /// <summary>One background ingest pass. Skips when a request holds the store lock (it scans anyway). Returns true when it scanned.</summary>
+        public bool BackgroundScan()
+        {
+            if (_stopping || !Monitor.TryEnter(_gate)) return false;
+            try { ScanIfDue(); _an.LearnFromReading(); return true; }
+            catch (Exception) { return false; /* next pass retries */ }
+            finally { Monitor.Exit(_gate); }
+        }
+
+        void SafeHandle(HttpListenerContext ctx)
+        {
+            try { Handle(ctx); }
+            catch (Exception ex)
+            {
+                // Details to the console only: exception text can hold paths, and callers may be unauthenticated.
+                try { Console.Error.WriteLine($"[{DateTime.Now:HH:mm:ss}] {ctx.Request.Url?.AbsolutePath}: {ex.GetType().Name}: {ex.Message}"); } catch { }
+                try { Send(ctx, 500, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"internal error\"}")); } catch { }
+            }
+        }
+
+        void ScanIfDue()
+        {
+            if ((DateTime.UtcNow - _lastScan).TotalSeconds < 2.5) return;
+            _store.Scan();
+            _lastScan = DateTime.UtcNow;
+        }
+
+        static bool HostOk(HttpListenerRequest req, int port)
+        {
+            // http.sys only routes Host "localhost:<port>" to this prefix; check anyway.
+            var host = (req.Headers["Host"] ?? "").ToLowerInvariant();
+            return host == $"localhost:{port}";
+        }
+
+        /// <summary>The token comes in a header, not a cookie: browsers send cookies to every localhost port.</summary>
+        bool TokenOk(HttpListenerRequest req)
+        {
+            var v = req.Headers["X-Dash-Token"];
+            if (string.IsNullOrEmpty(v)) return false;
+            var a = Encoding.ASCII.GetBytes(v);
+            var b = Encoding.ASCII.GetBytes(_token);
+            return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+        }
+
+        void Handle(HttpListenerContext ctx)
+        {
+            var req = ctx.Request;
+            if (!IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !HostOk(req, _cfg.Port)) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
+            var path = req.Url.AbsolutePath;
+            // Read-only, except the one route that records a plan limit reset: POST only, so a link or an image cannot do it.
+            bool write = path == ResetPath;
+            if (req.HttpMethod != (write ? "POST" : "GET")) { Send(ctx, 405, "text/plain", Encoding.UTF8.GetBytes("Method not allowed")); return; }
+
+            var q = req.QueryString;
+
+            // Sign-in: the page reads the token from #t=<token> (or ?t=<token>) and keeps it in localStorage.
+            if (Static.TryGetValue(path, out var st))
+            {
+                var file = Path.Combine(_cfg.WwwDir, st.file);
+                if (!File.Exists(file)) { Send(ctx, 404, "text/plain", Encoding.UTF8.GetBytes("Not found")); return; }
+                Send(ctx, 200, st.type, File.ReadAllBytes(file), CacheControlFor(path));
+                return;
+            }
+
+            if (!path.StartsWith("/api/")) { Send(ctx, 404, "text/plain", Encoding.UTF8.GetBytes("Not found")); return; }
+            if (!TokenOk(req))
+            {
+                Send(ctx, 401, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"unauthorized\",\"message\":\"Run tools\\\\Open-Dashboard.ps1 to sign in.\"}"));
+                return;
+            }
+
+            byte[] body;
+            if (path == "/api/diff")
+            {
+                // Resolve the cwd under the lock, run git outside it so slow repos never block other requests.
+                string cwd;
+                lock (_gate) { cwd = _an.SessionCwd(q["sid"]); }
+                body = JsonSerializer.SerializeToUtf8Bytes(_an.DiffForCwd(cwd), JsonOpts);
+                Send(ctx, 200, "application/json; charset=utf-8", body);
+                return;
+            }
+
+            lock (_gate)
+            {
+                ScanIfDue();
+                object result;
+                switch (path)
+                {
+                    case "/api/live": result = _an.Live((q["pins"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)); break;
+                    case "/api/feed": result = _an.Feed(); break;
+                    case "/api/session":
+                        result = _an.Session(q["sid"]);
+                        if (result == null) { Send(ctx, 404, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"unknown session\"}")); return; }
+                        break;
+                    case "/api/projects": result = _an.Projects(L(q["from"]), L(q["to"]) > 0 ? L(q["to"]) : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); break;
+                    case "/api/report":
+                        var projects = (q["projects"] ?? "").Split('|', StringSplitOptions.RemoveEmptyEntries).ToHashSet();
+                        result = _an.Report(L(q["from"]), L(q["to"]), L(q["split"]), projects, q["scope"]);
+                        break;
+                    case ResetPath:
+                        // ?at=<unix ms> records a reset at that time; with &remove=1 it removes that one.
+                        if (!_an.ChangePlanReset(L(q["at"]), q["remove"] == "1"))
+                        {
+                            Send(ctx, 400, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"bad reset time\"}"));
+                            return;
+                        }
+                        result = new { ok = true, resets = _an.PlanResets() };
+                        break;
+                    case "/api/config":
+                        result = new
+                        {
+                            port = _cfg.Port, weeklyResetAnchorUtc = _cfg.WeeklyResetAnchorUtc, fiveHourBudgetUsd = _cfg.FiveHourBudgetUsd,
+                            weeklyBudgetUsd = _cfg.WeeklyBudgetUsd, fableWeight = _cfg.FableWeight, feedShowText = _cfg.FeedShowText, heatThresholds = _cfg.HeatThresholds,
+                            activeGapMinutes = _cfg.ActiveGapMinutes
+                        };
+                        break;
+                    default: Send(ctx, 404, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"not found\"}")); return;
+                }
+                body = JsonSerializer.SerializeToUtf8Bytes(result, JsonOpts);
+            }
+            Send(ctx, 200, "application/json; charset=utf-8", body);
+        }
+
+        static long L(string s) => long.TryParse(s, out var n) ? n : 0;
+
+        /// <summary>Icons may be cached, so browsers can keep them for bookmarks. Everything else is no-store.</summary>
+        public static string CacheControlFor(string path) =>
+            path == "/favicon.ico" || path == "/favicon.svg" || path == "/icon-192.png" ? "max-age=86400" : "no-store";
+
+        static void Send(HttpListenerContext ctx, int code, string type, byte[] body, string cacheControl = "no-store")
+        {
+            var res = ctx.Response;
+            res.StatusCode = code;
+            res.ContentType = type;
+            res.Headers["Content-Security-Policy"] = Csp;
+            res.Headers["X-Content-Type-Options"] = "nosniff";
+            res.Headers["Referrer-Policy"] = "no-referrer";
+            res.Headers["Cache-Control"] = cacheControl;
+            res.Headers["Cross-Origin-Resource-Policy"] = "same-origin";
+            res.ContentLength64 = body.Length;
+            res.OutputStream.Write(body, 0, body.Length);
+            res.OutputStream.Close();
+        }
+    }
+}

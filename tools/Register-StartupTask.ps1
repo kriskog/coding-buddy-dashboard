@@ -1,0 +1,105 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+    Registers (or removes) a scheduled task that starts the dashboard hidden at logon.
+.DESCRIPTION
+    The task runs as the current user with limited rights, so no admin rights are needed.
+    It starts Start-Dashboard.ps1 -NoBrowser 30 seconds after logon and has no time limit.
+    If the task exists already, it is replaced.
+.PARAMETER Unregister
+    Stops the dashboard and removes the task.
+.PARAMETER Start
+    Starts the task at once after it is registered. A dashboard that runs already is stopped first.
+.PARAMETER Stop
+    Stops the running dashboard. Changes nothing else.
+.PARAMETER Restart
+    Stops the running dashboard and starts the task again (for example after git pull or a config change).
+.PARAMETER TaskName
+    Name of the task. Default: 'Coding Buddy Dashboard'.
+.PARAMETER DashboardScript
+    The Start-Dashboard.ps1 whose processes -Stop and -Restart stop. Default: the one in this folder. For tests.
+.EXAMPLE
+    pwsh -File .\tools\Register-StartupTask.ps1 -Start
+.EXAMPLE
+    pwsh -File .\tools\Register-StartupTask.ps1 -Restart
+.EXAMPLE
+    pwsh -File .\tools\Register-StartupTask.ps1 -Unregister
+#>
+[CmdletBinding()]
+param(
+    [switch]$Unregister,
+    [switch]$Start,
+    [switch]$Stop,
+    [switch]$Restart,
+    [string]$TaskName = 'Coding Buddy Dashboard',
+    [string]$DashboardScript
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$script = if ($DashboardScript) { [IO.Path]::GetFullPath($DashboardScript) } else { Join-Path $root 'Start-Dashboard.ps1' }
+
+# Stop-ScheduledTask is not enough: the task runs conhost --headless, and the pwsh it starts survives the stop.
+# A new start then exits at once, because the old one still holds the instance lock. So stop that pwsh itself:
+# a pwsh, powershell or conhost process that runs this folder's Start-Dashboard.ps1 with -File. A command that only
+# mentions the path (a search, an editor) does not match. Returns how many were stopped.
+function Stop-Dashboard {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $runs = '-File\s+"?' + [regex]::Escape($script) + '"?(\s|$)'
+    $procs = @(Get-CimInstance Win32_Process -Property ProcessId, Name, CommandLine |
+            Where-Object {
+                $_.ProcessId -ne $PID -and $_.CommandLine -and $_.Name -in 'pwsh.exe', 'powershell.exe', 'conhost.exe' -and
+                [regex]::IsMatch($_.CommandLine, $runs, 'IgnoreCase')
+            })
+    foreach ($p in $procs) {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        # The instance lock is free only when the process is gone.
+        Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue   # already gone: nothing to wait for
+    }
+    return $procs.Count
+}
+
+$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($Stop -or $Restart) {
+    $n = Stop-Dashboard
+    Write-Host ($(if ($n) { "Stopped the dashboard ($n process(es))." } else { 'The dashboard was not running.' }))
+    if ($Restart) {
+        if (-not $existing) { throw "No task named '$TaskName'. Register it first: pwsh -File .\tools\Register-StartupTask.ps1 -Start" }
+        Start-ScheduledTask -TaskName $TaskName
+        Write-Host 'Started the task.'
+    }
+    return
+}
+if ($Unregister) {
+    [void](Stop-Dashboard)
+    if (-not $existing) { Write-Host "No task named '$TaskName'."; return }
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    Write-Host "Stopped the dashboard and removed the task '$TaskName'."
+    return
+}
+
+if (-not (Test-Path -LiteralPath $script)) { throw "Start-Dashboard.ps1 not found in $root." }
+$pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+if ($Start) { [void](Stop-Dashboard) }   # else the new start would exit on the instance lock
+if ($existing) {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+}
+
+# conhost --headless gives pwsh a console with no window, so nothing flashes or takes focus.
+$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+$action = New-ScheduledTaskAction -Execute $conhost -WorkingDirectory $root `
+    -Argument "--headless `"$pwsh`" -NoProfile -WindowStyle Hidden -File `"$script`" -NoBrowser"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
+$trigger.Delay = 'PT30S'
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+$principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+    -Description 'Starts the local Coding Buddy Dashboard at logon.' | Out-Null
+Write-Host "Registered the task '$TaskName'. It starts the dashboard 30 s after each logon."
+
+if ($Start) {
+    Start-ScheduledTask -TaskName $TaskName
+    Write-Host 'Started the task.'
+}

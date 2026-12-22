@@ -1,0 +1,3189 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+    Test suite for the C# core of the dashboard (src\Core.cs, src\Analytics.cs).
+.DESCRIPTION
+    No Pester dependency. All fixtures are synthetic and built under fresh temp dirs.
+    Run:  pwsh -NoProfile -File tests\Run-Tests.ps1 [-Filter 'report:*']
+    Exit code 1 when any test fails.
+#>
+[CmdletBinding()]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'i', Justification = 'Counter used inside a ForEach-Object block.')]
+param([string]$Filter = '*')
+
+$ErrorActionPreference = 'Stop'
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$PricingPath = Join-Path $RepoRoot 'pricing.json'
+. (Join-Path $RepoRoot 'src\Load-Core.ps1')
+Set-StrictMode -Version 3.0
+
+$script:Results = [Collections.Generic.List[object]]::new()
+$script:TempDirs = [Collections.Generic.List[string]]::new()
+$Utf8 = [Text.UTF8Encoding]::new($false)
+$MS_MIN = 60000L; $MS_HOUR = 3600000L; $MS_DAY = 86400000L
+
+# ---------------------------------------------------------------- harness
+
+function Format-Val($v) { if ($null -eq $v) { '<null>' } elseif ($v -is [string]) { "'$v'" } else { "$v" } }
+function Fail([string]$Message) { throw "ASSERT: $Message" }
+function Assert-True($Cond, [string]$What) { if (-not $Cond) { Fail $What } }
+function Assert-Equal($Actual, $Expected, [string]$What) {
+    if (-not ($Actual -ceq $Expected)) { Fail "$What : expected $(Format-Val $Expected) but got $(Format-Val $Actual)" }
+}
+function Assert-Near([double]$Actual, [double]$Expected, [string]$What, [double]$Tol = 1e-9) {
+    if ([math]::Abs($Actual - $Expected) -gt $Tol) { Fail "$What : expected $Expected but got $Actual" }
+}
+function Assert-SetEqual($Actual, $Expected, [string]$What) {
+    $a = (@($Actual) | ForEach-Object { "$_" } | Sort-Object) -join ','
+    $b = (@($Expected) | ForEach-Object { "$_" } | Sort-Object) -join ','
+    if ($a -cne $b) { Fail "$What : expected [$b] but got [$a]" }
+}
+function Skip-Test([string]$Why) { throw "SKIP: $Why" }
+
+function Test-Case {
+    param([string]$Name, [scriptblock]$Body)
+    if ($Name -notlike $Filter) { return }
+    try {
+        & $Body
+        $script:Results.Add([pscustomobject]@{ Name = $Name; Status = 'PASS' })
+        Write-Host "PASS  $Name" -ForegroundColor Green
+    }
+    catch {
+        $msg = $_.Exception.Message
+        if ($msg -like 'SKIP:*') {
+            $script:Results.Add([pscustomobject]@{ Name = $Name; Status = 'SKIP' })
+            Write-Host "SKIP  $Name ($($msg.Substring(5).Trim()))" -ForegroundColor Yellow
+        }
+        else {
+            $script:Results.Add([pscustomobject]@{ Name = $Name; Status = 'FAIL' })
+            Write-Host "FAIL  $Name" -ForegroundColor Red
+            Write-Host "        $msg" -ForegroundColor Red
+            Write-Host "        at line $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor DarkRed
+        }
+    }
+}
+
+# ---------------------------------------------------------------- fixture helpers
+
+function New-TempDir {
+    $p = Join-Path ([IO.Path]::GetTempPath()) ('ccdash-test-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($p)
+    $script:TempDirs.Add($p)
+    $p
+}
+function Get-NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+function Get-Ms([int]$Y, [int]$Mo, [int]$D, [int]$H = 0, [int]$Mi = 0, [int]$S = 0) {
+    [DateTimeOffset]::new($Y, $Mo, $D, $H, $Mi, $S, [TimeSpan]::Zero).ToUnixTimeMilliseconds()
+}
+function Get-Iso([long]$Ms) {
+    [DateTimeOffset]::FromUnixTimeMilliseconds($Ms).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+function ConvertTo-Plain($Obj) { [CcDash.J]::ToJson($Obj) | ConvertFrom-Json -Depth 30 }
+$T0 = Get-Ms 2026 12 1 10
+
+function ConvertTo-JsonLine($o) { $o | ConvertTo-Json -Compress -Depth 20 }
+
+function New-Usage {
+    param([long]$In = 10, [long]$Cw5 = 60, [long]$Cw1h = 40, [long]$Cr = 1000, [long]$Out = 50, [string]$Speed = 'standard', [switch]$NoSplit)
+    $u = [ordered]@{ input_tokens = $In; cache_creation_input_tokens = ($Cw5 + $Cw1h) }
+    if (-not $NoSplit) { $u['cache_creation'] = [ordered]@{ ephemeral_5m_input_tokens = $Cw5; ephemeral_1h_input_tokens = $Cw1h } }
+    $u['cache_read_input_tokens'] = $Cr
+    $u['output_tokens'] = $Out
+    $u['speed'] = $Speed
+    $u
+}
+function New-ToolUse { param([string]$Id, [string]$Name = 'Bash', $Data = @{ command = 'echo hi' }) @{ type = 'tool_use'; id = $Id; name = $Name; input = $Data } }
+function New-TextBlock([string]$Text) { @{ type = 'text'; text = $Text } }
+
+function New-AssistantLine {
+    param([string]$Sid = 'S1', [string]$Uuid = ([guid]::NewGuid().ToString()), [Parameter(Mandatory)][long]$Ts,
+        [string]$MsgId = ([guid]::NewGuid().ToString('N')), [string]$ReqId, [string]$Model = 'claude-opus-5-5',
+        [object[]]$Content = @(), $Usage = $null, [string]$Cwd = 'C:\work\alpha', [string]$Branch = 'main', [string]$Entry = 'cli', [switch]$Side)
+    if (-not $PSBoundParameters.ContainsKey('Usage')) { $Usage = New-Usage }
+    if (-not $PSBoundParameters.ContainsKey('ReqId')) { $ReqId = 'req_' + $MsgId }
+    $msg = [ordered]@{ id = $MsgId; model = $Model; role = 'assistant'; content = $Content; usage = $Usage }
+    ConvertTo-JsonLine ([ordered]@{
+            type = 'assistant'; sessionId = $Sid; uuid = $Uuid; timestamp = (Get-Iso $Ts); cwd = $Cwd; gitBranch = $Branch
+            entrypoint = $Entry; isSidechain = [bool]$Side; requestId = $ReqId; message = $msg
+        })
+}
+function New-UserLine {
+    param([string]$Sid = 'S1', [string]$Uuid = ([guid]::NewGuid().ToString()), [Parameter(Mandatory)][long]$Ts, $Content = 'hello',
+        $ToolUseResult = $null, [string]$Cwd = 'C:\work\alpha', [string]$Branch = 'main', [string]$Entry = 'cli', [switch]$Side, [switch]$Meta)
+    $o = [ordered]@{ type = 'user'; sessionId = $Sid; uuid = $Uuid; timestamp = (Get-Iso $Ts); cwd = $Cwd; gitBranch = $Branch; entrypoint = $Entry; isSidechain = [bool]$Side }
+    if ($Meta) { $o['isMeta'] = $true }
+    $o['message'] = [ordered]@{ role = 'user'; content = $Content }
+    if ($null -ne $ToolUseResult) { $o['toolUseResult'] = $ToolUseResult }
+    ConvertTo-JsonLine $o
+}
+function New-EditResultLine {
+    param([string]$Sid = 'S1', [string]$Uuid, [long]$Ts, $Result, [string]$Cwd = 'C:\work\alpha', [switch]$Side)
+    New-UserLine -Sid $Sid -Uuid $Uuid -Ts $Ts -Cwd $Cwd -Side:$Side -ToolUseResult $Result -Content @(@{ type = 'tool_result'; tool_use_id = 'toolu_x'; content = 'done' })
+}
+function New-Patch([string[]]$Lines) { @{ oldStart = 1; oldLines = 1; newStart = 1; newLines = 1; lines = $Lines } }
+function New-CompactLine { param([string]$Sid = 'S1', [string]$Uuid = 'u9', [long]$Ts) ConvertTo-JsonLine ([ordered]@{ type = 'system'; subtype = 'compact_boundary'; sessionId = $Sid; uuid = $Uuid; timestamp = (Get-Iso $Ts) }) }
+function New-TitleLine([string]$Sid, [string]$Title) { ConvertTo-JsonLine ([ordered]@{ type = 'custom-title'; customTitle = $Title; sessionId = $Sid }) }
+
+function Add-Lines([string]$Path, [string[]]$Lines) {
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+    [IO.File]::AppendAllText($Path, (($Lines -join "`n") + "`n"), $Utf8)
+}
+function Add-Bytes([string]$Path, [byte[]]$Bytes) {
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
+}
+
+function New-TestEnv {
+    param([string]$Anchor = '', [int]$ActiveGap = 5, [bool]$FeedShowText = $true, $FiveHourBudget = $null, $WeeklyBudget = $null, $FableWeight = $null, [switch]$NoProjectsDir)
+    $root = New-TempDir
+    $claude = Join-Path $root 'claude'
+    $data = Join-Path $root 'data'
+    $proj = Join-Path $claude 'projects\C--work-alpha'
+    if ($NoProjectsDir) { [void][IO.Directory]::CreateDirectory($claude) } else { [void][IO.Directory]::CreateDirectory($proj) }
+    $c = [ordered]@{ claudeDir = $claude; dataDir = $data; pricingPath = $PricingPath; weeklyResetAnchorUtc = $Anchor; activeGapMinutes = $ActiveGap; feedShowText = $FeedShowText }
+    if ($null -ne $FiveHourBudget) { $c['fiveHourBudgetUsd'] = $FiveHourBudget }
+    if ($null -ne $WeeklyBudget) { $c['weeklyBudgetUsd'] = $WeeklyBudget }
+    if ($null -ne $FableWeight) { $c['fableWeight'] = $FableWeight }
+    $cfg = [CcDash.Config]::FromJson(($c | ConvertTo-Json -Compress))
+    [pscustomobject]@{ Root = $root; ClaudeDir = $claude; DataDir = $data; ProjDir = $proj; Cfg = $cfg }
+}
+function Get-Pricing { [CcDash.Pricing]::Load($PricingPath) }
+function New-Store($TestEnv) { [CcDash.Store]::new($TestEnv.Cfg, (Get-Pricing)) }
+function New-LoadedStore($TestEnv) { $s = New-Store $TestEnv; $s.Load(); $s }
+function Get-TranscriptPath($TestEnv, [string]$Sid, [string]$ProjName = 'C--work-alpha') { Join-Path $TestEnv.ClaudeDir "projects\$ProjName\$Sid.jsonl" }
+function Get-SubagentPath($TestEnv, [string]$ParentSid, [string]$Agent = 'agent-x', [string]$ProjName = 'C--work-alpha') { Join-Path $TestEnv.ClaudeDir "projects\$ProjName\$ParentSid\subagents\$Agent.jsonl" }
+function Get-Ev($Store, [string]$K) { @($Store.Events.Values | Where-Object { [string]$_.K -ceq $K }) }
+function Get-StateOffset($TestEnv, [string]$Path) {
+    $st = Get-Content -Raw (Join-Path $TestEnv.DataDir 'state.json') | ConvertFrom-Json
+    foreach ($p in $st.offsets.PSObject.Properties) { if ($p.Name -ieq $Path) { return [long]$p.Value } }
+    return $null
+}
+function New-StepObj {
+    param([string]$Model = 'claude-opus-5-5', [long]$In = 0, [long]$Cw5 = 0, [long]$Cw1h = 0, [long]$Cr = 0, [long]$Out = 0, [switch]$Fast)
+    $s = [CcDash.Step]::new()
+    $s.Model = $Model; $s.In = $In; $s.Cw5 = $Cw5; $s.Cw1h = $Cw1h; $s.Cr = $Cr; $s.Out = $Out; $s.Fast = [bool]$Fast
+    $s
+}
+function Get-DeadPid {
+    $used = [Diagnostics.Process]::GetProcesses().Id
+    $p = 2100000000
+    while ($used -contains $p) { $p++ }
+    $p
+}
+function Write-LiveSession($TestEnv, [string]$FileName, [int]$ProcId, [string]$Sid, [string]$Status, [string]$Name = '', [string]$Cwd = 'C:\work\alpha') {
+    $dir = Join-Path $TestEnv.ClaudeDir 'sessions'
+    [void][IO.Directory]::CreateDirectory($dir)
+    $now = Get-NowMs
+    $o = [ordered]@{ pid = $ProcId; sessionId = $Sid; cwd = $Cwd; name = $Name; status = $Status; kind = 'interactive'; entrypoint = 'cli'; startedAt = $now; updatedAt = $now }
+    [IO.File]::WriteAllText((Join-Path $dir $FileName), ($o | ConvertTo-Json -Compress), $Utf8)
+}
+
+# Standard report-style step: 10000 in, 60000 cw5, 40000 cw1h, 1000000 cr, 50000 out = 1,160,000 raw, 1.86 USD on opus-5-5.
+function New-StdStepLine {
+    param([string]$Sid, [long]$Ts, [string]$MsgId, [object[]]$Tools = @(), [string]$Cwd = 'C:\work\alpha', [string]$Model = 'claude-opus-5-5', [switch]$Side)
+    New-AssistantLine -Sid $Sid -Ts $Ts -MsgId $MsgId -Model $Model -Cwd $Cwd -Side:$Side -Content $Tools `
+        -Usage (New-Usage -In 10000 -Cw5 60000 -Cw1h 40000 -Cr 1000000 -Out 50000)
+}
+function Write-MixedFixture($TestEnv) {
+    $f = Get-TranscriptPath $TestEnv 'S1'
+    Add-Lines $f @(
+        (New-TitleLine S1 'Mixed session'),
+        (New-UserLine -Uuid 'mp1' -Ts $T0 -Content 'please fix it'),
+        (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'mm1' -Content @((New-ToolUse 'mt1' 'Edit' @{ file_path = 'C:\work\alpha\a.txt' }), (New-ToolUse 'mt2' 'mcp__srv__lookup')) -Usage (New-Usage -Out 5)),
+        (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'mm1' -Content @((New-TextBlock 'done')) -Usage (New-Usage -Out 40)),
+        (New-AssistantLine -Ts ($T0 + 5000) -MsgId 'mm2' -Usage (New-Usage -Speed fast -Out 77)),
+        (New-EditResultLine -Uuid 'me1' -Ts ($T0 + 2000) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('-old', '+new', '+new2', ' ctx'))) }),
+        (New-CompactLine -Uuid 'mc1' -Ts ($T0 + 3000))
+    )
+    $sub = Get-SubagentPath $TestEnv 'S1'
+    Add-Lines $sub @(
+        (New-AssistantLine -Sid 'ignored' -Ts ($T0 + 4000) -MsgId 'ms1' -Side -Content @((New-ToolUse 'mt3' 'Read')) -Usage (New-Usage -Out 9))
+    )
+}
+
+# ---------------------------------------------------------------- config, J helpers
+
+Test-Case 'config: defaults when keys are missing' {
+    $c = [CcDash.Config]::FromJson('{}')
+    Assert-Equal $c.Port 8787 'port'
+    Assert-Equal $c.ActiveGapMinutes 5 'gap'
+    Assert-Equal $c.FeedShowText $true 'feedShowText'
+    Assert-Equal $c.ClaudeDir '' 'claudeDir'
+    Assert-Equal $c.FiveHourBudgetUsd $null 'five budget'
+    Assert-Equal ($c.HeatThresholds -join ',') '500,2000,5000' 'heat'
+}
+Test-Case 'config: values are parsed' {
+    $c = [CcDash.Config]::FromJson('{"port":9000,"claudeDir":"C:\\x","dataDir":"D:\\d","pricingPath":"p.json","fiveHourBudgetUsd":12.5,"weeklyBudgetUsd":100,"feedShowText":false,"activeGapMinutes":10,"heatThresholdsOutputPerMin":[1,2,3],"weeklyResetAnchorUtc":"2026-11-02T08:00:00Z"}')
+    Assert-Equal $c.Port 9000 'port'
+    Assert-Equal $c.ClaudeDir 'C:\x' 'claudeDir'
+    Assert-Equal $c.DataDir 'D:\d' 'dataDir'
+    Assert-Equal $c.PricingPath 'p.json' 'pricing'
+    Assert-Near $c.FiveHourBudgetUsd 12.5 'five'
+    Assert-Near $c.WeeklyBudgetUsd 100 'weekly'
+    Assert-Equal $c.FeedShowText $false 'feedShowText'
+    Assert-Equal $c.ActiveGapMinutes 10 'gap'
+    Assert-Equal ($c.HeatThresholds -join ',') '1,2,3' 'heat'
+    Assert-Equal $c.WeeklyResetAnchorUtc '2026-11-02T08:00:00Z' 'anchor'
+}
+Test-Case 'config: explicit nulls keep defaults' {
+    $c = [CcDash.Config]::FromJson('{"fiveHourBudgetUsd":null,"weeklyBudgetUsd":null,"claudeDir":null}')
+    Assert-Equal $c.FiveHourBudgetUsd $null 'five'
+    Assert-Equal $c.ClaudeDir '' 'claudeDir'
+}
+Test-Case 'J: ParseTs and CountLines' {
+    Assert-Equal ([CcDash.J]::ParseTs('2026-12-01T10:00:00.000Z')) $T0 'zulu'
+    Assert-Equal ([CcDash.J]::ParseTs('2026-12-01T11:00:00+01:00')) $T0 'offset'
+    Assert-Equal ([CcDash.J]::ParseTs('2026-12-01T10:00:00')) $T0 'no zone is UTC'
+    Assert-Equal ([CcDash.J]::ParseTs('2026-12-01T10:00:00.250Z')) ($T0 + 250) 'millis'
+    Assert-Equal ([CcDash.J]::ParseTs('garbage')) 0 'garbage'
+    Assert-Equal ([CcDash.J]::ParseTs($null)) 0 'null'
+    Assert-Equal ([CcDash.J]::CountLines("a`nb`nc")) 3 'no trailing nl'
+    Assert-Equal ([CcDash.J]::CountLines("a`nb`n")) 2 'trailing nl'
+    Assert-Equal ([CcDash.J]::CountLines('')) 0 'empty'
+    Assert-Equal ([CcDash.J]::CountLines('x')) 1 'single'
+}
+Test-Case 'Store: ShortTool and ProjectName' {
+    Assert-Equal ([CcDash.Store]::ShortTool('Edit')) 'Edit' 'plain'
+    Assert-Equal ([CcDash.Store]::ShortTool('mcp__srv__do_thing')) 'do_thing' 'mcp'
+    Assert-Equal ([CcDash.Store]::ShortTool('mcp__ccd_session__list_start_targets')) 'list_start_targets' 'mcp underscore server'
+    Assert-Equal ([CcDash.Store]::ShortTool('mcp__x')) 'mcp__x' 'mcp without tool'
+    Assert-Equal ([CcDash.Store]::ShortTool($null)) 'tool' 'null'
+    Assert-Equal ([CcDash.Store]::ShortTool('')) 'tool' 'empty'
+    Assert-Equal ([CcDash.Store]::ProjectName('C:\work\alpha')) 'alpha' 'win path'
+    Assert-Equal ([CcDash.Store]::ProjectName('C:\work\alpha\')) 'alpha' 'trailing backslash'
+    Assert-Equal ([CcDash.Store]::ProjectName('/home/u/proj/')) 'proj' 'posix'
+    Assert-Equal ([CcDash.Store]::ProjectName('C:\')) 'C:' 'drive root'
+    Assert-Equal ([CcDash.Store]::ProjectName('')) '(unknown)' 'empty'
+    Assert-Equal ([CcDash.Store]::ProjectName($null)) '(unknown)' 'null'
+}
+Test-Case 'Store: PromptText (static)' {
+    $cases = @(
+        @{ J = '{"content":"hi there"}'; Exp = 'hi there' },
+        @{ J = '{"content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}'; Exp = 'first' },
+        @{ J = '{"content":[{"type":"text","text":"<system-reminder>x</system-reminder>"},{"type":"text","text":"real"}]}'; Exp = 'real' },
+        @{ J = '{"content":[{"type":"text","text":"hello"},{"type":"tool_result","content":"x"}]}'; Exp = $null },
+        @{ J = '{"content":[{"type":"tool_result","content":"x"}]}'; Exp = $null },
+        @{ J = '{"content":"<command-name>/clear</command-name>"}'; Exp = $null },
+        @{ J = '{"content":"   "}'; Exp = $null },
+        @{ J = '{"content":42}'; Exp = $null },
+        @{ J = '{"role":"user"}'; Exp = $null }
+    )
+    foreach ($c in $cases) {
+        $doc = [System.Text.Json.JsonDocument]::Parse($c.J)
+        $r = [CcDash.Store]::PromptText($doc.RootElement)
+        $doc.Dispose()
+        Assert-Equal $r $c.Exp "PromptText $($c.J)"
+    }
+}
+
+# ---------------------------------------------------------------- 1. ingest
+
+Test-Case 'ingest: dedupe on message.id + requestId keeps the copy with the highest output' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $l1 = New-AssistantLine -Ts $T0 -MsgId 'msg_1' -ReqId 'req_1' -Content @((New-ToolUse 'toolu_1' 'Edit' @{ file_path = 'C:\work\alpha\a.txt' })) -Usage (New-Usage -In 10 -Out 5)
+    $l2 = New-AssistantLine -Ts $T0 -MsgId 'msg_1' -ReqId 'req_1' -Content @((New-TextBlock 'text')) -Usage (New-Usage -In 10 -Out 30)
+    $l3 = New-AssistantLine -Ts $T0 -MsgId 'msg_1' -ReqId 'req_1' -Content @((New-ToolUse 'toolu_2' 'Read')) -Usage (New-Usage -In 11 -Out 50)
+    $m2hi = New-AssistantLine -Ts ($T0 + 1000) -MsgId 'msg_2' -ReqId 'req_2' -Content @((New-ToolUse 'toolu_3' 'Bash'), (New-ToolUse 'toolu_4' 'mcp__srv__lookup')) -Usage (New-Usage -Out 80)
+    $m2lo = New-AssistantLine -Ts ($T0 + 1000) -MsgId 'msg_2' -ReqId 'req_2' -Content @((New-TextBlock 'x')) -Usage (New-Usage -Out 20)
+    $other = New-AssistantLine -Ts ($T0 + 2000) -MsgId 'msg_1' -ReqId 'req_9' -Usage (New-Usage -Out 7)
+    Add-Lines $f @($l1, $l2, $l3, $l1, $m2hi, $m2lo, $other)   # $l1 again = replayed line; msg_2: high copy first
+    $s = New-LoadedStore $e
+    [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 3 'step count'
+    Assert-Equal $s.Steps['msg_1:req_1'].Out 50 'msg_1 out'
+    Assert-Equal $s.Steps['msg_1:req_1'].In 11 'msg_1 In taken from the kept copy'
+    Assert-Equal $s.Steps['msg_2:req_2'].Out 80 'msg_2 out (high copy first)'
+    Assert-Equal $s.Steps['msg_1:req_9'].Out 7 'same message id, other request id'
+    $t = Get-Ev $s 't'
+    Assert-SetEqual ($t | ForEach-Object Key) @('toolu_1', 'toolu_2', 'toolu_3', 'toolu_4') 'tool events per tool_use id'
+    Assert-Equal $s.Events['toolu_1'].File 'Edit' 'tool name'
+    Assert-Equal $s.Events['toolu_4'].File 'lookup' 'mcp short name'
+    Assert-Equal $s.Events['toolu_1'].Sid 'S1' 'tool sid'
+    Assert-Equal $s.Events['toolu_1'].Agent $false 'tool agent'
+}
+Test-Case 'ingest: usage fields, model, fast speed, cache write split' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @(
+        (New-AssistantLine -Ts $T0 -MsgId 'a' -Usage (New-Usage -In 10 -Cw5 60 -Cw1h 40 -Cr 1000 -Out 50)),
+        (New-AssistantLine -Ts ($T0 + 1) -MsgId 'b' -Usage (New-Usage -In 1 -Cw5 100 -Cw1h 0 -Cr 2 -Out 3 -Speed fast -NoSplit) -Model 'claude-opus-4-8')
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $a = $s.Steps['a:req_a']; $b = $s.Steps['b:req_b']
+    Assert-Equal $a.In 10 'a.In'; Assert-Equal $a.Cw5 60 'a.Cw5'; Assert-Equal $a.Cw1h 40 'a.Cw1h'
+    Assert-Equal $a.Cr 1000 'a.Cr'; Assert-Equal $a.Out 50 'a.Out'
+    Assert-Equal $a.Cw 100 'a.Cw'; Assert-Equal $a.Raw 1160 'a.Raw'; Assert-Equal $a.Context 1110 'a.Context'
+    Assert-Equal $a.Model 'claude-opus-5-5' 'model'; Assert-Equal $a.Fast $false 'a.Fast'; Assert-Equal $a.Agent $false 'a.Agent'
+    Assert-Equal $a.Sid 'S1' 'sid'; Assert-Equal $a.Cwd 'C:\work\alpha' 'cwd'; Assert-Equal $a.Ts $T0 'ts'
+    Assert-Equal $b.Fast $true 'b.Fast'
+    Assert-Equal $b.Cw5 100 'no breakdown: whole cache write counts as 5m'
+    Assert-Equal $b.Cw1h 0 'no breakdown: 1h is zero'
+}
+Test-Case 'ingest: <synthetic> model and zero-usage lines are ignored' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @(
+        (New-AssistantLine -Ts $T0 -MsgId 'syn' -Model '<synthetic>' -Usage (New-Usage -In 5 -Out 100)),
+        (New-AssistantLine -Ts $T0 -MsgId 'zero' -Usage (New-Usage -In 0 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0)),
+        (New-AssistantLine -Ts $T0 -MsgId 'nousage' -Usage $null),
+        (New-AssistantLine -Ts $T0 -MsgId 'real' -Usage (New-Usage -Out 1))
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 1 'only the real step'
+    Assert-True $s.Steps.ContainsKey('real:req_real') 'real step present'
+}
+Test-Case 'ingest: prompt detection and exclusions' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $ctr = @{ n = 0 }
+    $mk = { param($Uuid, $Content, [switch]$Meta, [switch]$Side) $ctr.n++; New-UserLine -Uuid $Uuid -Ts ($T0 + $ctr.n * 1000) -Content $Content -Meta:$Meta -Side:$Side }
+    $yes = @{
+        p_str   = 'please fix it'
+        p_arr   = @(@{ type = 'text'; text = 'hello there' })
+        p_arr2  = @(@{ type = 'text'; text = '<system-reminder>x</system-reminder>' }, @{ type = 'text'; text = 'real prompt' })
+        p_ws    = "  `n please with leading whitespace"
+        p_img   = @(@{ type = 'image'; source = @{ type = 'base64'; data = 'AAAA' } }, @{ type = 'text'; text = 'look at this' })
+    }
+    $no = @{
+        n_sr    = '<system-reminder>hook output</system-reminder>'
+        n_srws  = "   `n<system-reminder>hook output</system-reminder>"
+        n_cmd   = '<command-name>/clear</command-name>'
+        n_cmd2  = '<command-message>init</command-message>'
+        n_lc    = '<local-command-stdout>ok</local-command-stdout>'
+        n_cav   = 'Caveat: The messages below were generated by the user while running local commands.'
+        n_int   = '[Request interrupted by user]'
+        n_int2  = @(@{ type = 'text'; text = '[Request interrupted by user for tool use]' })
+        n_tr    = @(@{ type = 'tool_result'; tool_use_id = 'x'; content = 'out' })
+        n_tr2   = @(@{ type = 'text'; text = 'hello' }, @{ type = 'tool_result'; tool_use_id = 'x'; content = 'out' })
+        n_tr3   = @(@{ type = 'tool_result'; tool_use_id = 'x'; content = 'out' }, @{ type = 'text'; text = 'hello' })
+        n_empty = ''
+        n_blank = '   '
+        n_bash  = '<bash-input>ls</bash-input>'
+        n_arrsr = @(@{ type = 'text'; text = '<system-reminder>only</system-reminder>' })
+    }
+    $lines = @()
+    foreach ($k in $yes.Keys) { $lines += (& $mk $k $yes[$k]) }
+    foreach ($k in $no.Keys) { $lines += (& $mk $k $no[$k]) }
+    $lines += (& $mk 'n_meta' 'meta text' -Meta)
+    $lines += (& $mk 'n_side' 'sidechain prompt' -Side)
+    Add-Lines $f $lines
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $got = Get-Ev $s 'p'
+    Assert-SetEqual ($got | ForEach-Object Key) $yes.Keys 'prompt keys'
+    foreach ($p in $got) { Assert-Equal $p.Sid 'S1' 'prompt sid'; Assert-Equal $p.Agent $false 'prompt agent' }
+}
+Test-Case 'ingest: edit add/del from structuredPatch and from create' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $r = @{
+        e1  = @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('-old', '+new', '+new2', ' ctx'))) }
+        e2  = @{ type = 'create'; filePath = 'C:\work\alpha\b.txt'; content = "a`nb`nc" }
+        e2b = @{ type = 'create'; filePath = 'C:\work\alpha\b2.txt'; content = "a`nb`nc"; structuredPatch = @() }
+        e3  = @{ filePath = 'C:\work\alpha\c.txt'; structuredPatch = @((New-Patch @('+a', '+b')), (New-Patch @('-x', '-y', '-z', '+c'))) }
+        e4  = @{ filePath = 'C:\work\alpha\d.txt'; structuredPatch = @() }
+        e5  = @{ type = 'create'; filePath = 'C:\work\alpha\e.txt'; content = "a`nb`n" }
+        e6  = @{ filePath = 'C:\work\alpha\f.txt'; structuredPatch = @((New-Patch @('-', '+', ' '))) }
+        e7  = 'Error: file not found'
+        e8  = @{ stdout = 'x'; stderr = '' }
+    }
+    $i = 0; $lines = @()
+    foreach ($k in $r.Keys) { $i++; $lines += (New-EditResultLine -Uuid $k -Ts ($T0 + $i * 1000) -Result $r[$k]) }
+    Add-Lines $f $lines
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $ed = @{}
+    foreach ($x in (Get-Ev $s 'e')) { $ed[$x.Key] = $x }
+    Assert-SetEqual $ed.Keys @('e1:e', 'e2:e', 'e2b:e', 'e3:e', 'e5:e', 'e6:e') 'edit event keys'
+    Assert-Equal $ed['e1:e'].Add 2 'e1 add'; Assert-Equal $ed['e1:e'].Del 1 'e1 del'
+    Assert-Equal $ed['e1:e'].File 'C:\work\alpha\a.txt' 'e1 file'
+    Assert-Equal $ed['e2:e'].Add 3 'create add'; Assert-Equal $ed['e2:e'].Del 0 'create del'
+    Assert-Equal $ed['e2b:e'].Add 3 'create with empty patch add'
+    Assert-Equal $ed['e3:e'].Add 3 'e3 add (two hunks)'; Assert-Equal $ed['e3:e'].Del 3 'e3 del (two hunks)'
+    Assert-Equal $ed['e5:e'].Add 2 'create with trailing newline'
+    Assert-Equal $ed['e6:e'].Add 1 'blank added line'; Assert-Equal $ed['e6:e'].Del 1 'blank removed line'
+    Assert-Equal @(Get-Ev $s 'p').Count 0 'tool_result messages are no prompts'
+}
+Test-Case 'ingest: compaction events' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $noUuid = ConvertTo-JsonLine ([ordered]@{ type = 'system'; subtype = 'compact_boundary'; sessionId = 'S1'; timestamp = (Get-Iso $T0) })
+    Add-Lines $f @((New-CompactLine -Uuid 'u9' -Ts $T0), (New-CompactLine -Uuid 'u9' -Ts $T0), (New-CompactLine -Uuid 'u10' -Ts ($T0 + 5000)), $noUuid)
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $c = Get-Ev $s 'c'
+    Assert-SetEqual ($c | ForEach-Object Key) @('u9', 'u10') 'compaction keys'
+    Assert-Equal $s.Events['u10'].Ts ($T0 + 5000) 'ts'
+}
+Test-Case 'ingest: session meta (cwd, branch, entry, first/last, file) and custom title' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @(
+        (New-AssistantLine -Ts ($T0 + 60000) -MsgId 'm2' -Cwd 'C:\work\alpha' -Branch 'feature/x' -Entry 'cli'),
+        (New-UserLine -Uuid 'u1' -Ts $T0 -Content 'start' -Cwd 'C:\work\alpha' -Branch 'feature/x' -Entry 'cli'),
+        (New-TitleLine S1 'First title'),
+        (New-TitleLine S1 'My session'),
+        (New-TitleLine S9 'Orphan title')
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $m = $s.Sessions['S1']
+    Assert-Equal $m.Cwd 'C:\work\alpha' 'cwd'; Assert-Equal $m.Branch 'feature/x' 'branch'; Assert-Equal $m.Entry 'cli' 'entry'
+    Assert-Equal $m.First $T0 'first (earliest line, even out of order)'
+    Assert-Equal $m.Last ($T0 + 60000) 'last'
+    Assert-Equal $m.Title 'My session' 'latest title wins'
+    Assert-Equal $m.File $f 'file'
+    Assert-Equal $s.Sessions['S9'].Title 'Orphan title' 'title-only session'
+    Assert-Equal $s.Sessions.Count 2 'session count'
+}
+Test-Case 'ingest: subagent transcripts belong to the parent session and are flagged Agent' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-UserLine -Uuid 'p1' -Ts $T0 -Content 'main prompt'),
+        (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'main1' -Content @((New-ToolUse 'tmain' 'Task'))),
+        (New-AssistantLine -Ts ($T0 + 2000) -MsgId 'side1' -Side -Content @((New-ToolUse 'tside' 'Bash'))),
+        (New-UserLine -Uuid 'psd' -Ts ($T0 + 2500) -Content 'sidechain prompt' -Side)
+    )
+    Add-Lines (Get-SubagentPath $e 'S1' 'agent-a') @(
+        (New-UserLine -Sid 'AGENTSID' -Uuid 'sp1' -Ts ($T0 + 3000) -Content 'subagent task text' -Side),
+        (New-AssistantLine -Sid 'AGENTSID' -Ts ($T0 + 4000) -MsgId 'sub1' -Side -Content @((New-ToolUse 'tsub1' 'Read'))),
+        (New-EditResultLine -Sid 'AGENTSID' -Uuid 'se1' -Ts ($T0 + 5000) -Side -Result @{ filePath = 'C:\work\alpha\z.txt'; structuredPatch = @((New-Patch @('+a'))) })
+    )
+    Add-Lines (Get-SubagentPath $e 'S1' 'agent-b') @((New-AssistantLine -Sid 'AGENTSID' -Ts ($T0 + 9000) -MsgId 'sub2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 4 'steps'
+    Assert-Equal $s.Steps['main1:req_main1'].Agent $false 'main step'
+    foreach ($k in 'side1:req_side1', 'sub1:req_sub1', 'sub2:req_sub2') { Assert-Equal $s.Steps[$k].Agent $true "$k Agent" }
+    Assert-Equal $s.Steps['sub1:req_sub1'].Sid 'S1' 'subagent step sid is the parent'
+    Assert-Equal $s.Steps['sub2:req_sub2'].Sid 'S1' 'second subagent file sid'
+    Assert-Equal $s.Events['tsub1'].Agent $true 'subagent tool agent'; Assert-Equal $s.Events['tsub1'].Sid 'S1' 'subagent tool sid'
+    Assert-Equal $s.Events['tside'].Agent $true 'sidechain tool in main file'
+    Assert-Equal $s.Events['tmain'].Agent $false 'main tool'
+    Assert-Equal $s.Events['se1:e'].Agent $true 'subagent edit'
+    Assert-SetEqual ((Get-Ev $s 'p') | ForEach-Object Key) @('p1') 'only the main prompt counts'
+    Assert-Equal $s.Sessions.Count 1 'no session for the subagent sessionId'
+    Assert-Equal $s.Sessions['S1'].Cwd 'C:\work\alpha' 'cwd'
+    Assert-Equal $s.Sessions['S1'].File (Get-TranscriptPath $e 'S1') 'file is the main transcript'
+    Assert-Equal $s.Sessions['S1'].Last ($T0 + 9000) 'last includes subagent activity'
+}
+Test-Case 'ingest: malformed lines and blank lines are skipped' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @('{"type":"assistant","usage": broken', '', '   ', '[1,2,3]', '"usage"', (New-AssistantLine -Ts $T0 -MsgId 'ok'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 1 'valid line after garbage is ingested'
+}
+
+# ---------------------------------------------------------------- 2. incremental scan and persistence
+
+Test-Case 'scan: no change returns 0; missing projects dir returns 0' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'a'), (New-UserLine -Uuid 'p1' -Ts $T0 -Content 'x'))
+    $s = New-LoadedStore $e
+    Assert-Equal $s.Scan($null) 2 'first scan: one step + one prompt'
+    Assert-Equal $s.Scan($null) 0 'second scan'
+    $e2 = New-TestEnv -NoProjectsDir
+    Assert-Equal (New-LoadedStore $e2).Scan($null) 0 'no projects dir'
+}
+Test-Case 'scan: incremental, appended lines and a partial trailing line' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'm1'), (New-UserLine -Uuid 'p1' -Ts ($T0 + 1000) -Content 'first prompt'))
+    $s = New-LoadedStore $e
+    [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 1 'steps after scan 1'; Assert-Equal $s.Events.Count 1 'events after scan 1'
+
+    $c = New-AssistantLine -Ts ($T0 + 2000) -MsgId 'm2' -Content @((New-ToolUse 'toolu_n' 'Bash'))
+    $d = New-UserLine -Uuid 'p2' -Ts ($T0 + 3000) -Content 'Bonjour, café déjà vu'
+    $dBytes = $Utf8.GetBytes($d)
+    $cut = [Array]::IndexOf($dBytes, [byte]0xC3) + 1      # cut inside a multi-byte character
+    Assert-True ($cut -gt 1) 'fixture: multibyte char found'
+    Add-Lines $f @($c)
+    $afterC = (Get-Item $f).Length
+    Add-Bytes $f ([byte[]]$dBytes[0..($cut - 1)])
+    $added = $s.Scan($null)
+    Assert-Equal $added 2 'scan 2 adds the step and its tool event only'
+    Assert-Equal $s.Steps.Count 2 'steps after scan 2'
+    Assert-True $s.Events.ContainsKey('toolu_n') 'tool event from the complete line'
+    Assert-True (-not $s.Events.ContainsKey('p2')) 'partial line is not ingested'
+    Assert-Equal (Get-StateOffset $e $f) $afterC 'offset stops after the last complete line'
+    Assert-Equal $s.Scan($null) 0 'partial line still pending'
+
+    Add-Bytes $f ([byte[]]($dBytes[$cut..($dBytes.Length - 1)] + [byte]10))
+    Assert-Equal $s.Scan($null) 1 'completed line is picked up'
+    Assert-True $s.Events.ContainsKey('p2') 'p2 ingested'
+    Assert-Equal $s.Steps.Count 2 'steps unchanged'
+    Assert-Equal $s.Scan($null) 0 'nothing left'
+}
+Test-Case 'scan: persistence round trip (new Store on the same DataDir)' {
+    $e = New-TestEnv
+    Write-MixedFixture $e
+    $s1 = New-LoadedStore $e
+    [void]$s1.Scan($null)
+    Assert-True ($s1.Steps.Count -ge 3) 'fixture produced steps'
+    $s2 = New-Store $e; $s2.Load()
+    Assert-Equal $s2.Steps.Count $s1.Steps.Count 'step count'
+    Assert-Equal $s2.Events.Count $s1.Events.Count 'event count'
+    Assert-Equal $s2.Sessions.Count $s1.Sessions.Count 'session count'
+    foreach ($k in $s1.Steps.Keys) {
+        $a = $s1.Steps[$k]; $b = $s2.Steps[$k]
+        foreach ($p in 'Ts', 'Sid', 'Cwd', 'Model', 'Key', 'Agent', 'Fast', 'In', 'Cw5', 'Cw1h', 'Cr', 'Out') { Assert-Equal $b.$p $a.$p "step $k $p" }
+    }
+    foreach ($k in $s1.Events.Keys) {
+        $a = $s1.Events[$k]; $b = $s2.Events[$k]
+        foreach ($p in 'Ts', 'Sid', 'Key', 'File', 'Add', 'Del', 'Agent') { Assert-Equal "$($b.$p)" "$($a.$p)" "event $k $p" }
+        Assert-Equal ([string]$b.K) ([string]$a.K) "event $k K"
+    }
+    foreach ($k in $s1.Sessions.Keys) {
+        $a = $s1.Sessions[$k]; $b = $s2.Sessions[$k]
+        foreach ($p in 'Cwd', 'Title', 'Branch', 'Entry', 'File', 'First', 'Last') { Assert-Equal $b.$p $a.$p "session $k $p" }
+    }
+    Assert-Equal $s2.Steps['mm1:req_mm1'].Out 40 'deduped value survives'
+    Assert-Equal $s2.Steps['mm2:req_mm2'].Fast $true 'fast flag survives'
+    Assert-Equal $s2.Scan($null) 0 'offsets persisted: no re-ingest'
+    # new lines after reload: only those are read
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts ($T0 + 20000) -MsgId 'later'))
+    Assert-Equal $s2.Scan($null) 1 'only the new line'
+    $s3 = New-Store $e; $s3.Load()
+    Assert-Equal $s3.Steps.Count ($s1.Steps.Count + 1) 'third store sees the new step'
+}
+Test-Case 'scan: a later higher-output copy replaces the stored one and survives reload' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'x' -Usage (New-Usage -Out 5)))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'x' -Usage (New-Usage -Out 50)), (New-AssistantLine -Ts $T0 -MsgId 'x' -Usage (New-Usage -Out 10)))
+    [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 1 'one step'; Assert-Equal $s.Steps['x:req_x'].Out 50 'live store'
+    $s2 = New-Store $e; $s2.Load()
+    Assert-Equal $s2.Steps.Count 1 'reloaded count'; Assert-Equal $s2.Steps['x:req_x'].Out 50 'reloaded value'
+}
+Test-Case 'scan: duplicate TSV lines and garbage lines are deduped on Load' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'a' -Content @((New-ToolUse 't1'))), (New-AssistantLine -Ts ($T0 + 1) -MsgId 'b'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $lines = Get-Content $s.StepsPath
+    $first = $lines | Where-Object { $_ -like '*a:req_a*' } | Select-Object -First 1
+    $parts = $first -split "`t"
+    $lo = ($parts[0..10] + '1') -join "`t"
+    $hi = ($parts[0..10] + '99999') -join "`t"
+    Add-Lines $s.StepsPath @($lo, $hi, $lo, 'garbage', "a`tb")
+    Add-Lines $s.EventsPath @((Get-Content $s.EventsPath | Select-Object -First 1), 'garbage')
+    $s2 = New-Store $e; $s2.Load()
+    Assert-Equal $s2.Steps.Count 2 'step count'
+    Assert-Equal $s2.Steps['a:req_a'].Out 99999 'highest output wins regardless of line order'
+    Assert-Equal $s2.Events.Count 1 'event count'
+}
+Test-Case 'scan: truncated/rewritten shorter file is re-read from 0 without double counting' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $pad = 'x' * 300
+    $A = New-AssistantLine -Ts $T0 -MsgId 'm1' -Content @((New-TextBlock $pad), (New-ToolUse 'tA'))
+    $B = New-AssistantLine -Ts ($T0 + 1000) -MsgId 'm2' -Content @((New-TextBlock $pad), (New-ToolUse 'tB'))
+    $C = New-AssistantLine -Ts ($T0 + 2000) -MsgId 'm3' -Content @((New-TextBlock $pad), (New-ToolUse 'tC'))
+    Add-Lines $f @($A, $B, $C)
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $old = (Get-Item $f).Length
+    $D = New-AssistantLine -Ts ($T0 + 3000) -MsgId 'm4' -Content @((New-TextBlock $pad), (New-ToolUse 'tD'))
+    [IO.File]::WriteAllText($f, "$A`n$D`n", $Utf8)
+    Assert-True ((Get-Item $f).Length -lt $old) 'fixture: file is shorter'
+    [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 4 'in-memory steps'
+    Assert-Equal $s.Events.Count 4 'in-memory events'
+    Assert-Equal @(Get-Content $s.StepsPath).Count 4 'steps.tsv has no duplicate lines'
+    Assert-Equal @(Get-Content $s.EventsPath).Count 4 'events.tsv has no duplicate lines'
+    $s2 = New-Store $e; $s2.Load()
+    Assert-Equal $s2.Steps.Count 4 'reloaded steps'
+}
+Test-Case 'scan: file truncated to a partial line, then regrown past the old offset' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $pad = 'x' * 300
+    $mk = { param($n, $i) New-AssistantLine -Ts ($T0 + $i * 1000) -MsgId $n -Content @((New-TextBlock $pad)) }
+    Add-Lines $f @((& $mk 'o1' 1), (& $mk 'o2' 2), (& $mk 'o3' 3))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 3 'initial'
+    $old = (Get-Item $f).Length
+    [IO.File]::WriteAllText($f, '{"type":"assistant","partial":', $Utf8)    # rewritten, no complete line yet
+    [void]$s.Scan($null)
+    [IO.File]::WriteAllText($f, ((@('n1', 'n2', 'n3', 'n4') | ForEach-Object -Begin { $i = 10 } -Process { $i++; & $mk $_ $i }) -join "`n") + "`n", $Utf8)
+    Assert-True ((Get-Item $f).Length -gt $old) 'fixture: regrown past the old offset'
+    [void]$s.Scan($null)
+    Assert-Equal $s.Steps.Count 7 'all four new lines are ingested (3 old + 4 new)'
+}
+Test-Case 'scan: several files are tracked independently' {
+    $e = New-TestEnv
+    $f1 = Get-TranscriptPath $e 'S1'; $f2 = Get-TranscriptPath $e 'S2' 'C--work-beta'
+    Add-Lines $f1 @((New-AssistantLine -Sid S1 -Ts $T0 -MsgId 'a'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines $f2 @((New-AssistantLine -Sid S2 -Ts $T0 -MsgId 'b' -Cwd 'C:\work\beta'))
+    Add-Lines $f1 @((New-AssistantLine -Sid S1 -Ts $T0 -MsgId 'c'))
+    Assert-Equal $s.Scan($null) 2 'new file + appended file'
+    Assert-Equal $s.Steps.Count 3 'steps'
+    Assert-Equal $s.Sessions['S2'].Cwd 'C:\work\beta' 'S2 cwd'
+}
+
+# ---------------------------------------------------------------- 3. pricing
+
+Test-Case 'pricing: longest-prefix match, dated ids, case-insensitive' {
+    $p = Get-Pricing
+    $cases = @(
+        @('claude-opus-5-6', 4, 0.20), @('claude-sonnet-5-6', 2, 0.10), @('claude-opus-5-5', 4, 0.20), @('claude-opus-5', 5, 0.50), @('claude-opus-5-5-20260301', 4, 0.20),
+        @('claude-opus-5-1', 5, 0.50), @('claude-opus-5-20260101', 5, 0.50),
+        @('claude-opus-4-5-20251101', 5, 0.50), @('claude-opus-4-1-20250805', 15, 1.50), @('claude-opus-4-8', 5, 0.50),
+        @('claude-sonnet-5-5-20260301', 2, 0.10), @('claude-sonnet-5-2', 2, 0.20), @('claude-sonnet-4-20250514', 3, 0.30),
+        @('claude-haiku-4-5-20251001', 1, 0.10), @('claude-haiku-5-5', 0.10, 0.01), @('claude-3-5-haiku-20241022', 0.80, 0.08),
+        @('claude-fable-5-2', 8, 0.20), @('claude-fable-5-1', 10, 0.25), @('claude-fable-5', 10, 1.00),
+        @('CLAUDE-OPUS-5-5', 4, 0.20)
+    )
+    foreach ($c in $cases) {
+        $k = $false
+        $price = $p.Get($c[0], [ref]$k)
+        Assert-Equal $k $true "$($c[0]) known"
+        Assert-Near $price.In $c[1] "$($c[0]) input"
+        Assert-Near $price.Cr $c[2] "$($c[0]) cache read"
+    }
+    $k = $false
+    $o55 = $p.Get('claude-opus-5-5', [ref]$k)
+    Assert-Near $o55.Cw5 5 'cw5'; Assert-Near $o55.Cw1h 8 'cw1h'; Assert-Near $o55.Out 20 'out'; Assert-Near $o55.FastMult 2 'fast mult'
+    Assert-Near ($p.Get('claude-opus-4-8', [ref]$k)).FastMult 1 'no fast multiplier defaults to 1'
+}
+Test-Case 'pricing: longest prefix wins regardless of file order' {
+    $d = New-TempDir
+    $path = Join-Path $d 'p.json'
+    '{"fallback":"m-a","models":{"m-a":{"input":1,"output":1},"m-a-b":{"input":2,"output":2},"m-a-b-c":{"input":3,"output":3}}}' | Set-Content -Path $path
+    $p = [CcDash.Pricing]::Load($path)
+    $k = $false
+    Assert-Near ($p.Get('m-a-b-c-1', [ref]$k)).In 3 'three levels'
+    Assert-Near ($p.Get('m-a-b-x', [ref]$k)).In 2 'two levels'
+    Assert-Near ($p.Get('m-a-x', [ref]$k)).In 1 'one level'
+}
+Test-Case 'pricing: unknown model uses the fallback with known=false' {
+    $p = Get-Pricing
+    foreach ($m in 'gpt-4', '', $null, '<synthetic>') {
+        $k = $true
+        $price = $p.Get($m, [ref]$k)
+        Assert-Equal $k $false "known for $(Format-Val $m)"
+        Assert-Near $price.In 4 'fallback input (claude-opus-5-5)'
+        Assert-Near $price.Out 20 'fallback output'
+    }
+}
+Test-Case 'pricing: Value math (cache write 5m/1h split, fast multiplier, fallback)' {
+    $st = New-Store (New-TestEnv)
+    Assert-Near ($st.Value((New-StepObj -In 10 -Cw5 60 -Cw1h 40 -Cr 1000 -Out 50))) 0.00186 'standard step' 1e-12
+    Assert-Near ($st.Value((New-StepObj -In 1000000))) 4 'input'
+    Assert-Near ($st.Value((New-StepObj -Cw5 1000000))) 5 'cache write 5m'
+    Assert-Near ($st.Value((New-StepObj -Cw1h 1000000))) 8 'cache write 1h'
+    Assert-Near ($st.Value((New-StepObj -Cr 1000000))) 0.2 'cache read'
+    Assert-Near ($st.Value((New-StepObj -Out 1000000))) 20 'output'
+    Assert-Near ($st.Value((New-StepObj -In 1000000 -Fast))) 8 'fast x2'
+    Assert-Near ($st.Value((New-StepObj -Model 'claude-opus-4-8' -In 1000000 -Fast))) 5 'fast on a model without multiplier'
+    Assert-Near ($st.Value((New-StepObj -Model 'who-knows' -In 1000000 -Out 1000000))) 24 'unknown model uses fallback'
+    Assert-Near ($st.Value((New-StepObj -Model 'claude-opus-4-5-20251101' -In 1000000 -Out 1000000))) 30 'dated id'
+}
+Test-Case 'pricing: ValueParts sums to Value and uses [cacheRead, cacheWrite, input, output]' {
+    $st = New-Store (New-TestEnv)
+    $std = New-StepObj -In 10 -Cw5 60 -Cw1h 40 -Cr 1000 -Out 50
+    $parts = $st.ValueParts($std)
+    Assert-Near $parts[0] 0.0002 'cache read' 1e-12
+    Assert-Near $parts[1] 0.00062 'cache write' 1e-12
+    Assert-Near $parts[2] 0.00004 'input' 1e-12
+    Assert-Near $parts[3] 0.001 'output' 1e-12
+    $steps = @(
+        $std,
+        (New-StepObj -In 123 -Cw5 456 -Cw1h 789 -Cr 12345 -Out 678 -Fast),
+        (New-StepObj -Model 'claude-sonnet-4-20250514' -In 5 -Cw5 7 -Cr 9 -Out 11),
+        (New-StepObj -Model 'nope' -In 1000 -Cw1h 1000 -Out 1000 -Fast)
+    )
+    foreach ($s in $steps) { Assert-Near (($st.ValueParts($s) | Measure-Object -Sum).Sum) $st.Value($s) "parts sum for $($s.Model)" 1e-12 }
+}
+Test-Case 'pricing: Weighted and Step helpers' {
+    Assert-Near ([CcDash.Store]::Weighted((New-StepObj -In 10 -Cw5 60 -Cw1h 40 -Cr 1000 -Out 50))) 515 'weighted'
+    Assert-Near ([CcDash.Store]::Weighted((New-StepObj -In 1))) 1 'input 1'
+    Assert-Near ([CcDash.Store]::Weighted((New-StepObj -Cw5 1))) 1.25 'cw5 1.25'
+    Assert-Near ([CcDash.Store]::Weighted((New-StepObj -Cw1h 1))) 2 'cw1h 2'
+    Assert-Near ([CcDash.Store]::Weighted((New-StepObj -Cr 10))) 1 'cr 0.1'
+    Assert-Near ([CcDash.Store]::Weighted((New-StepObj -Out 1))) 5 'out 5'
+}
+
+# ---------------------------------------------------------------- 4. windows
+
+Test-Case 'windows: five-hour chaining, hour snapping and the "now is inside" rule' {
+    $now = Get-NowMs
+    $hr = $now - ($now % $MS_HOUR)
+    $mk = {
+        param([long[]]$Ts)
+        $e = New-TestEnv; $i = 0
+        Add-Lines (Get-TranscriptPath $e 'S1') ($Ts | ForEach-Object { $i++; New-AssistantLine -Ts $_ -MsgId "w$i" })
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        [CcDash.Analytics]::new($s)
+    }
+    # t, t+1h, t+6h make two windows; the current one starts at the third step (snapped to the hour)
+    $an = & $mk @(($hr - 7 * $MS_HOUR + 20 * $MS_MIN), ($hr - 6 * $MS_HOUR + 20 * $MS_MIN), ($hr - 1 * $MS_HOUR + 20 * $MS_MIN))
+    $w = $an.CurrentFiveHourWindow($now)
+    Assert-Equal $w.Item1 ($hr - $MS_HOUR) 'start snapped down to the full hour'
+    Assert-Equal $w.Item2 ($hr + 4 * $MS_HOUR) 'end = start + 5h'
+    Assert-Equal ($an.CurrentFiveHourWindow($hr + 4 * $MS_HOUR).Item1) 0 'now == end is outside'
+
+    # a step exactly at the previous end opens a new window
+    $an = & $mk @(($hr - 9 * $MS_HOUR + 5 * $MS_MIN), ($hr - 4 * $MS_HOUR))
+    $w = $an.CurrentFiveHourWindow($now)
+    Assert-Equal $w.Item1 ($hr - 4 * $MS_HOUR) 'boundary step starts a new window'
+    Assert-Equal $w.Item2 ($hr + $MS_HOUR) 'boundary end'
+
+    # steps inside the window do not move or extend it
+    $an = & $mk @(($hr - 4 * $MS_HOUR + 50 * $MS_MIN), ($hr - 2 * $MS_HOUR), ($hr + 10 * $MS_MIN))
+    $w = $an.CurrentFiveHourWindow($now)
+    Assert-Equal $w.Item1 ($hr - 4 * $MS_HOUR) 'window start is fixed by the first step'
+    Assert-Equal $w.Item2 ($hr + $MS_HOUR) 'window end is fixed'
+    Assert-Equal ($an.CurrentFiveHourWindow($hr + $MS_HOUR).Item2) 0 'after the end nothing is current'
+
+    # snapping with a single step
+    $an = & $mk @($hr - 2 * $MS_HOUR + 37 * $MS_MIN)
+    Assert-Equal ($an.CurrentFiveHourWindow($now).Item1) ($hr - 2 * $MS_HOUR) 'snap 37 minutes down'
+
+    # ended window
+    $an = & $mk @($hr - 8 * $MS_HOUR + 5 * $MS_MIN)
+    $w = $an.CurrentFiveHourWindow($now)
+    Assert-Equal $w.Item1 0 'ended window: start'; Assert-Equal $w.Item2 0 'ended window: end'
+
+    # no steps
+    $e = New-TestEnv
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Equal ($an.CurrentFiveHourWindow($now).Item2) 0 'empty store'
+}
+Test-Case 'windows: CurrentWeek with an anchor' {
+    $e = New-TestEnv -Anchor '2026-11-02T08:00:00Z'
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+    $anchor = Get-Ms 2026 11 2 8
+    $wk = 7 * $MS_DAY
+    $now = Get-Ms 2026 12 5 12
+    $wnd = $an.CurrentWeek($now)
+    Assert-Equal $wnd.Item1 (Get-Ms 2026 11 30 8) 'start'
+    Assert-Equal $wnd.Item2 (Get-Ms 2026 12 7 8) 'end'
+    foreach ($n in @($now, $anchor, ($anchor + $wk - 1), ($anchor + $wk), ($anchor - 1), ($anchor - 3 * $wk - 5), (Get-NowMs))) {
+        $wnd = $an.CurrentWeek($n)
+        Assert-True ($wnd.Item1 -le $n -and $n -lt $wnd.Item2) "now $n inside [start,end)"
+        Assert-Equal ($wnd.Item2 - $wnd.Item1) $wk 'length is 7 days'
+        Assert-Equal ((($wnd.Item1 - $anchor) % $wk + $wk) % $wk) 0 'aligned to the anchor'
+    }
+    Assert-Equal ($an.CurrentWeek($anchor + $wk).Item1) ($anchor + $wk) 'boundary belongs to the new week'
+}
+Test-Case 'windows: CurrentWeek without an anchor (rolling 7 days) and with an invalid anchor' {
+    $now = Get-NowMs
+    foreach ($anchor in '', 'not a date') {
+        $e = New-TestEnv -Anchor $anchor
+        $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+        $w = $an.CurrentWeek($now)
+        Assert-Equal $w.Item2 $now "end == now ('$anchor')"
+        Assert-Equal $w.Item1 ($now - 7 * $MS_DAY) "start == now-7d ('$anchor')"
+    }
+}
+
+# ---------------------------------------------------------------- 5. report
+
+$script:ReportFx = $null
+function Get-ReportFixture {
+    if ($script:ReportFx) { return $script:ReportFx }
+    $e = New-TestEnv -ActiveGap 30
+    $now = Get-NowMs
+    $base = $now - 3 * $MS_DAY
+    $m = { param([int]$Min) $base + $Min * $MS_MIN }
+    $alpha = 'C:\work\alpha'; $beta = 'C:\work\beta'
+    Add-Lines (Get-TranscriptPath $e 'S-R1') @(
+        (New-StdStepLine -Sid S-R1 -Ts (& $m 0) -MsgId r1a -Tools @((New-ToolUse 'tu1' 'Edit'))),
+        (New-StdStepLine -Sid S-R1 -Ts (& $m 30) -MsgId r1b -Tools @((New-ToolUse 'tu2' 'Edit'))),
+        (New-StdStepLine -Sid S-R1 -Ts (& $m 60) -MsgId r1c -Tools @((New-ToolUse 'tu3' 'Bash'))),
+        (New-StdStepLine -Sid S-R1 -Ts (& $m 100) -MsgId r1d),
+        (New-StdStepLine -Sid S-R1 -Ts (& $m 110) -MsgId r1e -Tools @((New-ToolUse 'tu4' 'Bash'), (New-ToolUse 'tu5' 'mcp__srv__do_thing'))),
+        (New-UserLine -Sid S-R1 -Uuid r1p1 -Ts (& $m 1) -Content 'one'),
+        (New-UserLine -Sid S-R1 -Uuid r1p2 -Ts (& $m 31) -Content 'two'),
+        (New-UserLine -Sid S-R1 -Uuid r1p3 -Ts (& $m 101) -Content 'three'),
+        (New-EditResultLine -Sid S-R1 -Uuid r1e1 -Ts (& $m 2) -Result @{ filePath = "$alpha\a.txt"; structuredPatch = @((New-Patch @('-old', '+new', '+new2', ' ctx'))) }),
+        (New-EditResultLine -Sid S-R1 -Uuid r1e2 -Ts (& $m 32) -Result @{ type = 'create'; filePath = "$alpha\b.txt"; content = "a`nb`nc" }),
+        (New-CompactLine -Sid S-R1 -Uuid r1c1 -Ts (& $m 50))
+    )
+    Add-Lines (Get-TranscriptPath $e 'S-R2' 'C--work-beta') @(
+        (New-StdStepLine -Sid S-R2 -Ts (& $m 10) -MsgId r2a -Cwd $beta -Tools @((New-ToolUse 'tu6' 'Read'))),
+        (New-StdStepLine -Sid S-R2 -Ts (& $m 20) -MsgId r2b -Cwd $beta),
+        (New-StdStepLine -Sid S-R2 -Ts (& $m 300) -MsgId r2c -Cwd $beta -Model 'mystery-model-1'),
+        (New-UserLine -Sid S-R2 -Uuid r2p1 -Ts (& $m 11) -Content 'beta prompt' -Cwd $beta),
+        (New-EditResultLine -Sid S-R2 -Uuid r2e1 -Ts (& $m 12) -Cwd $beta -Result @{ filePath = "$beta\x.txt"; structuredPatch = @((New-Patch @('+1', '+2', '+3', '+4', '+5'))) })
+    )
+    Add-Lines (Get-SubagentPath $e 'S-R3' 'agent-1') @(
+        (New-StdStepLine -Sid S-R3 -Ts (& $m 200) -MsgId r3a -Side -Tools @((New-ToolUse 'tu7' 'Bash'))),
+        (New-StdStepLine -Sid S-R3 -Ts (& $m 205) -MsgId r3b -Side -Tools @((New-ToolUse 'tu8' 'Bash')))
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $script:ReportFx = [pscustomobject]@{ Env = $e; Store = $s; An = [CcDash.Analytics]::new($s); Now = $now; Base = $base; From = $now - 5 * $MS_DAY }
+    $script:ReportFx
+}
+function Invoke-Report($Fx, [long]$From, [long]$To, [long]$Split = 0, $Projects = $null, $Scope = 'all') {
+    ConvertTo-Plain ($Fx.An.Report($From, $To, $Split, $Projects, $Scope))
+}
+function New-ProjectSet([string[]]$Names) { [System.Collections.Generic.HashSet[string]]::new([string[]]$Names) }
+
+Test-Case 'report: fixture ingest sanity' {
+    $fx = Get-ReportFixture
+    Assert-Equal $fx.Store.Steps.Count 10 'steps'
+    Assert-Equal (Get-Ev $fx.Store 'p').Count 4 'prompts'
+    Assert-Equal (Get-Ev $fx.Store 't').Count 8 'tools'
+}
+Test-Case 'report: totals without split (sums, steps, sessions, prompts, tools, lines, compactions)' {
+    $fx = Get-ReportFixture
+    $r = Invoke-Report $fx $fx.From $fx.Now
+    Assert-Equal $r.periods.Count 1 'one period'
+    $p = $r.periods[0]
+    Assert-Equal $p.label 'Period' 'label'
+    Assert-Equal $p.from $fx.From 'from'; Assert-Equal $p.to $fx.Now 'to'
+    Assert-Equal $p.calendarHours 120 'calendar hours'
+    Assert-Equal $p.steps 10 'steps'
+    Assert-Equal $p.raw 11600000 'raw'
+    Assert-Equal $p.cacheRead 10000000 'cache read'
+    Assert-Equal $p.cacheWrite 1000000 'cache write'
+    Assert-Equal $p.uncachedInput 100000 'uncached input'
+    Assert-Equal $p.output 500000 'output'
+    Assert-Equal ($p.cacheRead + $p.cacheWrite + $p.uncachedInput + $p.output) $p.raw 'categories add up to raw'
+    Assert-Equal $p.sessions 3 'sessions'; Assert-Equal $r.sessionsTotal 3 'sessionsTotal'
+    Assert-Equal $p.prompts 4 'prompts'
+    Assert-Equal $p.toolCalls 8 'tool calls'
+    Assert-Equal $p.linesAdded 10 'lines added (2 + 3 + 5)'
+    Assert-Equal $p.linesRemoved 1 'lines removed'
+    Assert-Equal $p.compactions 1 'compactions'
+    Assert-Equal $p.agentSteps 2 'agent steps'
+    Assert-Near $p.agentValueUsd 3.72 'agent value' 1e-6
+    Assert-Near $p.valueUsd 18.6 'value' 1e-6
+    Assert-Near $p.vCacheRead 2.0 'vCacheRead' 1e-6; Assert-Near $p.vCacheWrite 6.2 'vCacheWrite' 1e-6
+    Assert-Near $p.vUncachedInput 0.4 'vUncachedInput' 1e-6; Assert-Near $p.vOutput 10.0 'vOutput' 1e-6
+    Assert-Near ($p.vCacheRead + $p.vCacheWrite + $p.vUncachedInput + $p.vOutput) $p.valueUsd 'value parts add up' 1e-6
+    Assert-Equal $p.weighted 5150000 'weighted'
+    Assert-Equal $p.wCacheRead 1000000 'wCacheRead'; Assert-Equal $p.wCacheWrite 1550000 'wCacheWrite'
+    Assert-Equal $p.wUncachedInput 100000 'wUncachedInput'; Assert-Equal $p.wOutput 2500000 'wOutput'
+    Assert-Equal $p.rawPerStep 1160000 'rawPerStep'
+    Assert-Near $p.valuePerPrompt 4.65 'valuePerPrompt' 1e-6
+}
+Test-Case 'report: models, tools, projects, daily breakdowns and unknown models' {
+    $fx = Get-ReportFixture
+    $r = Invoke-Report $fx $fx.From $fx.Now
+    $p = $r.periods[0]
+    Assert-SetEqual $r.unknownModels @('mystery-model-1') 'unknownModels'
+    $mod = @{}; foreach ($x in $p.models) { $mod[$x.model] = $x }
+    Assert-Equal $mod['claude-opus-5-5'].steps 9 'opus steps'; Assert-Equal $mod['mystery-model-1'].steps 1 'unknown steps'
+    Assert-Near $mod['mystery-model-1'].valueUsd 1.86 'unknown model is priced with the fallback' 1e-6
+    $tools = @{}; foreach ($x in $p.tools) { $tools[$x.tool] = $x.calls }
+    Assert-Equal $tools['Bash'] 4 'Bash'; Assert-Equal $tools['Edit'] 2 'Edit'; Assert-Equal $tools['Read'] 1 'Read'; Assert-Equal $tools['do_thing'] 1 'mcp short name'
+    Assert-Equal $p.tools[0].tool 'Bash' 'tools sorted by calls'
+    $proj = @{}; foreach ($x in $p.projects) { $proj[$x.project] = $x }
+    Assert-Equal $proj['alpha'].steps 7 'alpha steps'; Assert-Equal $proj['beta'].steps 3 'beta steps'
+    Assert-Equal $proj['alpha'].sessions 2 'alpha sessions'
+    Assert-Equal $p.projects[0].project 'alpha' 'projects sorted by value'
+    $sumRaw = 0; $sumOut = 0; foreach ($d in $p.daily) { $sumRaw += $d.raw; $sumOut += $d.output }
+    Assert-Equal $sumRaw 11600000 'daily raw sums to total'; Assert-Equal $sumOut 500000 'daily output sums to total'
+    Assert-True ($p.daily.Count -ge 1) 'daily rows'
+}
+Test-Case 'report: split into Before/After periods' {
+    $fx = Get-ReportFixture
+    $split = $fx.Base + 90 * $MS_MIN
+    $r = Invoke-Report $fx $fx.From $fx.Now $split
+    Assert-Equal $r.periods.Count 2 'two periods'
+    Assert-Equal $r.split $split 'split echoed'
+    $b = $r.periods[0]; $a = $r.periods[1]
+    Assert-Equal $b.label 'Before' 'label'; Assert-Equal $a.label 'After' 'label'
+    Assert-Equal $b.from $fx.From 'before.from'; Assert-Equal $b.to $split 'before.to'; Assert-Equal $a.from $split 'after.from'; Assert-Equal $a.to $fx.Now 'after.to'
+    Assert-Equal $b.steps 5 'before steps'; Assert-Equal $a.steps 5 'after steps'
+    Assert-Equal $b.raw 5800000 'before raw'; Assert-Equal $a.raw 5800000 'after raw'
+    Assert-Equal $b.sessions 2 'before sessions'; Assert-Equal $a.sessions 3 'after sessions'
+    Assert-Equal $b.prompts 3 'before prompts'; Assert-Equal $a.prompts 1 'after prompts'
+    Assert-Equal $b.toolCalls 4 'before tools'; Assert-Equal $a.toolCalls 4 'after tools'
+    Assert-Equal $b.linesAdded 10 'before added'; Assert-Equal $a.linesAdded 0 'after added'
+    Assert-Equal $b.compactions 1 'before compactions'; Assert-Equal $a.compactions 0 'after compactions'
+    Assert-Near $b.valueUsd 9.3 'before value' 1e-6; Assert-Near $a.valueUsd 9.3 'after value' 1e-6
+    Assert-Near $b.activeHours 1.17 'before active (R1 60m + R2 10m)' 0.0051
+    Assert-Near $a.activeHours 0.25 'after active (R1 10m + S3 5m); gaps never span the split' 0.0051
+    # a step exactly at the split belongs to After
+    $r2 = Invoke-Report $fx $fx.From $fx.Now ($fx.Base + 30 * $MS_MIN)
+    Assert-Equal $r2.periods[0].steps 3 'before: m0, m10, m20'
+    Assert-Equal $r2.periods[1].steps 7 'after includes the step at the split'
+    # split outside the range is ignored
+    foreach ($bad in ($fx.From - $MS_HOUR), ($fx.Now + $MS_HOUR), $fx.From) {
+        $r3 = Invoke-Report $fx $fx.From $fx.Now $bad
+        Assert-Equal $r3.periods.Count 1 "split $bad ignored"
+        Assert-Equal $r3.split 0 'split reported as 0'
+    }
+}
+Test-Case 'report: activeHours gap rule' {
+    $fx = Get-ReportFixture
+    $cfg = $fx.Env.Cfg
+    try {
+        $cfg.ActiveGapMinutes = 30     # R1 70 + R2 10 + S3 5 = 85 min
+        Assert-Near (Invoke-Report $fx $fx.From $fx.Now).periods[0].activeHours 1.42 'gap 30 (gaps equal to the limit count)' 0.0051
+        $cfg.ActiveGapMinutes = 29     # R1 gaps of 30 no longer count: 10 + 10 + 5 = 25 min
+        Assert-Near (Invoke-Report $fx $fx.From $fx.Now).periods[0].activeHours 0.42 'gap 29' 0.0051
+        $cfg.ActiveGapMinutes = 45     # R1 all chained: 110 + 10 + 5 = 125 min
+        Assert-Near (Invoke-Report $fx $fx.From $fx.Now).periods[0].activeHours 2.08 'gap 45' 0.0051
+        $cfg.ActiveGapMinutes = 5      # only S3 (5 min gap) counts
+        Assert-Near (Invoke-Report $fx $fx.From $fx.Now).periods[0].activeHours 0.08 'gap 5' 0.0051
+        $r = (Invoke-Report $fx $fx.From $fx.Now).periods[0]
+        Assert-Near $r.rawPerActiveHour (11600000 / (5 / 60)) 'rawPerActiveHour' 1000
+    }
+    finally { $cfg.ActiveGapMinutes = 30 }
+}
+Test-Case 'report: project filter' {
+    $fx = Get-ReportFixture
+    $a = (Invoke-Report $fx $fx.From $fx.Now 0 (New-ProjectSet 'alpha')).periods[0]
+    Assert-Equal $a.steps 7 'alpha steps'; Assert-Equal $a.sessions 2 'alpha sessions'; Assert-Equal $a.raw 8120000 'alpha raw'
+    Assert-Equal $a.prompts 3 'alpha prompts'; Assert-Equal $a.toolCalls 7 'alpha tools'
+    Assert-Equal $a.linesAdded 5 'alpha added'; Assert-Equal $a.linesRemoved 1 'alpha removed'; Assert-Equal $a.compactions 1 'alpha compactions'
+    $b = (Invoke-Report $fx $fx.From $fx.Now 0 (New-ProjectSet 'beta')).periods[0]
+    Assert-Equal $b.steps 3 'beta steps'; Assert-Equal $b.sessions 1 'beta sessions'; Assert-Equal $b.prompts 1 'beta prompts'
+    Assert-Equal $b.toolCalls 1 'beta tools'; Assert-Equal $b.linesAdded 5 'beta added'; Assert-Equal $b.compactions 0 'beta compactions'
+    $both = (Invoke-Report $fx $fx.From $fx.Now 0 (New-ProjectSet @('alpha', 'beta'))).periods[0]
+    Assert-Equal $both.steps 10 'both'
+    $none = Invoke-Report $fx $fx.From $fx.Now 0 (New-ProjectSet 'nope')
+    Assert-Equal $none.periods[0].steps 0 'unknown project'; Assert-Equal $none.sessionsTotal 0 'unknown project sessions'
+    $empty = (Invoke-Report $fx $fx.From $fx.Now 0 (New-ProjectSet @())).periods[0]
+    Assert-Equal $empty.steps 10 'empty filter = all'
+    $r = Invoke-Report $fx $fx.From $fx.Now 0 (New-ProjectSet 'alpha')
+    Assert-SetEqual $r.projectsFilter @('alpha') 'projectsFilter echoed'
+}
+Test-Case 'report: scope main / sub / all' {
+    $fx = Get-ReportFixture
+    $m = (Invoke-Report $fx $fx.From $fx.Now 0 $null 'main').periods[0]
+    Assert-Equal $m.steps 8 'main steps'; Assert-Equal $m.agentSteps 0 'main agent steps'; Assert-Equal $m.prompts 4 'main prompts'
+    Assert-Equal $m.toolCalls 6 'main tools'; Assert-Near $m.activeHours 1.33 'main active (80 min)' 0.0051; Assert-Equal $m.sessions 2 'main sessions'
+    $s = (Invoke-Report $fx $fx.From $fx.Now 0 $null 'sub').periods[0]
+    Assert-Equal $s.steps 2 'sub steps'; Assert-Equal $s.agentSteps 2 'sub agent steps'; Assert-Equal $s.prompts 0 'sub prompts'
+    Assert-Equal $s.toolCalls 2 'sub tools'; Assert-Near $s.activeHours 0.08 'sub active (5 min)' 0.0051; Assert-Equal $s.sessions 1 'sub sessions'
+    $a = Invoke-Report $fx $fx.From $fx.Now 0 $null 'all'
+    Assert-Equal $a.scope 'all' 'scope echoed'; Assert-Equal $a.periods[0].steps 10 'all steps'
+    Assert-Equal (Invoke-Report $fx $fx.From $fx.Now 0 $null ([NullString]::Value)).scope 'all' 'null scope = all'
+}
+Test-Case 'report: range defaults and clamping' {
+    $fx = Get-ReportFixture
+    $r = ConvertTo-Plain ($fx.An.Report(0, 0, 0, $null, $null))
+    Assert-Equal $r.periods[0].calendarHours 168 'default: last 7 days'
+    Assert-Equal $r.periods[0].steps 10 'fixture steps (3 days old) are inside'
+    $r = ConvertTo-Plain ($fx.An.Report($fx.From, $fx.Now + 5 * $MS_DAY, 0, $null, $null))
+    Assert-True ($r.to -le (Get-NowMs)) 'to is clamped to now'
+    $r = ConvertTo-Plain ($fx.An.Report($fx.Base + 25 * $MS_MIN, $fx.Base + 35 * $MS_MIN, 0, $null, $null))
+    Assert-Equal $r.periods[0].steps 1 'to is exclusive, from inclusive: only the step at m30'
+}
+Test-Case 'projects: grouping by project in a range' {
+    $fx = Get-ReportFixture
+    $r = ConvertTo-Plain ($fx.An.Projects($fx.From, $fx.Now))
+    Assert-Equal $r.projects.Count 2 'two projects'
+    Assert-Equal $r.projects[0].project 'alpha' 'sorted by value'
+    Assert-Equal $r.projects[0].steps 7 'alpha steps'; Assert-Equal $r.projects[0].sessions 2 'alpha sessions'; Assert-Equal $r.projects[0].raw 8120000 'alpha raw'
+    Assert-Near $r.projects[0].valueUsd 13.02 'alpha value' 1e-6
+    Assert-Equal $r.projects[1].project 'beta' 'beta'; Assert-Equal $r.projects[1].steps 3 'beta steps'
+}
+
+# ---------------------------------------------------------------- 6. live
+
+Test-Case 'live: ReadLiveSessions keeps alive PIDs only' {
+    $e = New-TestEnv
+    $dead = Get-DeadPid
+    Write-LiveSession $e "$PID.json" $PID 'SL1' 'busy' 'alive one'
+    Write-LiveSession $e "$dead.json" $dead 'SL4' 'busy' 'dead one'
+    Write-LiveSession $e 'nosid.json' $PID '' 'busy'
+    Write-LiveSession $e 'zeropid.json' 0 'SL5' 'busy'
+    [IO.File]::WriteAllText((Join-Path $e.ClaudeDir 'sessions\broken.json'), '{ not json', $Utf8)
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+    $l = @($an.ReadLiveSessions())
+    Assert-Equal $l.Count 1 'only the alive, valid session'
+    Assert-Equal $l[0].Sid 'SL1' 'sid'; Assert-Equal $l[0].Pid $PID 'pid'; Assert-Equal $l[0].Status 'busy' 'status'
+    Assert-Equal $l[0].Name 'alive one' 'name'; Assert-Equal $l[0].Entry 'cli' 'entry'; Assert-Equal $l[0].Kind 'interactive' 'kind'
+    $e2 = New-TestEnv
+    Assert-Equal @([CcDash.Analytics]::new((New-LoadedStore $e2)).ReadLiveSessions()).Count 0 'no sessions dir'
+}
+Test-Case 'live: a reused PID (process started after the session) does not count' {
+    $e = New-TestEnv
+    $procStart = ([DateTimeOffset](Get-Process -Id $PID).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+    $dir = Join-Path $e.ClaudeDir 'sessions'
+    [void][IO.Directory]::CreateDirectory($dir)
+    $mk = { param($Name, $Started) [IO.File]::WriteAllText((Join-Path $dir $Name), (@{ pid = $PID; sessionId = $Name; status = 'idle'; startedAt = $Started; updatedAt = $Started } | ConvertTo-Json -Compress), $Utf8) }
+    & $mk 'old.json' ($procStart - 3600000)
+    & $mk 'ok.json' ($procStart + 1000)
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-SetEqual (@($an.ReadLiveSessions()) | ForEach-Object Sid) @('ok.json') 'only the session that started after the process'
+}
+Test-Case 'live: working/idle/waiting counts and today totals' {
+    $e = New-TestEnv
+    $dead = Get-DeadPid
+    Write-LiveSession $e "$PID.json" $PID 'S-LT' 'busy' 'work session'
+    Write-LiveSession $e "$PID-b.json" $PID 'SL2' 'idle'
+    Write-LiveSession $e "$PID-c.json" $PID 'SL3' 'waiting'
+    Write-LiveSession $e "$dead.json" $dead 'SL4' 'busy'
+    $now = Get-NowMs
+    $midnight = [DateTimeOffset]::new([datetime]::Today).ToUnixTimeMilliseconds()
+    $t = [math]::Max($midnight + 1000, $now - 120000)
+    $y = $midnight - 2 * $MS_HOUR
+    Add-Lines (Get-TranscriptPath $e 'S-LT') @(
+        (New-UserLine -Sid S-LT -Uuid ly1 -Ts $y -Content 'yesterday prompt'),
+        (New-StdStepLine -Sid S-LT -Ts $y -MsgId my1 -Tools @((New-ToolUse 'ty1' 'Bash'))),
+        (New-UserLine -Sid S-LT -Uuid lt1 -Ts $t -Content 'today 1'),
+        (New-UserLine -Sid S-LT -Uuid lt2 -Ts ($t + 1000) -Content 'today 2'),
+        (New-StdStepLine -Sid S-LT -Ts ($t + 2000) -MsgId mt1 -Tools @((New-ToolUse 'tt1' 'Bash'), (New-ToolUse 'tt2' 'Read'))),
+        (New-StdStepLine -Sid S-LT -Ts ($t + 3000) -MsgId mt2 -Tools @((New-ToolUse 'tt3' 'Edit'))),
+        (New-EditResultLine -Sid S-LT -Uuid le1 -Ts ($t + 4000) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('-a', '+b', '+c'))) }),
+        (New-EditResultLine -Sid S-LT -Uuid le2 -Ts ($t + 5000) -Result @{ type = 'create'; filePath = 'C:\work\alpha\b.txt'; content = "1`n2`n3" }),
+        (New-CompactLine -Sid S-LT -Uuid lc1 -Ts ($t + 6000))
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Live())
+    Assert-Equal $r.counts.working 1 'working'; Assert-Equal $r.counts.idle 1 'idle'; Assert-Equal $r.counts.waiting 1 'waiting (dead PID not counted)'
+    Write-LiveSession $e 'unknown.json' $PID 'SL6' 'something-new'
+    Assert-Equal (ConvertTo-Plain ($an.Live())).counts.idle 2 'unknown status counts as idle'
+    Assert-Equal @($an.ReadLiveSessions()).Count 4 'files with the same pid are separate sessions'
+    Assert-Equal $r.today.prompts 2 'today prompts'
+    Assert-Equal $r.today.toolCalls 3 'today tool calls'
+    Assert-Equal $r.today.linesAdded 5 'today lines added'; Assert-Equal $r.today.linesRemoved 1 'today lines removed'
+    Assert-Equal $r.today.compactions 1 'today compactions'
+    Assert-Equal $r.today.steps 2 'today steps'; Assert-Equal $r.today.raw 2320000 'today raw'; Assert-Near $r.today.valueUsd 3.72 'today value' 1e-6
+    $live = @($r.sessions | Where-Object { $_.live })
+    Assert-SetEqual ($live | ForEach-Object sid) @('S-LT', 'SL2', 'SL3') 'live rows'
+    $row = $live | Where-Object sid -eq 'S-LT'
+    Assert-Equal $row.steps 3 'session steps cover all time'; Assert-Equal $row.project 'alpha' 'project'; Assert-Equal $row.group 'working' 'group'
+    Assert-Equal $row.name 'work session' 'name'
+    Assert-Equal $r.store.steps 3 'store steps'
+}
+Test-Case 'live: five-hour and weekly windows from the real clock' {
+    $e = New-TestEnv -FiveHourBudget 40 -WeeklyBudget 100
+    $now = Get-NowMs
+    $t1 = $now - 8 * $MS_HOUR; $t2 = $now - $MS_HOUR
+    $mk = { param($Ts, $Id) New-AssistantLine -Ts $Ts -MsgId $Id -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    Add-Lines (Get-TranscriptPath $e 'S1') @((& $mk $t1 'w1'), (& $mk $t2 'w2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    $f = $r.windows.fiveHour
+    Assert-Equal $f.active $true 'active'
+    Assert-Equal $f.start ($t2 - ($t2 % $MS_HOUR)) 'start snapped to the hour'
+    Assert-Equal $f.end ($f.start + 5 * $MS_HOUR) 'end'
+    Assert-Equal $f.steps 1 'only the step inside the window'; Assert-Near $f.valueUsd 4 'value'; Assert-Near $f.pct 10 'pct of budget'; Assert-Equal $f.budgetUsd 40 'budget'
+    $w = $r.windows.weekly
+    Assert-Equal $w.active $true 'weekly active'; Assert-Equal $w.steps 2 'weekly steps (rolling 7 days)'; Assert-Near $w.valueUsd 8 'weekly value'; Assert-Near $w.pct 8 'weekly pct'
+    Assert-Equal $r.windows.weeklyAnchorSet $false 'no anchor'
+    # no current window
+    $e2 = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e2 'S1') @((& $mk $t1 'w1'))
+    $s2 = New-LoadedStore $e2; [void]$s2.Scan($null)
+    $r2 = ConvertTo-Plain ([CcDash.Analytics]::new($s2).Live())
+    Assert-Equal $r2.windows.fiveHour.active $false 'inactive'; Assert-Equal $r2.windows.fiveHour.steps 0 'inactive steps'; Assert-Equal $r2.windows.fiveHour.pct $null 'no budget no pct'
+    # anchored week
+    $e3 = New-TestEnv -Anchor '2026-11-02T08:00:00Z'
+    $r3 = ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e3)).Live())
+    Assert-Equal $r3.windows.weeklyAnchorSet $true 'anchor set'
+    Assert-Equal ($r3.windows.weekly.end - $r3.windows.weekly.start) (7 * $MS_DAY) 'week length'
+    Assert-True ($r3.windows.weekly.start -le $r3.now -and $r3.now -lt $r3.windows.weekly.end) 'now inside the week'
+}
+function Write-PlanLimits($TestEnv, [long]$CapturedAt, $Five, $Week) {
+    $o = [ordered]@{ capturedAt = $CapturedAt }
+    if ($Five) { $o.fiveHour = $Five }
+    if ($Week) { $o.sevenDay = $Week }
+    [void][IO.Directory]::CreateDirectory($TestEnv.DataDir)
+    [IO.File]::WriteAllText((Join-Path $TestEnv.DataDir 'ratelimits.json'), ($o | ConvertTo-Json -Compress), $Utf8)
+}
+Test-Case 'live: real plan limits from ratelimits.json' {
+    $e = New-TestEnv -FiveHourBudget 999 -WeeklyBudget 100
+    $now = Get-NowMs
+    $mk = { param($Ts, $Id) New-AssistantLine -Ts $Ts -MsgId $Id -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    Add-Lines (Get-TranscriptPath $e 'S1') @((& $mk ($now - 3 * $MS_HOUR) 'p1'), (& $mk ($now - $MS_HOUR) 'p2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 2 * $MS_HOUR) @{ usedPct = 20; resetsAt = $now + $MS_HOUR } @{ usedPct = 2; resetsAt = $now + 3 * $MS_DAY }
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    $f = $r.windows.fiveHour
+    Assert-Equal $f.source 'plan' 'five source'; Assert-Equal $f.planPct 20 'five plan pct'
+    Assert-Equal $f.start ($now - 4 * $MS_HOUR) 'five start from resets_at'; Assert-Equal $f.end ($now + $MS_HOUR) 'five end = resets_at'
+    Assert-Equal $f.budgetSource 'plan' 'implied budget'; Assert-Near $f.budgetUsd 20 'value before reading / 20 %'
+    Assert-Near $f.pct 40 'plan pct plus value since reading at the implied budget'; Assert-Equal $f.steps 2 'steps'
+    $w = $r.windows.weekly
+    Assert-Equal $w.source 'plan' 'week source'; Assert-Equal $w.budgetSource 'config' 'reading under 5 % falls back to config budget'
+    Assert-Near $w.pct 6 'week pct = 2 + 4/100'; Assert-Equal $w.end ($now + 3 * $MS_DAY) 'week end'
+    Assert-Equal $r.windows.weeklyAnchorSet $true 'a real week counts as anchored'
+}
+Test-Case 'live: expired plan window still calibrates the estimate' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $mk = { param($Ts, $Id) New-AssistantLine -Ts $Ts -MsgId $Id -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    $reset = $now - 30 * 60000
+    # Up to 10 min ago but inside the current clock hour: x1's 5-hour window ends at the top of this hour,
+    # so x2 must start the new window at any time of day.
+    $t3 = $now - [Math]::Min(10 * 60000, $now % $MS_HOUR)
+    Add-Lines (Get-TranscriptPath $e 'S1') @((& $mk ($now - 5 * $MS_HOUR) 'x1'), (& $mk $t3 'x2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - $MS_HOUR) @{ usedPct = 50; resetsAt = $reset } $null
+    $f = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Equal $f.source 'estimate' 'expired reading is not current'
+    Assert-Equal $f.start ([Math]::Max($reset, $t3 - ($t3 % $MS_HOUR))) 'new window follows the known reset'
+    Assert-Near $f.budgetUsd 8 'budget implied by the old window'; Assert-Near $f.pct 50 'estimate at the implied budget'
+    # broken file: estimate, no error; the budget from the earlier reading is remembered
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'ratelimits.json'), '{', $Utf8)
+    $f2 = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Equal $f2.source 'estimate' 'bad JSON falls back'; Assert-Near $f2.budgetUsd 8 'remembered budget'; Assert-Near $f2.pct 50 'estimate at the remembered budget'
+}
+function Write-ModelLimits($TestEnv, [long]$CapturedAt, [object[]]$Windows, $Week = $null) {
+    [void][IO.Directory]::CreateDirectory($TestEnv.DataDir)
+    $o = [ordered]@{ capturedAt = $CapturedAt; windows = $Windows }
+    if ($Week) { $o.week = $Week }
+    [IO.File]::WriteAllText((Join-Path $TestEnv.DataDir 'ratelimits-models.json'), ($o | ConvertTo-Json -Compress -Depth 4), $Utf8)
+}
+Test-Case 'live: per-model weekly limits from ratelimits-models.json' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $mk = { param($Ts, $Id, $Model) New-AssistantLine -Ts $Ts -MsgId $Id -Model $Model -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (& $mk ($now - 2 * $MS_DAY) 'f1' 'claude-fable-5-2'), (& $mk ($now - $MS_HOUR) 'f2' 'claude-fable-5-2'),
+        (& $mk ($now - $MS_HOUR) 'o1' 'claude-opus-5-5'), (& $mk ($now - 8 * $MS_DAY) 'f0' 'claude-fable-5-2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $a = [CcDash.Analytics]::new($s)
+    Assert-Equal @((ConvertTo-Plain $a.Live()).windows.models).Count 0 'no file: no model gauges'
+    Write-ModelLimits $e ($now - 2 * $MS_HOUR) @(
+        [ordered]@{ name = 'Fable'; usedPct = 60; resetsAt = $now + 3 * $MS_DAY },
+        [ordered]@{ name = 'Old'; usedPct = 10; resetsAt = $now - $MS_HOUR },
+        [ordered]@{ name = ''; usedPct = 5; resetsAt = $now + $MS_DAY }, [ordered]@{ name = 'Bad'; usedPct = 'x' },
+        [ordered]@{ name = 'Opus only'; usedPct = 30; resetsAt = $now + 3 * $MS_DAY },
+        [ordered]@{ name = 'Unknown'; usedPct = 40; resetsAt = 0 })
+    $m = @((ConvertTo-Plain $a.Live()).windows.models)
+    Assert-Equal $m.Count 4 'empty name and non-numeric % dropped'
+    Assert-True ($m[2].valueUsd -gt 0) 'a name with more words matches on its first word (the Opus step)'
+    Assert-Equal $m[3].current $true 'unknown reset: the % stays current'; Assert-Equal $m[3].resetKnown $false 'reset unknown'
+    Assert-Equal $m[3].valueUsd 0 'unknown reset: no window, no value'; Assert-Equal $m[0].resetKnown $true 'known reset'
+    Assert-Equal $m[0].name 'Fable' 'name'; Assert-Equal $m[0].current $true 'current'; Assert-Equal $m[0].planPct 60 'plan pct'
+    Assert-Equal $m[0].start ($now - 4 * $MS_DAY) 'start = reset - 7 days'; Assert-Equal $m[0].end ($now + 3 * $MS_DAY) 'end = reset'
+    # All steps have the same size: f2 is the one Fable step since the reading, f1 and f2 are in the window.
+    Assert-True ($m[0].sinceUsd -gt 0) 'Fable value since the reading'
+    Assert-Near $m[0].valueUsd (2 * $m[0].sinceUsd) 'only Fable steps inside the window'
+    Assert-Equal $m[1].current $false 'a window whose reset has passed is not current'; Assert-Equal $m[1].valueUsd 0 'no value for it'
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'ratelimits-models.json'), '{', $Utf8)
+    Assert-Equal @((ConvertTo-Plain $a.Live()).windows.models).Count 4 'bad JSON keeps the last good reading'
+}
+Test-Case 'config: fableWeight defaults to 2.5 and ignores bad values' {
+    Assert-Near ([CcDash.Config]::FromJson('{}').FableWeight) 2.5 'default'
+    Assert-Near ([CcDash.Config]::FromJson('{"fableWeight": 3}').FableWeight) 3 'number'
+    Assert-Near ([CcDash.Config]::FromJson('{"fableWeight": "2"}').FableWeight) 2 'numeric string'
+    foreach ($bad in '0', '-1', '"abc"', 'null', '100') { Assert-Near ([CcDash.Config]::FromJson("{`"fableWeight`": $bad}").FableWeight) 2.5 "bad value $bad" }
+}
+# 1M input tokens: $4 for Opus 5.5, $8 for Fable 5.2 (pricing.json).
+function New-InputStep([long]$Ts, [string]$Id, [string]$Model = 'claude-opus-5-5') {
+    New-AssistantLine -Ts $Ts -MsgId $Id -Model $Model -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0)
+}
+Test-Case 'plan weight: Fable counts fableWeight times its list value in the % math, not in the shown value' {
+    $e = New-TestEnv -FiveHourBudget 999
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 3 * $MS_HOUR) 'p1'), (New-InputStep ($now - $MS_HOUR) 'f1' 'claude-fable-5-2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 2 * $MS_HOUR) @{ usedPct = 10; resetsAt = $now + $MS_HOUR } $null
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    $f = $r.windows.fiveHour
+    Assert-Near $f.budgetUsd 40 'budget from the Opus step before the reading ($4 / 10 %)'
+    Assert-Near $f.valueUsd 12 'shown value is the plain list value ($4 + $8)'
+    Assert-Near $f.planValueUsd 24 'plan value: $4 Opus + 2.5 x $8 Fable'
+    Assert-Near $f.pct 60 '10 % + 2.5 x $8 / $40'
+    Assert-Near $r.windows.fableWeight 2.5 'weight sent to the page'
+}
+Test-Case 'plan weight: the implied budget and the estimate use the weighted value too' {
+    $e = New-TestEnv -WeeklyBudget 100 -FableWeight 3
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 3 * $MS_HOUR) 'f1' 'claude-fable-5-2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.weekly
+    Assert-Equal $w.budgetSource 'config' 'no reading: config budget'
+    Assert-Near $w.pct 24 'estimate: 3 x $8 / $100'
+    Write-PlanLimits $e ($now - 2 * $MS_HOUR) @{ usedPct = 20; resetsAt = $now + $MS_HOUR } $null
+    $f = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Near $f.budgetUsd 120 'implied budget: 3 x $8 / 20 %'
+}
+Test-Case 'plan weight: budgets learned with another weight are dropped, the reset time is kept' {
+    $e = New-TestEnv
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    $mem = Join-Path $e.DataDir 'plan-memory.json'
+    [IO.File]::WriteAllText($mem, '{"version":1,"weekAnchor":1790000000000,"fiveBudgetUsd":50,"weekBudgetUsd":900,"fiveSamples":[{"resetsAt":1790000000000,"budgetUsd":50}]}', $Utf8)
+    $m = [CcDash.Analytics]::new((New-LoadedStore $e)).Memory()
+    Assert-Equal $m.WeekAnchor 1790000000000 'anchor kept'
+    Assert-Equal $m.WeekBudgetUsd 0 'unweighted week budget dropped'; Assert-Equal $m.FiveBudgetUsd 0 'five budget dropped'
+    Assert-Equal $m.FiveSamples.Count 0 'samples dropped'
+    # Learned at weight 2.5: kept with 2.5, dropped when the config weight changes.
+    [IO.File]::WriteAllText($mem, '{"version":2,"fableWeight":2.5,"weekAnchor":1790000000000,"fiveBudgetUsd":50,"weekBudgetUsd":900,"fiveSamples":[]}', $Utf8)
+    Assert-Equal ([CcDash.Analytics]::new((New-LoadedStore $e)).Memory().WeekBudgetUsd) 0 'version 2 counted excluded sessions: dropped'
+    [IO.File]::WriteAllText($mem, '{"version":3,"fableWeight":2.5,"weekAnchor":1790000000000,"fiveBudgetUsd":50,"weekBudgetUsd":900,"fiveSamples":[]}', $Utf8)
+    Assert-Near ([CcDash.Analytics]::new((New-LoadedStore $e)).Memory().WeekBudgetUsd) 900 'same weight: kept'
+    $e3 = New-TestEnv -FableWeight 3; [void][IO.Directory]::CreateDirectory($e3.DataDir)
+    Copy-Item $mem (Join-Path $e3.DataDir 'plan-memory.json')
+    Assert-Equal ([CcDash.Analytics]::new((New-LoadedStore $e3)).Memory().WeekBudgetUsd) 0 'other weight: dropped'
+    # The next good reading writes the memory again in the new format, with the current weight.
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e3 'S1') @((New-InputStep ($now - 3 * $MS_HOUR) 'p1'))
+    $s3 = New-LoadedStore $e3; [void]$s3.Scan($null)
+    Write-PlanLimits $e3 ($now - 2 * $MS_HOUR) @{ usedPct = 10; resetsAt = $now + $MS_HOUR } $null
+    [void][CcDash.Analytics]::new($s3).Live()
+    $saved = Get-Content -Raw (Join-Path $e3.DataDir 'plan-memory.json') | ConvertFrom-Json
+    Assert-Equal ([int]$saved.version) 3 'rewritten as version 3'; Assert-Near $saved.fableWeight 3 'with the current weight'
+    Assert-Equal ([long]$saved.weekAnchor) 1790000000000 'anchor still there'
+}
+Test-Case 'config: planRates keeps valid ranges, sorted, without overlaps' {
+    $j = '{"planRates":[' +
+        '{"from":"2026-12-24T00:00:00Z","to":"2026-12-31T00:00:00Z","rate":0.5},' +
+        '{"from":"2026-12-01T00:00:00","to":"2026-12-02T00:00:00Z","rate":"2"},' +
+        '{"from":"2026-12-25T00:00:00Z","to":"2027-01-02T00:00:00Z","rate":0.25},' +
+        '{"from":"2026-12-10T00:00:00Z","to":"2026-12-09T00:00:00Z","rate":0.5},' +
+        '{"from":"2026-12-11T00:00:00Z","to":"2026-12-12T00:00:00Z","rate":0},' +
+        '{"from":"2026-12-13T00:00:00Z","to":"2026-12-14T00:00:00Z","rate":11},' +
+        '{"from":"nope","to":"2026-12-14T00:00:00Z","rate":0.5},' +
+        '{"from":"2026-12-15T00:00:00Z","to":"2026-12-16T00:00:00Z"}, 5]}'
+    $c = [CcDash.Config]::FromJson($j)
+    Assert-Equal $c.PlanRates.Count 2 'two valid, non-overlapping ranges'
+    Assert-Equal $c.PlanRates[0].From (Get-Ms 2026 12 1) 'sorted; no offset means UTC'; Assert-Near $c.PlanRates[0].Rate 2 'numeric string rate'
+    Assert-Equal $c.PlanRates[1].To (Get-Ms 2026 12 31) 'the overlapping later range is left out'
+    Assert-Near $c.PlanRateAt((Get-Ms 2026 12 24)) 0.5 'start is inside'; Assert-Near $c.PlanRateAt((Get-Ms 2026 12 31)) 1 'end is outside'
+    Assert-Near $c.PlanRateAt((Get-Ms 2026 12 20)) 1 'between ranges'
+    Assert-Equal ([CcDash.Config]::FromJson('{}').PlanRates.Count) 0 'none by default'
+}
+function Set-PlanRates($TestEnv, [object[]]$Ranges) {
+    $TestEnv.Cfg.PlanRates = [CcDash.Config]::FromJson((@{ planRates = $Ranges } | ConvertTo-Json -Compress -Depth 4)).PlanRates
+}
+Test-Case 'plan rate: use in a rate range counts at that rate in the % math and the budget, not in the shown value' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Set-PlanRates $e @(@{ from = (Get-Iso ($now - 2 * $MS_HOUR - 1000)); to = (Get-Iso ($now + $MS_DAY)); rate = 0.5 })
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 3 * $MS_HOUR) 'p1'), (New-InputStep ($now - 2 * $MS_HOUR) 'p2'), (New-InputStep ($now - $MS_HOUR) 'p3'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 90 * $MS_MIN) @{ usedPct = 15; resetsAt = $now + $MS_HOUR } $null
+    $f = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Near $f.budgetUsd 40 'implied budget: ($4 + 0.5 x $4) / 15 %'
+    Assert-Near $f.valueUsd 12 'shown value: plain list value'; Assert-Near $f.planValueUsd 8 'plan value: $4 + 2 x 0.5 x $4'
+    Assert-Near $f.pct 20 '15 % + 0.5 x $4 / $40'
+    Assert-Near $f.rate 0.5 'current rate sent to the page'; Assert-True ($f.rateUntil -gt $now) 'with its end'
+    Assert-Equal $f.rated $true 'the window holds rated use'; Assert-Equal $f.hasFable $false 'and no Fable'
+}
+Test-Case 'plan rate: a range that has not started yet keeps the learned budgets' {
+    $e = New-TestEnv
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    $now = Get-NowMs
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'plan-memory.json'),
+        ('{"version":3,"fableWeight":2.5,"weekAnchor":1790000000000,"weekBudgetUsd":900,"fiveSamples":[{"resetsAt":' + ($now - $MS_HOUR) + ',"budgetUsd":40}]}'), $Utf8)
+    Set-PlanRates $e @(@{ from = (Get-Iso ($now + $MS_DAY)); to = (Get-Iso ($now + 2 * $MS_DAY)); rate = 0.5 })
+    $m = [CcDash.Analytics]::new((New-LoadedStore $e)).Memory()
+    Assert-Near $m.WeekBudgetUsd 900 'week kept'; Assert-Equal $m.FiveSamples.Count 1 'samples kept'
+}
+Test-Case 'plan rate: changed ranges drop the budgets learned over them, earlier five-hour samples stay' {
+    $e = New-TestEnv
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    $mem = Join-Path $e.DataDir 'plan-memory.json'
+    $from = Get-Ms 2026 6 1 12
+    $old = '{"version":3,"fableWeight":2.5,"weekAnchor":1790000000000,"fiveBudgetUsd":50,"weekBudgetUsd":900,' +
+        '"fiveSamples":[{"resetsAt":' + ($from - $MS_HOUR) + ',"budgetUsd":40},{"resetsAt":' + ($from + $MS_HOUR) + ',"budgetUsd":100}]'
+    [IO.File]::WriteAllText($mem, $old + '}', $Utf8)
+    $m = [CcDash.Analytics]::new((New-LoadedStore $e)).Memory()
+    Assert-Equal $m.FiveSamples.Count 2 'no ranges on either side: kept'; Assert-Near $m.WeekBudgetUsd 900 'week kept'
+    Set-PlanRates $e @(@{ from = (Get-Iso $from); to = (Get-Iso ($from + 7 * $MS_DAY)); rate = 0.5 })
+    $m = [CcDash.Analytics]::new((New-LoadedStore $e)).Memory()
+    Assert-Equal $m.FiveSamples.Count 1 'the window that ends after the new range starts is dropped'
+    Assert-Near $m.FiveBudgetUsd 40 'median of what is left'; Assert-Equal $m.WeekBudgetUsd 0 'week budget dropped'
+    Assert-Equal $m.WeekAnchor 1790000000000 'anchor kept'
+    $same = $old + ',"planRates":[{"from":' + $from + ',"to":' + ($from + 7 * $MS_DAY) + ',"rate":0.5}]}'
+    [IO.File]::WriteAllText($mem, $same, $Utf8)
+    $m = [CcDash.Analytics]::new((New-LoadedStore $e)).Memory()
+    Assert-Equal $m.FiveSamples.Count 2 'learned with the same ranges: kept'; Assert-Near $m.WeekBudgetUsd 900 'week kept'
+}
+Test-Case 'plan reset: a reset before the reading makes the budget count from it' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 4 * $MS_HOUR) 'p1'), (New-InputStep ($now - 2 * $MS_HOUR) 'p2'), (New-InputStep ($now - 30 * $MS_MIN) 'p3'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - $MS_HOUR) @{ usedPct = 10; resetsAt = $now + $MS_HOUR } @{ usedPct = 10; resetsAt = $now + $MS_DAY }
+    $a = [CcDash.Analytics]::new($s)
+    Assert-True $a.ChangePlanReset($now - 3 * $MS_HOUR, $false) 'recorded'
+    $r = ConvertTo-Plain $a.Live()
+    foreach ($g in $r.windows.fiveHour, $r.windows.weekly) {
+        Assert-Near $g.budgetUsd 40 'only the step after the reset: $4 / 10 %'
+        Assert-Near $g.valueUsd 8 'value from the reset on'; Assert-Near $g.pct 20 '10 % + $4 / $40'
+        Assert-Equal $g.resetAfterReading $false 'reset before the reading'; Assert-Equal $g.resetAt ($now - 3 * $MS_HOUR) 'reset time sent'
+    }
+    Assert-Equal @($r.windows.planResets).Count 1 'listed for the page'
+    $saved = Get-Content -Raw (Join-Path $e.DataDir 'plan-memory.json') | ConvertFrom-Json
+    Assert-Near $saved.weekBudgetUsd 40 'learned again at once'
+}
+Test-Case 'plan reset: a reset after the reading counts from it, without the reading''s %' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 3 * $MS_HOUR) 'p1'), (New-InputStep ($now - 30 * $MS_MIN) 'p2'),
+        (New-InputStep ($now - 20 * $MS_MIN) 'f1' 'claude-fable-5-2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 2 * $MS_HOUR) @{ usedPct = 10; resetsAt = $now + $MS_HOUR } $null
+    Write-ModelLimits $e ($now - 2 * $MS_HOUR) @(, [ordered]@{ name = 'Fable'; usedPct = 30; resetsAt = $now + $MS_DAY })
+    $a = [CcDash.Analytics]::new($s)
+    [void]$a.ChangePlanReset($now - $MS_HOUR, $false)
+    $r = ConvertTo-Plain $a.Live()
+    $f = $r.windows.fiveHour
+    Assert-Near $f.budgetUsd 40 'budget from the reading before the reset'
+    Assert-Equal $f.resetAfterReading $true 'flagged'; Assert-Equal $f.hasFable $true 'Fable in the window'; Assert-Equal $f.rated $false 'no rate'
+    Assert-Near $f.valueUsd 12 'value since the reset only'; Assert-Near $f.pct 60 '($4 + 2.5 x $8) / $40, without the 10 %'
+    $mg = @($r.windows.models)[0]
+    Assert-Equal $mg.planPct 0 'Fable gauge: the old % is gone'; Assert-Equal $mg.resetAfterReading $true 'flagged'
+    Assert-Near $mg.valueUsd 8 'Fable value since the reset'
+}
+Test-Case 'plan drop: a lower /usage weekly % in the same window is a suggested reset, not a reading' {
+    $e = New-TestEnv
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    $now = Get-NowMs
+    $weekEnd = $now + 2 * $MS_DAY
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'plan-memory.json'), '{"version":3,"fableWeight":2.5,"weekBudgetUsd":100,"fiveSamples":[]}', $Utf8)
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 5 * $MS_HOUR) 'p0'), (New-InputStep ($now - 2 * $MS_HOUR) 'p1'), (New-InputStep ($now - $MS_HOUR) 'p2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 3 * $MS_HOUR) $null @{ usedPct = 70; resetsAt = $weekEnd }
+    # /usage prints the reset to the minute in another form: the same window within 90 minutes.
+    Write-ModelLimits $e ($now - 10 * $MS_MIN) @() @{ usedPct = 8; resetsAt = $weekEnd + 30 * $MS_MIN }
+    $a = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain $a.Live()
+    Assert-Near $r.windows.weekly.planPct 70 'the higher status line reading stays until a reset is recorded'
+    $d = $r.windows.planDrop
+    Assert-True ($null -ne $d) 'drop reported'
+    Assert-Equal $d.from ($now - 3 * $MS_HOUR) 'from the higher reading'; Assert-Equal $d.to ($now - 10 * $MS_MIN) 'to the lower one'
+    Assert-Near $d.fromPct 70 'from %'; Assert-Near $d.toPct 8 'to %'
+    Assert-Equal $d.suggestedAt ($now - 2 * $MS_HOUR - $MS_MIN) 'suggested: just before the use that makes 8 % of $100'
+    Assert-True $a.ChangePlanReset($d.suggestedAt, $false) 'recorded'
+    $r = ConvertTo-Plain $a.Live()
+    Assert-Equal $r.windows.planDrop $null 'no drop once a reset is recorded between the readings'
+    $w = $r.windows.weekly
+    Assert-Near $w.planPct 8 'the /usage reading is used'; Assert-Equal $w.capturedAt ($now - 10 * $MS_MIN) 'with its time'
+    Assert-Equal $w.end $weekEnd 'with the status line''s exact reset time'
+    Assert-Near $w.budgetUsd 100 'budget from the use since the reset: $8 / 8 %'
+}
+Test-Case 'plan drop: the week''s own capture time counts, not the time the status line last wrote the file' {
+    $e = New-TestEnv
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    $now = Get-NowMs
+    $weekEnd = $now + 2 * $MS_DAY
+    # The week was reported 3 h ago; a 5-hour change rewrote the file 5 minutes ago and kept that week.
+    $o = [ordered]@{ capturedAt = $now - 5 * $MS_MIN
+        fiveHour = [ordered]@{ usedPct = 10; resetsAt = $now + $MS_HOUR; capturedAt = $now - 5 * $MS_MIN }
+        sevenDay = [ordered]@{ usedPct = 70; resetsAt = $weekEnd; capturedAt = $now - 3 * $MS_HOUR } }
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'ratelimits.json'), ($o | ConvertTo-Json -Compress), $Utf8)
+    Write-ModelLimits $e ($now - $MS_HOUR) @() @{ usedPct = 8; resetsAt = $weekEnd }
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e)).Live())).windows
+    Assert-True ($null -ne $w.planDrop) 'the /usage reading is newer than the week, so the drop shows'
+    Assert-Equal $w.planDrop.from ($now - 3 * $MS_HOUR) 'from the week''s own time'
+    Assert-Equal $w.weekly.capturedAt ($now - 3 * $MS_HOUR) 'the kept week keeps its time'
+    # A window time after the reading's own time is not trusted.
+    $o.sevenDay.capturedAt = $now + $MS_HOUR
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'ratelimits.json'), ($o | ConvertTo-Json -Compress), $Utf8)
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e)).Live())).windows
+    Assert-Equal $w.weekly.capturedAt ($now - 5 * $MS_MIN) 'clamped to the reading''s time'
+    Assert-Equal $w.planDrop $null 'the /usage reading is then older: no drop'
+}
+Test-Case 'plan drop: a newer /usage weekly reading replaces the status line; small drops and older windows do not' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $weekEnd = $now + 2 * $MS_DAY
+    $s = New-LoadedStore $e
+    Write-PlanLimits $e ($now - 3 * $MS_HOUR) $null @{ usedPct = 50; resetsAt = $weekEnd }
+    Write-ModelLimits $e ($now - $MS_HOUR) @() @{ usedPct = 55; resetsAt = $weekEnd }
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
+    Assert-Near $w.weekly.planPct 55 'higher and newer: used'; Assert-Equal $w.planDrop $null 'no drop'
+    Write-ModelLimits $e ($now - 30 * $MS_MIN) @() @{ usedPct = 48; resetsAt = $weekEnd }
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
+    Assert-Near $w.weekly.planPct 50 'within rounding: the status line stays'; Assert-Equal $w.planDrop $null 'no drop'
+    Write-ModelLimits $e ($now - 20 * $MS_MIN) @() @{ usedPct = 2; resetsAt = $weekEnd + 7 * $MS_DAY }
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
+    Assert-Near $w.weekly.planPct 2 'a later window: used'; Assert-Equal $w.planDrop $null 'not a drop'
+    Write-ModelLimits $e ($now - 10 * $MS_MIN) @() @{ usedPct = 90; resetsAt = $weekEnd - 7 * $MS_DAY }
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
+    Assert-Near $w.weekly.planPct 50 'an earlier window: ignored'
+}
+Test-Case 'plan reset: times out of range are refused; a reset can be removed' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $a = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Equal $a.ChangePlanReset($now + 10 * $MS_MIN, $false) $false 'future refused'
+    Assert-Equal $a.ChangePlanReset($now - 8 * $MS_DAY, $false) $false 'older than 7 days refused'
+    Assert-Equal $a.ChangePlanReset(0, $false) $false 'no time refused'
+    Assert-True $a.ChangePlanReset($now - $MS_HOUR, $false) 'recorded'
+    Assert-True $a.ChangePlanReset($now - $MS_HOUR, $false) 'twice is fine'
+    Assert-Equal $a.PlanResets().Count 1 'kept once'
+    Assert-Equal ([CcDash.Analytics]::new((New-LoadedStore $e))).PlanResets().Count 1 'saved to the file'
+    Assert-True $a.ChangePlanReset($now - $MS_HOUR, $true) 'removed'
+    Assert-Equal $a.PlanResets().Count 0 'gone'
+    [IO.File]::WriteAllText($a.PlanResetsPath, '{', $Utf8)
+    Assert-Equal ([CcDash.Analytics]::new((New-LoadedStore $e))).PlanResets().Count 0 'bad JSON: none'
+    Assert-True (Test-Path ($a.PlanResetsPath + '.bad')) 'the damaged file is kept aside'
+    foreach ($i in 1..55) { [void]$a.ChangePlanReset($now - $i * $MS_MIN, $false) }
+    Assert-Equal $a.PlanResets().Count 50 'at most 50 kept'
+    Assert-Equal $a.PlanResets()[0] ($now - 50 * $MS_MIN) 'the oldest go first'
+}
+Test-Case 'plan reset: recorded late, it drops the sample of the older window that holds it' {
+    $e = New-TestEnv
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    $now = Get-NowMs
+    $old = $now - 3 * $MS_HOUR
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'plan-memory.json'),
+        ('{"version":3,"fableWeight":2.5,"weekAnchor":1790000000000,"fiveSamples":[{"resetsAt":' + ($old - 6 * $MS_HOUR) + ',"budgetUsd":40},{"resetsAt":' + $old + ',"budgetUsd":200}]}'), $Utf8)
+    $a = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Near $a.Memory().FiveBudgetUsd 120 'median before'
+    Assert-True $a.ChangePlanReset($old - $MS_HOUR, $false) 'recorded'
+    Assert-Equal $a.Memory().FiveSamples.Count 1 'the window that holds the reset is dropped'
+    $saved = Get-Content -Raw (Join-Path $e.DataDir 'plan-memory.json') | ConvertFrom-Json
+    Assert-Near $saved.fiveBudgetUsd 40 'saved with the new median'
+    Assert-Equal @($saved.planRates).Count 0 'with the current (no) ranges'
+}
+function Set-ExcludedSessions($TestEnv, [string[]]$Sids) {
+    $p = Join-Path $TestEnv.Root 'excluded.txt'
+    [IO.File]::WriteAllText($p, (($Sids -join "`r`n") + "`r`n"), $Utf8)
+    $TestEnv.Cfg.ExcludedSessionsPath = $p
+}
+function New-CliStep([string]$Sid, [long]$Ts, [string]$Model = 'claude-opus-5-5') {
+    New-AssistantLine -Sid $Sid -Ts $Ts -Model $Model -Entry 'sdk-cli' -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0)
+}
+Test-Case 'excluded: listed sessions are left out of the plan gauges, not out of the totals' {
+    $e = New-TestEnv -FiveHourBudget 999
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 3 * $MS_HOUR) 'p1'), (New-InputStep ($now - $MS_HOUR) 'p2' 'claude-fable-5-2'))
+    Add-Lines (Get-TranscriptPath $e 'X1') @((New-CliStep 'X1' ($now - 3 * $MS_HOUR)), (New-CliStep 'X1' ($now - $MS_HOUR) 'claude-fable-5-2'))
+    Set-ExcludedSessions $e @('X1')
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 2 * $MS_HOUR) @{ usedPct = 10; resetsAt = $now + $MS_HOUR } @{ usedPct = 10; resetsAt = $now + $MS_DAY }
+    Write-ModelLimits $e ($now - 2 * $MS_HOUR) @(, [ordered]@{ name = 'Fable'; usedPct = 20; resetsAt = $now + $MS_DAY })
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    foreach ($g in $r.windows.fiveHour, $r.windows.weekly) {
+        Assert-Near $g.budgetUsd 40 'budget from the own step only'; Assert-Near $g.valueUsd 12 'own value only'
+        Assert-Near $g.pct 60 'projection from own use only'; Assert-Equal $g.steps 2 'own steps only'
+    }
+    Assert-Near @($r.windows.models)[0].valueUsd 8 'Fable gauge: own Fable only'
+    Assert-Equal $r.store.steps 4 'their steps stay in the store'
+    $row = $r.sessions | Where-Object { $_.sid -eq 'X1' }
+    Assert-Equal $row.excluded $true 'row marked'; Assert-Near $row.valueUsd 12 'the row keeps its value'
+    Assert-Equal ($r.sessions | Where-Object { $_.sid -eq 'S1' }).excluded $false 'other rows not marked'
+}
+Test-Case 'excluded: their steps do not open a 5-hour window' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'X1') @((New-CliStep 'X1' ($now - 1000)))
+    Set-ExcludedSessions $e @('X1')
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour.active $false 'no window'
+}
+Test-Case 'excluded: the list is read again when it changes; a missing file means none' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'X1') @((New-CliStep 'X1' ($now - 1000)))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.IsExcluded('X1') $false 'no path set'
+    $e.Cfg.ExcludedSessionsPath = Join-Path $e.Root 'missing.txt'
+    Assert-Equal $s.IsExcluded('X1') $false 'missing file'
+    Set-ExcludedSessions $e @('OTHER')
+    Assert-Equal $s.IsExcluded('X1') $false 'not listed yet'
+    Set-ExcludedSessions $e @('OTHER', 'x1')
+    Assert-Equal $s.IsExcluded('X1') $true 'listed now (case does not matter)'
+    Assert-Equal $s.IsExcluded($null) $false 'null'
+}
+Test-Case 'excluded: untitled sessions are named from their first prompt' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $prompts = @{ X1 = "# Goal: check the example texts`n`nMore text"; X2 = "`n  ## Context: " + ('long ' * 40); X3 = 'Count the files'; X4 = 'https://example.com is down'; X5 = 'C: is full' }
+    foreach ($k in $prompts.Keys) {
+        Add-Lines (Get-TranscriptPath $e $k) @((New-UserLine -Sid $k -Ts ($now - 5000) -Content $prompts[$k] -Entry 'sdk-cli'), (New-CliStep $k ($now - 1000)))
+    }
+    Add-Lines (Get-TranscriptPath $e 'N1') @((New-UserLine -Sid 'N1' -Ts ($now - 5000) -Content '# Goal: not listed'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['X1'].Name $null 'not listed: no name'
+    Set-ExcludedSessions $e @('X1', 'X2', 'X3', 'X4', 'X5', 'NOTRANSCRIPT')
+    [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['X1'].Name 'check the example texts' 'heading and label removed'
+    Assert-True ($s.Sessions['X2'].Name -match '^long .*…$' -and $s.Sessions['X2'].Name.Length -le 90) 'long line cut'
+    Assert-Equal $s.Sessions['X3'].Name 'Count the files' 'plain first line'
+    Assert-Equal $s.Sessions['X4'].Name 'https://example.com is down' 'an address is no label'; Assert-Equal $s.Sessions['X5'].Name 'C: is full' 'nor is a drive'
+    Assert-Equal $s.Sessions['N1'].Name $null 'other sessions are not named'
+    Assert-Equal $s.Sessions['X1'].Title $null 'not stored as the title'
+    # The setting can change between two starts: the name follows it.
+    $e.Cfg.FeedShowText = $false
+    $s2 = New-LoadedStore $e; [void]$s2.Scan($null)
+    Assert-Equal $s2.Sessions['X1'].Name $null 'setting off after it was named'
+}
+Test-Case 'excluded: a secret is masked in the name, and a late prompt is still found' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $key = 'sk-ant-api03-' + ('a1B2' * 12)
+    Add-Lines (Get-TranscriptPath $e 'X1') @((New-UserLine -Sid 'X1' -Ts ($now - 5000) -Content "Use $key for the call"))
+    Add-Lines (Get-TranscriptPath $e 'X2') @((New-UserLine -Sid 'X2' -Ts ($now - 5000) -Content 'only a note' -Meta))
+    Set-ExcludedSessions $e @('X1', 'X2')
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-True ($s.Sessions['X1'].Name -like 'Use *' -and $s.Sessions['X1'].Name -notlike '*a1B2*') 'key masked'
+    Assert-Equal $s.Sessions['X2'].Name $null 'no prompt yet'
+    Add-Lines (Get-TranscriptPath $e 'X2') @((New-UserLine -Sid 'X2' -Ts ($now - 4000) -Content 'Count the files'))
+    [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['X2'].Name 'Count the files' 'found when it came'
+}
+Test-Case 'excluded: an excluded and a normal session never share a card' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    # F1 is a normal fork of the excluded X1; X2 is an excluded fork of the normal session S1.
+    $first = { param($Sid) New-UserLine -Sid $Sid -Ts ($now - $MS_HOUR) -Content 'hi' }
+    Add-Lines (Get-TranscriptPath $e 'X1') @((& $first 'X1'), (New-CliStep 'X1' ($now - $MS_HOUR)))
+    Add-Lines (Get-TranscriptPath $e 'S1') @((& $first 'S1'), (New-CliStep 'S1' ($now - $MS_HOUR)))
+    Add-Lines (Get-TranscriptPath $e 'F1') @((& $first 'X1'), (New-UserLine -Sid 'F1' -Ts ($now - 5000)), (New-CliStep 'F1' ($now - 4000)))
+    Add-Lines (Get-TranscriptPath $e 'X2') @((& $first 'S1'), (New-UserLine -Sid 'X2' -Ts ($now - 5000)), (New-CliStep 'X2' ($now - 4000)))
+    $s = New-LoadedStore $e; [void]$s.Scan($null); [void]$s.Scan($null)
+    Assert-Equal $s.ParentOf('F1').Item1 'X1' 'F1 is linked'; Assert-Equal $s.ParentOf('X2').Item1 'S1' 'X2 is linked'
+    Set-ExcludedSessions $e @('X1', 'X2')
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    Assert-SetEqual @($r.sessions | ForEach-Object sid) @('S1', 'F1', 'X1', 'X2') 'four cards'
+    foreach ($x in $r.sessions) { Assert-Near $x.valueUsd 4 "own value only: $($x.sid)" }
+    Assert-Equal $r.excludedSummary.count 2 'both counted'; Assert-Near $r.excludedSummary.valueUsd 8 'and only their value'
+}
+Test-Case 'excluded: feedShowText off keeps the prompt out of the name' {
+    $e = New-TestEnv -FeedShowText $false
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'X1') @((New-UserLine -Sid 'X1' -Ts ($now - 5000) -Content '# Goal: private words'), (New-CliStep 'X1' ($now - 1000)))
+    Set-ExcludedSessions $e @('X1')
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['X1'].Name $null 'no prompt text'
+}
+Test-Case 'excluded: they do not use up the places of other ended sessions' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $max = [CcDash.Analytics]::RecentEndedMax
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - $MS_DAY) 'p1'))
+    $ids = 1..($max + 3) | ForEach-Object { "X$_" }
+    foreach ($id in $ids) { Add-Lines (Get-TranscriptPath $e $id) @((New-CliStep $id ($now - 1000))) }
+    Set-ExcludedSessions $e $ids
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    Assert-Equal @($r.sessions | Where-Object { $_.sid -eq 'S1' }).Count 1 'the older normal session is still listed'
+    Assert-Equal @($r.sessions | Where-Object { $_.excluded }).Count $max 'their cards have their own limit'
+    Assert-Equal $r.excludedSummary.count ($max + 3) 'the summary counts all of them'
+    Assert-Near $r.excludedSummary.valueUsd (4 * ($max + 3)) 'and their value'
+}
+Test-Case 'excluded: off by default, and the label comes from the config' {
+    $c = [CcDash.Config]::FromJson('{}')
+    Assert-Equal $c.ExcludedSessionsPath '' 'no path'; Assert-Equal $c.ExcludedSessionsLabel 'Excluded' 'default label'
+    $c = [CcDash.Config]::FromJson('{"excludedSessionsPath": "C:\\x\\ids.txt", "excludedSessionsLabel": " Batch jobs "}')
+    Assert-Equal $c.ExcludedSessionsPath 'C:\x\ids.txt' 'path'; Assert-Equal $c.ExcludedSessionsLabel 'Batch jobs' 'label'
+    $shared = Get-Content -Raw (Join-Path $RepoRoot 'config.json') | ConvertFrom-Json
+    Assert-Equal $shared.excludedSessionsPath '' 'the shared config sets no path'
+}
+Test-Case 'plan memory: the last good budget survives a low reading and a restart' {
+    $e = New-TestEnv -FiveHourBudget 999
+    $now = Get-NowMs
+    $mk = { param($Ts, $Id) New-AssistantLine -Ts $Ts -MsgId $Id -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    Add-Lines (Get-TranscriptPath $e 'S1') @((& $mk ($now - 3 * $MS_HOUR) 'p1'), (& $mk ($now - $MS_HOUR) 'p2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 2 * $MS_HOUR) @{ usedPct = 20; resetsAt = $now + $MS_HOUR } $null
+    $f = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Near $f.budgetUsd 20 'implied budget'
+    Assert-True (Test-Path (Join-Path $e.DataDir 'plan-memory.json')) 'memory file written'
+    # A later reading under 5 % gives no budget of its own: the remembered one is used, not the config budget.
+    Write-PlanLimits $e ($now - 10 * $MS_MIN) @{ usedPct = 2; resetsAt = $now + $MS_HOUR } $null
+    $f2 = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Equal $f2.source 'plan' 'low reading is still current'
+    Assert-Equal $f2.budgetSource 'plan' 'budget from the plan, not config'; Assert-Near $f2.budgetUsd 20 'remembered budget after a low reading'
+    # No reading at all (new computer state, file removed): the memory alone still gives the estimate.
+    Remove-Item (Join-Path $e.DataDir 'ratelimits.json')
+    $f3 = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Equal $f3.source 'estimate' 'no reading'; Assert-Equal $f3.budgetSource 'plan' 'remembered'
+    Assert-Near $f3.budgetUsd 20 'remembered budget without a reading'; Assert-Near $f3.pct 40 'both steps in the estimated window ($8) / remembered budget ($20)'
+}
+# ---------------------------------------------------------------- forks and continued chats
+
+Test-Case 'links: a fork with copied history points to its main session' {
+    $e = New-TestEnv
+    $t = $T0
+    Add-Lines (Get-TranscriptPath $e 'P1') @(
+        (New-UserLine -Sid P1 -Uuid pu1 -Ts $t), (New-StdStepLine -Sid P1 -Ts ($t + 1000) -MsgId pm1),
+        (New-UserLine -Sid P1 -Uuid pu2 -Ts ($t + 2000)), (New-StdStepLine -Sid P1 -Ts ($t + 3000) -MsgId pm2))
+    # The fork starts with a copy of the main session's lines, which keep the main session's id.
+    Add-Lines (Get-TranscriptPath $e 'F1') @(
+        (New-UserLine -Sid P1 -Uuid pu1 -Ts $t), (New-StdStepLine -Sid P1 -Ts ($t + 1000) -MsgId pm1),
+        (New-TitleLine 'F1' 'Alpha (fork)'),
+        (New-UserLine -Sid F1 -Uuid fu1 -Ts ($t + 9000)), (New-StdStepLine -Sid F1 -Ts ($t + 10000) -MsgId fm1))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['F1'].ForkOf 'P1' 'fork of P1'
+    Assert-Equal $s.Sessions['P1'].ForkOf $null 'main session has no parent'
+    Assert-Equal $s.Steps.Count 3 'copied steps counted once'
+    Assert-Equal $s.ParentOf('F1').Item1 'P1' 'parent'; Assert-Equal $s.ParentOf('F1').Item2 'fork' 'kind'
+    Assert-Equal $s.RootOf('F1') 'P1' 'root'
+    Assert-Equal (New-LoadedStore $e).Sessions['F1'].ForkOf 'P1' 'kept after a restart'
+    # A store from before links existed: the transcripts were read already, the next scan still links them.
+    $sp = Join-Path $e.DataDir 'sessions.json'
+    $raw = Get-Content -Raw $sp | ConvertFrom-Json -AsHashtable
+    foreach ($v in $raw.Values) { $v.Remove('forkOf'); $v.Remove('contOf'); $v.Remove('linkV'); $v.Remove('born') }
+    [IO.File]::WriteAllText($sp, ($raw | ConvertTo-Json -Depth 5 -Compress), $Utf8)
+    $s2 = New-LoadedStore $e
+    Assert-Equal $s2.Sessions['F1'].ForkOf $null 'old store has no link'
+    [void]$s2.Scan($null)
+    Assert-Equal $s2.Sessions['F1'].ForkOf 'P1' 'linked without new lines'
+}
+
+Test-Case 'links: an old transcript that is open for writing is still searched' {
+    $e = New-TestEnv
+    $t = $T0
+    $old = Get-TranscriptPath $e 'O5'
+    Add-Lines $old @((New-UserLine -Sid O5 -Uuid o5u -Ts $t), (New-StdStepLine -Sid O5 -Ts ($t + 1000) -MsgId o5m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    # Claude Code may hold the old file open for writing while the new transcript appears.
+    $writer = [IO.File]::Open($old, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    try {
+        Add-Lines (Get-TranscriptPath $e 'N5') @((New-UserLine -Sid N5 -Uuid o5u -Ts $t), (New-UserLine -Sid N5 -Uuid n5u -Ts (Get-NowMs)))
+        [void]$s.Scan($null)
+        Assert-Equal $s.Sessions['N5'].ContOf 'O5' 'linked while the old file is open'
+    }
+    finally { $writer.Dispose() }
+}
+
+Test-Case 'links: a chat that went on twice points to the transcript that continued it, not past it' {
+    $e = New-TestEnv
+    $t = $T0
+    # O7 -> N7 (repeats O7's end, then goes on) -> M7 (repeats N7's end, a message written fresh in N7).
+    Add-Lines (Get-TranscriptPath $e 'O7') @((New-UserLine -Sid O7 -Uuid o7u -Ts $t), (New-StdStepLine -Sid O7 -Ts ($t + 1000) -MsgId o7m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $n = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'N7') @((New-UserLine -Sid N7 -Uuid o7u -Ts $t), (New-UserLine -Sid N7 -Uuid n7u -Ts $n), (New-StdStepLine -Sid N7 -Ts ($n + 1000) -MsgId n7m))
+    [void]$s.Scan($null)
+    # M7 appears later: its file is newer than the repeated message by more than a minute.
+    Add-Lines (Get-TranscriptPath $e 'M7') @((New-UserLine -Sid M7 -Uuid n7u -Ts $n), (New-UserLine -Sid M7 -Uuid m7u -Ts ($n + 3 * $MS_MIN)))
+    (Get-Item (Get-TranscriptPath $e 'M7')).CreationTimeUtc = [DateTimeOffset]::FromUnixTimeMilliseconds($n + 2 * $MS_MIN).UtcDateTime
+    [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['N7'].ContOf 'O7' 'N7 continues O7'
+    Assert-Equal $s.Sessions['M7'].ContOf 'N7' 'M7 continues N7'
+}
+
+Test-Case 'links: a check cut short by the time budget is finished on the next scan' {
+    $e = New-TestEnv
+    $t = $T0
+    Add-Lines (Get-TranscriptPath $e 'O6') @((New-UserLine -Sid O6 -Uuid o6u -Ts $t), (New-StdStepLine -Sid O6 -Ts ($t + 1000) -MsgId o6m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines (Get-TranscriptPath $e 'N6') @((New-UserLine -Sid N6 -Uuid o6u -Ts $t), (New-UserLine -Sid N6 -Uuid n6u -Ts (Get-NowMs)))
+    Add-Lines (Get-TranscriptPath $e 'M6') @((New-UserLine -Sid M6 -Uuid o6u -Ts $t), (New-UserLine -Sid M6 -Uuid m6u -Ts (Get-NowMs)))
+    $keep = [CcDash.Store]::LinkBudgetMs
+    [CcDash.Store]::LinkBudgetMs = 0   # every check after the first of a scan is over budget
+    try {
+        [void]$s.Scan($null)
+        $done = @('N6', 'M6' | Where-Object { $s.Sessions[$_].LinkChecked })
+        Assert-Equal $done.Count 1 'one session per scan when the budget is used up'
+        [void]$s.Scan($null)
+        Assert-Equal $s.Sessions['N6'].ContOf 'O6' 'N6 linked'; Assert-Equal $s.Sessions['M6'].ContOf 'O6' 'M6 linked'
+    }
+    finally { [CcDash.Store]::LinkBudgetMs = $keep }
+}
+
+Test-Case 'links: a continued chat (copied messages under its own id) points to the old transcript' {
+    $e = New-TestEnv
+    $t = $T0
+    Add-Lines (Get-TranscriptPath $e 'O1') @(
+        (New-UserLine -Sid O1 -Uuid ou1 -Ts $t), (New-StdStepLine -Sid O1 -Ts ($t + 1000) -MsgId om1),
+        (New-UserLine -Sid O1 -Uuid ou2 -Ts ($t + 2000)), (New-StdStepLine -Sid O1 -Ts ($t + 3000) -MsgId om2))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    # The new transcript appears later: it repeats the end of the old one under its own id, then goes on.
+    Add-Lines (Get-TranscriptPath $e 'N1') @(
+        (New-UserLine -Sid N1 -Uuid ou2 -Ts ($t + 2000)), (New-StdStepLine -Sid N1 -Ts ($t + 3000) -MsgId om2),
+        (New-UserLine -Sid N1 -Uuid nu1 -Ts (Get-NowMs)), (New-StdStepLine -Sid N1 -Ts (Get-NowMs) -MsgId nm1))
+    [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['N1'].ContOf 'O1' 'continues O1'
+    Assert-Equal $s.ParentOf('N1').Item2 'continuation' 'kind'
+    Assert-Equal $s.RootOf('N1') 'O1' 'root'
+    Assert-Equal $s.Sessions['O1'].ContOf $null 'old one continues nothing'
+    Assert-True $s.Sessions['O1'].LinkChecked 'old one checked'
+    Assert-Equal (New-LoadedStore $e).Sessions['N1'].ContOf 'O1' 'kept after a restart'
+    # Two later transcripts that repeat the same messages: each points to an older one, never at each other.
+    Add-Lines (Get-TranscriptPath $e 'R1') @((New-UserLine -Sid R1 -Uuid ou2 -Ts ($t + 2000)), (New-UserLine -Sid R1 -Uuid ru1 -Ts (Get-NowMs)))
+    Start-Sleep -Milliseconds 50
+    Add-Lines (Get-TranscriptPath $e 'R2') @((New-UserLine -Sid R2 -Uuid ou2 -Ts ($t + 2000)), (New-UserLine -Sid R2 -Uuid ru2 -Ts (Get-NowMs)))
+    [void]$s.Scan($null)
+    # Both point to O1, where the message was written, not to a transcript that holds a copy of it.
+    Assert-Equal $s.Sessions['R1'].ContOf 'O1' 'R1 from the original'
+    Assert-Equal $s.Sessions['R2'].ContOf 'O1' 'R2 from the original, not its sibling'
+    Assert-True ($s.RootOf('R2') -eq 'O1') 'one chain, no loop'
+    # A new chat that copies nothing is not linked.
+    Add-Lines (Get-TranscriptPath $e 'Q1') @((New-UserLine -Sid Q1 -Uuid qu1 -Ts (Get-NowMs)), (New-StdStepLine -Sid Q1 -Ts (Get-NowMs) -MsgId qm1))
+    [void]$s.Scan($null)
+    Assert-Equal $s.ParentOf('Q1').Item1 $null 'no parent'; Assert-True $s.Sessions['Q1'].LinkChecked 'checked once'
+}
+
+Test-Case 'links: copied history is a fork when the source went on, a continuation when it stopped' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $old = $now - 2 * $MS_HOUR
+    # S5 is still used after K5 was created (side by side): K5 is a fork, even without "(fork)" in its title.
+    Add-Lines (Get-TranscriptPath $e 'S5') @((New-UserLine -Sid S5 -Uuid s5u -Ts $old), (New-StdStepLine -Sid S5 -Ts ($now + 30 * $MS_MIN) -MsgId s5m))
+    Add-Lines (Get-TranscriptPath $e 'K5') @((New-UserLine -Sid S5 -Uuid s5u -Ts $old), (New-UserLine -Sid K5 -Uuid k5u -Ts $now))
+    # T5 stopped before M5 was created (moved to another folder): M5 continues it.
+    Add-Lines (Get-TranscriptPath $e 'T5') @((New-UserLine -Sid T5 -Uuid t5u -Ts $old), (New-StdStepLine -Sid T5 -Ts ($old + 1000) -MsgId t5m))
+    Add-Lines (Get-TranscriptPath $e 'M5') @((New-UserLine -Sid T5 -Uuid t5u -Ts $old), (New-UserLine -Sid M5 -Uuid m5u -Ts $now))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.ParentOf('K5').Item2 'fork' 'side by side = fork'
+    Assert-Equal $s.ParentOf('M5').Item1 'T5' 'M5 from T5'; Assert-Equal $s.ParentOf('M5').Item2 'continuation' 'stopped = continuation'
+}
+
+Test-Case 'links: a fork of a fork points to its direct source; nested types and bad lines are skipped' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 3 * $MS_HOUR
+    # A has a long history; B (fork of A) adds a little; C (fork of B) copies all of B, with A's lines first.
+    $aLines = for ($i = 0; $i -lt 6; $i++) { New-UserLine -Sid A6 -Uuid "a6u$i" -Ts ($t + $i * 1000) }
+    Add-Lines (Get-TranscriptPath $e 'A6') @($aLines)
+    Add-Lines (Get-TranscriptPath $e 'B6') @(@($aLines) + @((New-UserLine -Sid B6 -Uuid b6u -Ts ($t + 10000))))
+    # A progress line whose nested message has "type":"user": not C's own first message.
+    $nested = ConvertTo-JsonLine ([ordered]@{ type = 'progress'; sessionId = 'C6'; uuid = 'c6nested'; timestamp = (Get-Iso ($t + 11000)); data = @{ message = @{ type = 'user'; content = 'x' } } })
+    Add-Lines (Get-TranscriptPath $e 'C6') @(@($aLines) + @((New-UserLine -Sid B6 -Uuid b6u -Ts ($t + 10000)), $nested, '{"type":"user","uuid":"broken', (New-UserLine -Sid C6 -Uuid c6u -Ts $now)))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['C6'].ForkOf 'B6' 'direct source, not the grandparent'
+    Assert-Equal $s.Sessions['B6'].ForkOf 'A6' 'B from A'
+    Assert-Equal $s.RootOf('C6') 'A6' 'root'
+    # A copied or restored fork gets a new creation time; its first own message keeps Born early.
+    $cp = Get-TranscriptPath $e 'C6'
+    (Get-Item $cp).CreationTimeUtc = [DateTime]::UtcNow.AddDays(1)
+    $raw = Get-Content -Raw (Join-Path $e.DataDir 'sessions.json') | ConvertFrom-Json -AsHashtable
+    foreach ($v in $raw.Values) { $v.Remove('linkV'); $v.Remove('born') }
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'sessions.json'), ($raw | ConvertTo-Json -Depth 5 -Compress), $Utf8)
+    $s2 = New-LoadedStore $e; [void]$s2.Scan($null)
+    Assert-True ($s2.Sessions['C6'].Born -le $now) "Born from the first own message: $($s2.Sessions['C6'].Born)"
+}
+
+Test-Case 'links: a transcript with no message of its own is not read again until it grows' {
+    $e = New-TestEnv
+    $t = $T0
+    Add-Lines (Get-TranscriptPath $e 'A7') @((New-UserLine -Sid A7 -Uuid a7u -Ts $t), (New-StdStepLine -Sid A7 -Ts ($t + 1000) -MsgId a7m))
+    # D7 has only a step of its own (no user line yet) after A7's copied line.
+    Add-Lines (Get-TranscriptPath $e 'D7') @((New-UserLine -Sid A7 -Uuid a7u -Ts $t), (New-TitleLine 'D7' 'Delta'))
+    Add-Lines (Get-TranscriptPath $e 'D7') @((ConvertTo-JsonLine ([ordered]@{ type = 'system'; sessionId = 'D7'; uuid = 'd7s'; timestamp = (Get-Iso ($t + 5000)); subtype = 'compact_boundary' })))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-True (-not $s.Sessions['D7'].LinkChecked) 'not checked without an own message'
+    [void]$s.Scan($null)
+    Assert-True (-not $s.Sessions['D7'].LinkChecked) 'still waiting'
+    Add-Lines (Get-TranscriptPath $e 'D7') @((New-UserLine -Sid D7 -Uuid d7u -Ts (Get-NowMs)))
+    [void]$s.Scan($null)
+    Assert-True $s.Sessions['D7'].LinkChecked 'checked after it grew'; Assert-Equal $s.Sessions['D7'].ForkOf 'A7' 'linked'
+}
+
+Test-Case 'live: an older transcript folds into one continuation only' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 3 * $MS_HOUR
+    Add-Lines (Get-TranscriptPath $e 'O8') @((New-UserLine -Sid O8 -Uuid o8u -Ts $t), (New-StdStepLine -Sid O8 -Ts ($t + 1000) -MsgId o8m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines (Get-TranscriptPath $e 'N8') @((New-UserLine -Sid O8 -Uuid o8u -Ts $t), (New-UserLine -Sid N8 -Uuid n8u -Ts ($now - 60000)), (New-StdStepLine -Sid N8 -Ts ($now - 50000) -MsgId n8m))
+    Start-Sleep -Milliseconds 50
+    Add-Lines (Get-TranscriptPath $e 'M8') @((New-UserLine -Sid O8 -Uuid o8u -Ts $t), (New-UserLine -Sid M8 -Uuid m8u -Ts ($now - 40000)), (New-StdStepLine -Sid M8 -Ts ($now - 30000) -MsgId m8m))
+    [void]$s.Scan($null)
+    Assert-Equal $s.ParentOf('N8').Item2 'continuation' 'N8 continues O8'; Assert-Equal $s.ParentOf('M8').Item2 'continuation' 'M8 continues O8'
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    $total = ($r.sessions | Measure-Object valueUsd -Sum).Sum
+    Assert-Near $total 5.58 'O8 counted once across the cards' 1e-6
+    Assert-True (@($r.sessions | Where-Object sid -eq 'O8').Count -eq 0) 'O8 folded'
+    Assert-Equal ($r.sessions | Where-Object sid -eq 'M8').parts 2 'newest one takes it'
+    Assert-Equal ($r.sessions | Where-Object sid -eq 'N8').parts 1 'the other does not'
+    # Projects() counts the chain once.
+    $p = ConvertTo-Plain ([CcDash.Analytics]::new($s).Projects($t - $MS_HOUR, $now + $MS_HOUR))
+    Assert-Equal $p.projects[0].sessions 1 'one chain in the project'
+}
+
+Test-Case 'live: ended forks fold into the main session card, whatever their age' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 5 * $MS_DAY
+    Add-Lines (Get-TranscriptPath $e 'MB') @((New-TitleLine 'MB' 'Main'), (New-UserLine -Sid MB -Uuid mbu -Ts $t), (New-StdStepLine -Sid MB -Ts ($now - 60000) -MsgId mbm))
+    # G1: fork of MB, ended today. G2: fork of G1, ended days ago. G3: fork of MB, running.
+    Add-Lines (Get-TranscriptPath $e 'G1') @((New-UserLine -Sid MB -Uuid mbu -Ts $t), (New-TitleLine 'G1' 'Main (fork)'), (New-UserLine -Sid G1 -Uuid g1u -Ts ($t + 1000)), (New-StdStepLine -Sid G1 -Ts ($now - $MS_HOUR) -MsgId g1m))
+    Add-Lines (Get-TranscriptPath $e 'G2') @((New-UserLine -Sid G1 -Uuid g1u -Ts ($t + 1000)), (New-TitleLine 'G2' 'Main (fork) (fork)'), (New-UserLine -Sid G2 -Uuid g2u -Ts ($t + 2000)), (New-StdStepLine -Sid G2 -Ts ($now - 3 * $MS_DAY) -MsgId g2m))
+    Add-Lines (Get-TranscriptPath $e 'G3') @((New-UserLine -Sid MB -Uuid mbu -Ts $t), (New-TitleLine 'G3' 'Main (fork)'), (New-UserLine -Sid G3 -Uuid g3u -Ts $now), (New-StdStepLine -Sid G3 -Ts $now -MsgId g3m))
+    Write-LiveSession $e "$PID.json" $PID 'MB' 'idle'
+    Write-LiveSession $e "$PID-f.json" $PID 'G3' 'idle'
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $rows = @((ConvertTo-Plain $an.Live()).sessions)
+    Assert-SetEqual @($rows | ForEach-Object sid) @('MB', 'G3') 'the ended forks have no card'
+    $mb = $rows | Where-Object sid -eq 'MB'
+    Assert-Equal $mb.forks 2 'both ended forks'; Assert-Equal $mb.steps 3 'steps'; Assert-Near $mb.valueUsd 5.58 'value' 1e-6
+    Assert-Equal ($rows | Where-Object sid -eq 'G3').forks 0 'the running fork has its own card'
+    foreach ($x in $rows) { Assert-Equal $x.root 'MB' 'the chat and its forks share a root' }
+    Assert-Equal (ConvertTo-Plain $an.Session('G2')).root 'MB' 'root in the details'
+    Assert-SetEqual @((ConvertTo-Plain $an.Feed(80)).items | ForEach-Object root | Select-Object -Unique) @('MB') 'root in the feed'
+    # A pinned fork keeps its card.
+    $pinned = @((ConvertTo-Plain $an.Live([string[]]@('G1'))).sessions)
+    Assert-SetEqual @($pinned | ForEach-Object sid) @('MB', 'G3', 'G1') 'pinned fork shown'
+    Assert-Near ($pinned | Measure-Object valueUsd -Sum).Sum 7.44 'nothing counted twice' 1e-6
+}
+
+Test-Case 'live: an ended fork keeps its card while its main session has none' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 10 * $MS_DAY
+    Add-Lines (Get-TranscriptPath $e 'MC') @((New-TitleLine 'MC' 'Main'), (New-UserLine -Sid MC -Uuid mcu -Ts $t), (New-StdStepLine -Sid MC -Ts ($t + 1000) -MsgId mcm))
+    Add-Lines (Get-TranscriptPath $e 'H1') @((New-UserLine -Sid MC -Uuid mcu -Ts $t), (New-TitleLine 'H1' 'Main (fork)'), (New-UserLine -Sid H1 -Uuid h1u -Ts ($now - $MS_HOUR)), (New-StdStepLine -Sid H1 -Ts ($now - $MS_HOUR) -MsgId h1m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $rows = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).sessions)
+    Assert-Equal $rows.Count 1 'one card'; Assert-Equal $rows[0].sid 'H1' 'the fork'
+}
+
+Test-Case 'live: a main session with a recently used fork stays within the row limit' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 20 * $MS_HOUR
+    Add-Lines (Get-TranscriptPath $e 'MD') @((New-TitleLine 'MD' 'Main'), (New-UserLine -Sid MD -Uuid mdu -Ts $t), (New-StdStepLine -Sid MD -Ts ($t + 1000) -MsgId mdm))
+    Add-Lines (Get-TranscriptPath $e 'D1') @((New-UserLine -Sid MD -Uuid mdu -Ts $t), (New-TitleLine 'D1' 'Main (fork)'), (New-UserLine -Sid D1 -Uuid d1u -Ts ($t + 500)), (New-StdStepLine -Sid D1 -Ts ($now - 1000) -MsgId d1m))
+    $max = [CcDash.Analytics]::RecentEndedMax
+    for ($i = 0; $i -lt $max + 2; $i++) { Add-Lines (Get-TranscriptPath $e "D9-$i") @((New-StdStepLine -Sid "D9-$i" -Ts ($now - ($i + 1) * $MS_MIN) -MsgId "d9m$i")) }
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $rows = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).sessions)
+    Assert-Equal $rows.Count $max 'the row limit'
+    Assert-Equal $rows[0].sid 'MD' 'the main session counts as used when its fork was'; Assert-Equal $rows[0].forks 1 'with its fork'
+    Assert-True ($rows[0].projectKey.Length -gt 0) 'cards have a project key'
+}
+
+Test-Case 'live: edited files name their project key and the chats that edited them' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'TF') @((New-StdStepLine -Sid TF -Ts $now -MsgId tfm),
+        (New-EditResultLine -Sid TF -Uuid tfe -Ts $now -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('+b'))) }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $f = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).touched)
+    Assert-Equal $f.Count 1 'one file'; Assert-SetEqual @($f[0].roots) @('TF') 'chats'; Assert-Equal $f[0].projectKey 'c:\work\alpha' 'project key'
+}
+
+Test-Case 'live: ended sessions are listed for 7 days' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $limit = [CcDash.Analytics]::RecentEndedMs
+    Add-Lines (Get-TranscriptPath $e 'IN7') @((New-StdStepLine -Sid IN7 -Ts ($now - $limit + $MS_HOUR) -MsgId in7m))
+    Add-Lines (Get-TranscriptPath $e 'OUT7') @((New-StdStepLine -Sid OUT7 -Ts ($now - $limit - $MS_HOUR) -MsgId out7m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $rows = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).sessions)
+    Assert-Equal $limit (7 * $MS_DAY) '7 days'
+    Assert-SetEqual @($rows | ForEach-Object sid) @('IN7') 'an hour inside is listed, an hour outside is not'
+}
+
+Test-Case 'live: pinned sessions stay listed past 7 days and the row limit' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $old = $now - 10 * $MS_DAY
+    $max = [CcDash.Analytics]::RecentEndedMax
+    Add-Lines (Get-TranscriptPath $e 'OLD9') @((New-UserLine -Sid OLD9 -Uuid old9u -Ts $old), (New-StdStepLine -Sid OLD9 -Ts ($old + 1000) -MsgId old9m))
+    # Two more recent sessions than the list shows.
+    for ($i = 0; $i -lt $max + 2; $i++) { Add-Lines (Get-TranscriptPath $e "E9-$i") @((New-StdStepLine -Sid "E9-$i" -Ts ($now - ($i + 1) * $MS_MIN) -MsgId "e9m$i")) }
+    Add-Lines (Get-TranscriptPath $e 'L9') @((New-StdStepLine -Sid L9 -Ts ($now - 1000) -MsgId l9m))
+    Write-LiveSession $e "$PID.json" $PID 'L9' 'idle'
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $plain = @((ConvertTo-Plain $an.Live()).sessions)
+    Assert-Equal $plain.Count ($max + 1) 'no pins: one live and the row limit of ended ones'
+    Assert-Equal @($plain | Where-Object { $_.pins.Count -gt 0 }).Count 0 'no pins: nothing marked'
+    $lastE = "E9-$($max + 1)"
+    $rows = @((ConvertTo-Plain $an.Live([string[]]@('OLD9', $lastE, 'L9', 'OLD9', 'no-such-session', ''))).sessions)
+    Assert-Equal $rows.Count ($max + 3) 'pinned rows come on top of the row limit'
+    Assert-SetEqual @($rows | Where-Object { $_.pins.Count -gt 0 } | ForEach-Object sid) @('OLD9', $lastE, 'L9') 'pinned rows'
+    $o = @($rows | Where-Object sid -eq 'OLD9')
+    Assert-Equal $o.Count 1 'listed once'; Assert-Equal $o[0].live $false 'still shown as ended'; Assert-Equal $o[0].group 'ended' 'group'
+    Assert-Equal $o[0].steps 1 'values filled in'
+    Assert-True (@($rows | Where-Object sid -eq 'L9')[0].live) 'a live session can be pinned too'
+}
+
+Test-Case 'live: a pin follows the chat into the transcript that continues it' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 20 * $MS_DAY
+    Add-Lines (Get-TranscriptPath $e 'OA') @((New-UserLine -Sid OA -Uuid oau -Ts $t), (New-StdStepLine -Sid OA -Ts ($t + 1000) -MsgId oam))
+    Add-Lines (Get-TranscriptPath $e 'NA') @((New-UserLine -Sid OA -Uuid oau -Ts $t), (New-UserLine -Sid NA -Uuid nau -Ts ($now - 10 * $MS_DAY)), (New-StdStepLine -Sid NA -Ts ($now - 10 * $MS_DAY + 1000) -MsgId nam))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $rows = @((ConvertTo-Plain $an.Live([string[]]@('OA'))).sessions)
+    Assert-Equal $rows.Count 1 'one card'; Assert-Equal $rows[0].sid 'NA' 'the newer transcript'
+    Assert-SetEqual @($rows[0].pins) @('OA') 'the row names the pin, so the page can remove it'
+    Assert-Equal $rows[0].parts 2 'the older one folded in'
+    # An older transcript that is running again keeps its own pin.
+    Write-LiveSession $e "$PID.json" $PID 'OA' 'idle'
+    $rows2 = @((ConvertTo-Plain $an.Live([string[]]@('OA'))).sessions)
+    Assert-Equal $rows2.Count 1 'only the live one'; Assert-Equal $rows2[0].sid 'OA' 'pin stays on the running session'
+}
+
+Test-Case 'links: a fork without copied history is linked by its "(fork)" title in the same project' {
+    $e = New-TestEnv
+    $t = $T0
+    Add-Lines (Get-TranscriptPath $e 'P2') @((New-TitleLine 'P2' 'Beta work'), (New-StdStepLine -Sid P2 -Ts $t -MsgId p2m))
+    Add-Lines (Get-TranscriptPath $e 'F2') @((New-TitleLine 'F2' 'Beta work (fork)'), (New-StdStepLine -Sid F2 -Ts ($t + $MS_HOUR) -MsgId f2m))
+    # Same title in another project: not the parent.
+    Add-Lines (Get-TranscriptPath $e 'X2' 'C--work-other') @((New-TitleLine 'X2' 'Gamma (fork)'), (New-StdStepLine -Sid X2 -Ts ($t + $MS_HOUR) -MsgId x2m -Cwd 'C:\work\other'))
+    Add-Lines (Get-TranscriptPath $e 'G2') @((New-TitleLine 'G2' 'Gamma'), (New-StdStepLine -Sid G2 -Ts $t -MsgId g2m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.ParentOf('F2').Item1 'P2' 'linked by title'; Assert-Equal $s.ParentOf('F2').Item2 'fork' 'kind'
+    Assert-Equal $s.ParentOf('X2').Item1 $null 'other project not linked'
+}
+
+Test-Case 'live: an ended chat folds into the card that continues it, and forks get a label' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 3 * $MS_HOUR
+    Add-Lines (Get-TranscriptPath $e 'O3') @(
+        (New-TitleLine 'O3' 'Gamma'),
+        (New-UserLine -Sid O3 -Uuid o3u1 -Ts $t), (New-StdStepLine -Sid O3 -Ts ($t + 1000) -MsgId o3m1),
+        (New-UserLine -Sid O3 -Uuid o3u2 -Ts ($t + 2000)), (New-StdStepLine -Sid O3 -Ts ($t + 3000) -MsgId o3m2))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines (Get-TranscriptPath $e 'N3') @(
+        (New-TitleLine 'N3' 'Gamma'),
+        (New-UserLine -Sid N3 -Uuid o3u2 -Ts ($t + 2000)),
+        (New-UserLine -Sid N3 -Uuid n3u1 -Ts ($now - 60000)), (New-StdStepLine -Sid N3 -Ts ($now - 50000) -MsgId n3m1))
+    Add-Lines (Get-TranscriptPath $e 'F3') @(
+        (New-UserLine -Sid N3 -Uuid n3u1 -Ts ($now - 60000)),
+        (New-TitleLine 'F3' 'Gamma (fork)'),
+        (New-UserLine -Sid F3 -Uuid f3u1 -Ts ($now - 30000)), (New-StdStepLine -Sid F3 -Ts ($now - 20000) -MsgId f3m1))
+    [void]$s.Scan($null)
+    Write-LiveSession $e "$PID.json" $PID 'N3' 'idle' 'Gamma'
+    Write-LiveSession $e "$PID-f.json" $PID 'F3' 'idle' 'Gamma (fork)'
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain $an.Live()
+    $sids = @($r.sessions | ForEach-Object sid)
+    Assert-True ($sids -notcontains 'O3') "old transcript folded in: $($sids -join ',')"
+    $n3 = $r.sessions | Where-Object sid -eq 'N3'
+    Assert-Equal $n3.steps 3 'steps of both transcripts'; Assert-Near $n3.valueUsd 5.58 'value of both transcripts' 1e-6
+    Assert-Equal $n3.parts 2 'two transcripts'
+    $f3 = $r.sessions | Where-Object sid -eq 'F3'
+    Assert-True ($null -ne $f3 -and $f3.live) 'fork keeps its own live card'
+    Assert-Equal $f3.forkOf.sid 'N3' 'fork label points to the main session'; Assert-Equal $f3.forkOf.name 'Gamma' 'label name'
+    Assert-Near $f3.valueUsd 1.86 'fork card has only its own value' 1e-6
+    # Details list the links.
+    $d = ConvertTo-Plain $an.Session('N3')
+    Assert-Equal $d.links.parent.sid 'O3' 'details: continues O3'; Assert-Equal $d.links.parent.kind 'continuation' 'details kind'
+    Assert-SetEqual @($d.links.children | ForEach-Object sid) @('F3') 'details: fork listed'
+}
+
+Test-Case 'report: forks and continued chats roll up under their main session' {
+    $e = New-TestEnv
+    $t = $T0
+    Add-Lines (Get-TranscriptPath $e 'P4') @((New-TitleLine 'P4' 'Main'), (New-UserLine -Sid P4 -Uuid p4u -Ts $t), (New-StdStepLine -Sid P4 -Ts ($t + 1000) -MsgId p4m))
+    Add-Lines (Get-TranscriptPath $e 'F4') @((New-UserLine -Sid P4 -Uuid p4u -Ts $t), (New-StdStepLine -Sid F4 -Ts ($t + 5000) -MsgId f4m))
+    Add-Lines (Get-TranscriptPath $e 'Z4') @((New-TitleLine 'Z4' 'Other'), (New-StdStepLine -Sid Z4 -Ts ($t + 6000) -MsgId z4m))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Report($t - $MS_HOUR, $t + $MS_HOUR, 0, $null, 'all'))
+    Assert-Equal $r.sessionsTotal 2 'fork counts with its main session'
+    $main = $r.sessionsAll | Where-Object sid -eq 'P4'
+    Assert-Equal $main.steps 2 'steps rolled up'; Assert-Near $main.valueUsd 3.72 'value rolled up' 1e-6; Assert-Equal $main.parts 2 'parts'
+    Assert-True (@($r.sessionsAll | Where-Object sid -eq 'F4').Count -eq 0) 'no separate fork row'
+    Assert-Equal $r.periods[0].sessions 2 'period sessions'
+    Assert-Equal $r.projectsAll[0].sessions 2 'project sessions'
+}
+
+Test-Case 'plan memory: the five-hour budget is the median of recent windows, one sample per window' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $mk = { param($Ts, $Id) New-AssistantLine -Ts $Ts -MsgId $Id -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    # Three older windows, $4 each before their reading: 20 % -> $20, 10 % -> $40, 16 % -> $25.
+    $resets = @(($now - 30 * $MS_HOUR), ($now - 20 * $MS_HOUR), ($now - 10 * $MS_HOUR))
+    $lines = for ($i = 0; $i -lt 3; $i++) { & $mk ($resets[$i] - 2 * $MS_HOUR) "m$i" }
+    Add-Lines (Get-TranscriptPath $e 'S1') @($lines)
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $pcts = 20, 10, 16
+    for ($i = 0; $i -lt 3; $i++) {
+        Write-PlanLimits $e ($resets[$i] - $MS_HOUR) @{ usedPct = $pcts[$i]; resetsAt = $resets[$i] } $null
+        $an.LearnFromReading()
+    }
+    Assert-Near $an.Memory().FiveBudgetUsd 25 'median of 20, 40, 25'
+    # A second reading in the same window replaces that window's sample, it does not add one.
+    Write-PlanLimits $e ($resets[2] - 30 * $MS_MIN) @{ usedPct = 8; resetsAt = $resets[2] } $null
+    $an.LearnFromReading()
+    Assert-Near $an.Memory().FiveBudgetUsd 40 'median of 20, 40, 50'
+    # A reset time that drifts by under a minute is still the same window.
+    Write-PlanLimits $e ($resets[2] - 20 * $MS_MIN) @{ usedPct = 10; resetsAt = $resets[2] + 800 } $null
+    $an.LearnFromReading()
+    Assert-Equal $an.Memory().FiveSamples.Count 3 'drifted reset replaces, not adds'
+    Assert-Near $an.Memory().FiveBudgetUsd 40 'median of 20, 40, 40'
+    Write-PlanLimits $e ($resets[2] - 30 * $MS_MIN) @{ usedPct = 8; resetsAt = $resets[2] } $null
+    $an.LearnFromReading()
+    # One odd window (most use was elsewhere, so a tiny budget) does not take over.
+    $r4 = $now + $MS_HOUR
+    Add-Lines (Get-TranscriptPath $e 'S1') @((& $mk ($now - 2 * $MS_HOUR) 'm4'))
+    [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - $MS_HOUR) @{ usedPct = 80; resetsAt = $r4 } $null
+    $f = (ConvertTo-Plain $an.Live()).windows.fiveHour
+    Assert-Near $f.budgetUsd 30 'median of 20, 40, 50, 5 = 30, not the $5 of the odd window'
+    # Kept after a restart.
+    $an2 = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Near $an2.Memory().FiveBudgetUsd 30 'median after restart'
+}
+Test-Case 'plan memory: an old memory file without samples still gives its budget' {
+    $e = New-TestEnv
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'plan-memory.json'), '{"version":3,"fableWeight":2.5,"weekAnchor":0,"fiveBudgetUsd":12.5,"weekBudgetUsd":0}', $Utf8)
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Near $an.Memory().FiveBudgetUsd 12.5 'old value kept'
+}
+Test-Case 'live: the projection past a reading stops at 100 % until the plan says so' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $mk = { param($Ts, $Id) New-AssistantLine -Ts $Ts -MsgId $Id -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    # $4 before the reading at 28 % (budget about $14.3), then $20 after it: projected 28 + 140 %.
+    $after = for ($i = 0; $i -lt 5; $i++) { & $mk ($now - 30 * $MS_MIN + $i * 1000) "a$i" }
+    Add-Lines (Get-TranscriptPath $e 'S1') @(@((& $mk ($now - 3 * $MS_HOUR) 'b0')) + @($after))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Write-PlanLimits $e ($now - 2 * $MS_HOUR) @{ usedPct = 28; resetsAt = $now + $MS_HOUR } $null
+    $f = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+    Assert-Equal $f.capped $true 'capped'
+    Assert-Near $f.pct 28 'shows the plan reading, not 168 %'
+    Assert-Near $f.sinceUsd 20 'use since the reading'
+    # Under 100 %: not capped, the projection is shown.
+    $e2 = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e2 'S1') @((& $mk ($now - 3 * $MS_HOUR) 'c0'), (& $mk ($now - 30 * $MS_MIN) 'c1'))
+    $s2 = New-LoadedStore $e2; [void]$s2.Scan($null)
+    Write-PlanLimits $e2 ($now - 2 * $MS_HOUR) @{ usedPct = 28; resetsAt = $now + $MS_HOUR } $null
+    $f2 = (ConvertTo-Plain ([CcDash.Analytics]::new($s2).Live())).windows.fiveHour
+    Assert-Equal $f2.capped $false 'not capped'; Assert-Near $f2.pct 56 '28 + 28'
+    # The plan itself over 100 %: shown as reported.
+    Write-PlanLimits $e2 ($now - 2 * $MS_HOUR) @{ usedPct = 104; resetsAt = $now + $MS_HOUR } $null
+    $f3 = (ConvertTo-Plain ([CcDash.Analytics]::new($s2).Live())).windows.fiveHour
+    Assert-True ($f3.pct -ge 104) 'plan over 100 % is not hidden'
+    # The weekly gauge is never capped.
+    Write-PlanLimits $e2 ($now - 2 * $MS_HOUR) $null @{ usedPct = 90; resetsAt = $now + 3 * $MS_DAY }
+    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s2).Live())).windows.weekly
+    Assert-Equal $w.capped $false 'weekly not capped'; Assert-Near $w.pct 180 'weekly projection shown: 90 + 90'
+}
+Test-Case 'plan memory: the weekly reset is learned from a reading and kept' {
+    $e = New-TestEnv -Anchor '2026-11-02T08:00:00Z'
+    $now = Get-NowMs
+    $reset = $now - 2 * $MS_DAY - 17 * $MS_MIN   # a reading from an earlier week; the reset repeats every 7 days
+    $s = New-LoadedStore $e
+    Write-PlanLimits $e ($reset - $MS_HOUR) $null @{ usedPct = 40; resetsAt = $reset }
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    Assert-Equal $r.windows.weekly.source 'estimate' 'expired week is not current'
+    Assert-Equal $r.windows.weekly.start $reset 'week starts at the learned reset, not the config anchor'
+    Assert-Equal $r.windows.weekly.end ($reset + 7 * $MS_DAY) 'week end'
+    Assert-Equal $r.windows.weeklyAnchorSet $true 'anchored'
+    # After a restart without the reading and without a config anchor, the learned reset is kept.
+    Remove-Item (Join-Path $e.DataDir 'ratelimits.json')
+    $e2cfg = [CcDash.Config]::FromJson((@{ claudeDir = $e.ClaudeDir; dataDir = $e.DataDir; pricingPath = $PricingPath } | ConvertTo-Json -Compress))
+    $s2 = [CcDash.Store]::new($e2cfg, (Get-Pricing)); $s2.Load()
+    $an2 = [CcDash.Analytics]::new($s2)
+    $w = $an2.CurrentWeek($now)
+    Assert-Equal $w.Item1 $reset 'learned week start after restart'
+    Assert-Equal (ConvertTo-Plain $an2.Live()).windows.weeklyAnchorSet $true 'still anchored'
+}
+Test-Case 'statusline script: records rate limits and prints a line' {
+    $dir = New-TempDir
+    $script = Join-Path $PSScriptRoot '..\tools\statusline.ps1'
+    $json = '{"model":{"display_name":"Opus"},"rate_limits":{"five_hour":{"used_percentage":30.4,"resets_at":1900000000},"seven_day":{"used_percentage":25,"resets_at":1900500000}}}'
+    $out = $json | pwsh -NoProfile -File $script -DataDir $dir
+    Assert-Equal ($out -join '') 'Opus | 5h 30% | wk 25%' 'status text'
+    $rec = Get-Content -Raw (Join-Path $dir 'ratelimits.json') | ConvertFrom-Json
+    Assert-Near $rec.fiveHour.usedPct 30.4 'five pct'; Assert-Equal ([long]$rec.fiveHour.resetsAt) 1900000000000 'resets in ms'
+    Assert-Equal ([long]$rec.sevenDay.resetsAt) 1900500000000 'week resets'; Assert-True ($rec.capturedAt -gt 0) 'captured'
+    $dir2 = New-TempDir
+    $out2 = '{"model":{"display_name":"Opus"}}' | pwsh -NoProfile -File $script -DataDir $dir2
+    Assert-Equal ($out2 -join '') 'Opus' 'no limits, model only'
+    Assert-True (-not (Test-Path (Join-Path $dir2 'ratelimits.json'))) 'no file without limits'
+    $out3 = 'not json' | pwsh -NoProfile -File $script -DataDir $dir2
+    Assert-Equal ($out3 -join '') '' 'bad input prints nothing and does not fail'
+}
+
+# ---------------------------------------------------------------- 7. redact
+
+Test-Case 'redact: secrets are masked' {
+    $cases = @(
+        @('key sk-ant-api03-AbCdEf1234567890xyz here', 'key [redacted] here'),
+        @('x ghp_1234567890abcdefghijABCDEFGHIJ123456 y', 'x [redacted] y'),  # gitleaks:allow (fake test fixture)
+        @('x github_pat_11ABCDEFG0123456789_abcdefghijklmnop y', 'x [redacted] y'),
+        @('aws AKIAIOSFODNN7EXAMPLE x', 'aws [redacted] x'),
+        @('x xoxb-1234567890-abcdefghijkl y', 'x [redacted] y'),
+        @('jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r end', 'jwt [redacted] end'),  # gitleaks:allow (fake test fixture)
+        @("before -----BEGIN RSA PRIVATE KEY-----`nMIIEfakekeydata`nline2`n-----END RSA PRIVATE KEY----- after", 'before [redacted] after'),  # gitleaks:allow (fake test fixture)
+        @("before -----BEGIN PRIVATE KEY-----`nMIIEtruncated", 'before [redacted]'),
+        @('password=hunter2', 'password=[redacted]'),
+        @('run --password=hunter2 now', 'run --password=[redacted] now'),
+        @('token: abc123xyz', 'token: [redacted]'),
+        @("pwd = 'my secret'", 'pwd = [redacted]'),
+        @('api_key="abc def"', 'api_key=[redacted]'),
+        @('client_secret: s3cr3t', 'client_secret: [redacted]'),
+        @('Password: Hunter2', 'Password: [redacted]'),
+        @('a password=p1 b token=t2', 'a password=[redacted] b token=[redacted]')
+    )
+    foreach ($c in $cases) { Assert-Equal ([CcDash.Analytics]::Redact($c[0])) $c[1] "Redact($($c[0] -replace "`n",'\n'))" }
+}
+Test-Case 'redact: JSON-style quoted keys are masked' {
+    $r = [CcDash.Analytics]::Redact('{"password": "hunter2", "user": "bob"}')
+    Assert-True ($r -notlike '*hunter2*') "secret leaked: $r"
+    $r = [CcDash.Analytics]::Redact('{"api_key":"abcdef123456","x":1}')  # gitleaks:allow (fake test fixture)
+    Assert-True ($r -notlike '*abcdef123456*') "secret leaked: $r"
+}
+Test-Case 'redact: normal text is unchanged, null and empty pass through' {
+    foreach ($t in @('Hello world 123', 'Fix the token limit in config.json and read C:\work\alpha\a.txt', 'The password policy requires 12 characters',
+            'max_tokens: 4096', 'https://example.com/a?b=c&d=e', 'sk-learn is a library', 'task-ant colony', 'git commit -m "fix: update docs"', 'AKIA short', 'eyJ.not.ajwt')) {
+        Assert-Equal ([CcDash.Analytics]::Redact($t)) $t "unchanged: $t"
+    }
+    Assert-Equal ([CcDash.Analytics]::Redact('')) '' 'empty'
+    Assert-True ([string]::IsNullOrEmpty([CcDash.Analytics]::Redact([NullString]::Value))) 'null'
+    $once = [CcDash.Analytics]::Redact('password=hunter2 sk-ant-api03-AbCdEf1234567890xyz')
+    Assert-Equal ([CcDash.Analytics]::Redact($once)) $once 'idempotent'
+}
+
+
+
+Test-Case 'redact: env-style keys, curl -u, sshpass and basic auth' {
+    $cases = [ordered]@{
+        'DB_PASSWORD=Sup3rS3cret!'                 = 'Sup3rS3cret!'
+        'AWS_SECRET_ACCESS_KEY: abcdEFGH1234ijkl'  = 'abcdEFGH1234ijkl'  # gitleaks:allow (fake test fixture)
+        'export GITHUB_TOKEN=abc123def456ghi'      = 'abc123def456ghi'  # gitleaks:allow (fake test fixture)
+        'secret_key = "q1w2e3r4t5"'                = 'q1w2e3r4t5'
+        'curl -u admin:pa55word https://x.local'   = 'pa55word'  # gitleaks:allow (fake test fixture)
+        'curl --user=admin:pa55word2 http://h'     = 'pa55word2'  # gitleaks:allow (fake test fixture)
+        'sshpass -p hunter22 ssh root@box'         = 'hunter22'
+        'Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==' = 'dXNlcjpwYXNzd29yZDEyMw=='
+    }
+    foreach ($k in $cases.Keys) {
+        $r = [CcDash.Analytics]::Redact($k)
+        Assert-True (-not $r.Contains($cases[$k])) "masked in: $k -> $r"
+        Assert-True ($r.Contains('[redacted]')) "marker in: $k"
+    }
+    foreach ($t in @('Use the basic configuration for now', 'input_tokens: 1200', 'cache_read_input_tokens=5', 'tokens: 500')) {
+        Assert-Equal ([CcDash.Analytics]::Redact($t)) $t "unchanged: $t"
+    }
+}
+
+Test-Case 'ingest: nested workflow subagent files belong to the parent session' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-UserLine -Uuid 'p1' -Ts $T0 -Content 'main prompt'))
+    $wf = Join-Path $e.ClaudeDir 'projects\C--work-alpha\S1\subagents\workflows\wf_abc\agent-y.jsonl'
+    Add-Lines $wf @((New-AssistantLine -Sid 'AGENTSID' -Ts ($T0 + 1000) -MsgId 'wf1' -Side))
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    Assert-Equal $s.Steps['wf1:req_wf1'].Sid 'S1' 'workflow agent step sid is the parent'
+    Assert-Equal $s.Steps['wf1:req_wf1'].Agent $true 'workflow agent flagged'
+    Assert-True (-not $s.Sessions.ContainsKey('wf_abc')) 'no session named after the workflow folder'
+}
+
+Test-Case 'ingest: compaction summary user lines are not prompts' {
+    $e = New-TestEnv
+    $line = New-UserLine -Uuid 'cs1' -Ts $T0 -Content 'This session is being continued from a previous conversation...'
+    $o = $line | ConvertFrom-Json -AsHashtable; $o['isCompactSummary'] = $true
+    Add-Lines (Get-TranscriptPath $e 'S1') @((ConvertTo-JsonLine $o), (New-UserLine -Uuid 'p2' -Ts ($T0 + 1000) -Content 'real prompt'))
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    $p = @(Get-Ev $s 'p')
+    Assert-Equal $p.Count 1 'one prompt'
+    Assert-Equal $p[0].Key 'p2' 'the real prompt'
+}
+
+Test-Case 'projects: a cd mid-session keeps the session in its first project' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-AssistantLine -Ts $T0 -MsgId 'a1' -Cwd 'C:\work\alpha'),
+        (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'a2' -Cwd 'C:\work\alpha\sub')
+    )
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    Assert-Equal $s.Sessions['S1'].Pcwd 'C:\work\alpha' 'pcwd is the first cwd'
+    $an = [CcDash.Analytics]::new($s)
+    $pj = ConvertTo-Plain ($an.Projects($T0 - 1000, $T0 + 10000))
+    Assert-Equal @($pj.projects).Count 1 'one project'
+    Assert-Equal $pj.projects[0].steps 2 'both steps'
+    # Persisted and reloaded
+    $s2 = New-LoadedStore $e
+    Assert-Equal $s2.Sessions['S1'].Pcwd 'C:\work\alpha' 'pcwd survives reload'
+}
+
+Test-Case 'projects: a session moved to another folder follows its transcript folder' {
+    $e = New-TestEnv
+    # Started in alpha, moved to beta: Claude Code now files the transcript under C--work-beta.
+    Add-Lines (Get-TranscriptPath $e 'SM' 'C--work-beta') @(
+        (New-AssistantLine -Sid 'SM' -Ts $T0 -MsgId 'm1' -Cwd 'C:\work\alpha'),
+        (New-AssistantLine -Sid 'SM' -Ts ($T0 + 1000) -MsgId 'm2' -Cwd 'C:\work\beta')
+    )
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    Assert-Equal $s.Sessions['SM'].Pcwd 'C:\work\alpha' 'first cwd kept'
+    Assert-Equal ($s.ProjCwd('SM', $null)) 'C:\work\beta' 'label follows the move'
+    Assert-Equal ([CcDash.Store]::EncodeProjectDir('C:\work\my proj.v2')) 'C--work-my-proj-v2' 'project folder name'
+}
+
+Test-Case 'git: only folders inside a repo count; HEAD outside a repo is hidden' {
+    $root = New-TempDir
+    $plain = Join-Path $root 'plain'; $repo = Join-Path $root 'repo'; $sub = Join-Path $repo 'a\b'; $wt = Join-Path $root 'wt'
+    foreach ($d in $plain, $sub, $wt, (Join-Path $repo '.git')) { [void][IO.Directory]::CreateDirectory($d) }
+    [IO.File]::WriteAllText((Join-Path $wt '.git'), 'gitdir: elsewhere')
+    $e = New-TestEnv
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Equal ($an.InGitRepo($plain)) $false 'plain folder'
+    Assert-Equal ($an.InGitRepo($repo)) $true 'repo root'
+    Assert-Equal ($an.InGitRepo($sub)) $true 'subfolder of a repo'
+    Assert-Equal ($an.InGitRepo($wt)) $true 'worktree .git file'
+    Assert-Equal ($an.InGitRepo('\\server\share')) $false 'UNC skipped'
+    # Session detail: branch hidden outside a repo, "detached" for a bare HEAD inside one
+    Add-Lines (Get-TranscriptPath $e 'G1') @((New-AssistantLine -Sid 'G1' -Ts $T0 -MsgId 'g1' -Cwd $plain -Branch 'HEAD'))
+    Add-Lines (Get-TranscriptPath $e 'G2') @((New-AssistantLine -Sid 'G2' -Ts $T0 -MsgId 'g2' -Cwd $repo -Branch 'HEAD'))
+    Add-Lines (Get-TranscriptPath $e 'G3') @((New-AssistantLine -Sid 'G3' -Ts $T0 -MsgId 'g3' -Cwd $sub -Branch 'main'))
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an2 = [CcDash.Analytics]::new($s)
+    $g1 = ConvertTo-Plain ($an2.Session('G1')); $g2 = ConvertTo-Plain ($an2.Session('G2')); $g3 = ConvertTo-Plain ($an2.Session('G3'))
+    Assert-Equal $g1.git $false 'G1 no git'; Assert-Equal $g1.branch $null 'G1 no branch'
+    Assert-Equal $g2.git $true 'G2 git'; Assert-Equal $g2.branch 'detached' 'G2 detached'
+    Assert-Equal $g3.branch 'main' 'G3 branch'
+    # The branch in HEAD wins over the logged gitBranch (that belongs to the start folder)
+    $repo2 = Join-Path $root 'repo2'
+    [void][IO.Directory]::CreateDirectory((Join-Path $repo2 '.git'))
+    [IO.File]::WriteAllText((Join-Path $repo2 '.git\HEAD'), "ref: refs/heads/feature`n")
+    Add-Lines (Get-TranscriptPath $e 'G4') @((New-AssistantLine -Sid 'G4' -Ts $T0 -MsgId 'g4' -Cwd $repo2 -Branch 'HEAD'))
+    $s2 = New-LoadedStore $e; [void]$s2.Scan()
+    Assert-Equal (ConvertTo-Plain ([CcDash.Analytics]::new($s2).Session('G4'))).branch 'feature' 'branch from HEAD file'
+}
+
+Test-Case 'diff: diffEnabled=false and UNC paths are skipped' {
+    $c = [CcDash.Config]::FromJson('{"diffEnabled": false}')
+    Assert-Equal $c.DiffEnabled $false 'config parsed'
+    $e = New-TestEnv
+    $s = New-LoadedStore $e
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.DiffForCwd('\\server\share\repo'))
+    Assert-Equal $r.repo $false 'unc repo=false'
+    Assert-True ($r.reason -like 'Network path*') "unc reason: $($r.reason)"
+}
+
+Test-Case 'server: background scan reads new lines without a page request' {
+    $e = New-TestEnv
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $srv = [CcDash.Server]::new($s, $an)
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts $T0 -MsgId 'bg1'))
+    Assert-True ($srv.BackgroundScan()) 'scan ran'
+    Assert-True ($s.Steps.ContainsKey('bg1:req_bg1')) 'step ingested'
+    $s2 = New-LoadedStore $e
+    Assert-True ($s2.Steps.ContainsKey('bg1:req_bg1')) 'step persisted'
+    Assert-Equal ([CcDash.Config]::FromJson('{"backgroundScanMinutes": 0}').BackgroundScanMinutes) 0 '0 = off'
+    Assert-Equal ([CcDash.Config]::FromJson('{"backgroundScanMinutes": -3}').BackgroundScanMinutes) 5 'negative keeps default'
+}
+Test-Case 'server: background scan learns from a plan reading without a page request' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts ($now - 2 * $MS_HOUR) -MsgId 'w1' -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0)))
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    $srv = [CcDash.Server]::new($s, [CcDash.Analytics]::new($s))
+    Write-PlanLimits $e ($now - $MS_HOUR) $null @{ usedPct = 10; resetsAt = $now + 3 * $MS_DAY }
+    Assert-True ($srv.BackgroundScan()) 'scan ran'
+    $memPath = Join-Path $e.DataDir 'plan-memory.json'
+    Assert-True (Test-Path $memPath) 'memory written without /api/live'
+    $mem = Get-Content -Raw $memPath | ConvertFrom-Json
+    Assert-Equal ([long]$mem.weekAnchor) ($now + 3 * $MS_DAY) 'week anchor'; Assert-Near $mem.weekBudgetUsd 40 'week budget = $4 / 10 %' 1e-6
+}
+
+function New-TimedStep([long]$Ts, [long]$Cw5 = 0, [long]$Cw1h = 0, [long]$Cr = 100000, [long]$In = 10) {
+    $s = New-StepObj -Cw5 $Cw5 -Cw1h $Cw1h -Cr $Cr -In $In -Out 50
+    $s.Ts = $Ts; $s.Sid = 'S1'; $s.Key = "k$Ts"
+    $s
+}
+
+Test-Case 'cache: hot, cooling and cold with a 5-minute TTL, and cold starts' {
+    $e = New-TestEnv; $s = New-LoadedStore $e; $an = [CcDash.Analytics]::new($s)
+    $list = [System.Collections.Generic.List[CcDash.Step]]::new()
+    $list.Add((New-TimedStep $T0 -Cw5 5000))
+    $list.Add((New-TimedStep ($T0 + 60000) -Cw5 200))
+    $list.Add((New-TimedStep ($T0 + 11 * 60000) -Cw5 90000))   # 10 min gap > 5 min TTL, writes cache = cold start
+    $last = $T0 + 11 * 60000
+    $ci = $an.CacheState($list, $last + 60000)
+    Assert-Equal $ci.State 'hot' '1 min after'
+    Assert-Equal $ci.TtlMs 300000 'ttl 5 min'
+    Assert-Equal $ci.ExpiresAt ($last + 300000) 'expiry'
+    Assert-Equal $ci.ColdStarts 1 'one cold start'
+    Assert-Near $ci.RecacheUsd (90000 * 5.0 / 1e6) 'recache = cache write value of that step (opus-5-5 cw5 $5/M)' 1e-9
+    Assert-Equal ($an.CacheState($list, $last + 4 * 60000)).State 'cooling' '4 min after'
+    Assert-Equal ($an.CacheState($list, $last + 6 * 60000)).State 'cold' '6 min after'
+    $ctx = 90000 + 100000 + 10
+    Assert-Equal $ci.Context $ctx 'context of last step'
+    Assert-Near $ci.WarmNextUsd ($ctx * 0.20 / 1e6) 'warm = ctx x cache read price' 1e-9
+    Assert-Near $ci.ColdNextUsd ($ctx * 5.0 / 1e6) 'cold = ctx x 5-min write price' 1e-9
+    Assert-Equal ($an.CacheState($null, $last)).State 'none' 'no steps'
+}
+
+Test-Case 'cache: 1-hour TTL is kept by reads and switched by 5-minute writes' {
+    $e = New-TestEnv; $s = New-LoadedStore $e; $an = [CcDash.Analytics]::new($s)
+    $list = [System.Collections.Generic.List[CcDash.Step]]::new()
+    $list.Add((New-TimedStep $T0 -Cw1h 5000))
+    $list.Add((New-TimedStep ($T0 + 30 * 60000)))                 # read only, 30 min later: still inside 1 h, no cold start
+    $ci = $an.CacheState($list, $T0 + 30 * 60000 + 45 * 60000)
+    Assert-Equal $ci.TtlMs 3600000 'ttl 1 h kept by a read'
+    Assert-Equal $ci.State 'hot' '45 min after, 15 min left'
+    Assert-Equal ($an.CacheState($list, $T0 + 30 * 60000 + 52 * 60000)).State 'cooling' '8 min left'
+    Assert-Equal $ci.ColdStarts 0 'no cold start inside 1 h'
+    Assert-Near $ci.ColdNextUsd ($ci.Context * 8.0 / 1e6) 'cold = 1-h write price' 1e-9
+    $list.Add((New-TimedStep ($T0 + 31 * 60000) -Cw5 10))
+    Assert-Equal ($an.CacheState($list, $T0 + 32 * 60000)).TtlMs 300000 'a 5-min write switches the TTL'
+}
+
+Test-Case 'session: /api/session detail splits tokens and value by category' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-UserLine -Uuid 'p1' -Ts $T0 -Content 'go'),
+        (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'm1' -Usage (New-Usage -In 10 -Cw5 1000 -Cw1h 0 -Cr 0 -Out 100) -Content @((New-ToolUse 't1' 'Edit'))),
+        (New-AssistantLine -Ts ($T0 + 2000) -MsgId 'm2' -Usage (New-Usage -In 20 -Cw5 0 -Cw1h 500 -Cr 1000 -Out 200)),
+        (New-CompactLine -Uuid 'c1' -Ts ($T0 + 2500))
+    )
+    Add-Lines (Get-SubagentPath $e 'S1') @((New-AssistantLine -Sid 'AG' -Ts ($T0 + 3000) -MsgId 'a1' -Side -Model 'claude-haiku-4-5' -Usage (New-Usage -In 5 -Cw5 0 -Cw1h 0 -Cr 400 -Out 40)))
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $d = ConvertTo-Plain ($an.Session('S1'))
+    Assert-Equal $d.steps 3 'steps incl. subagent'
+    Assert-Equal $d.tokens.cacheRead 1400 'cr'; Assert-Equal $d.tokens.cacheWrite5m 1000 'cw5'; Assert-Equal $d.tokens.cacheWrite1h 500 'cw1h'
+    Assert-Equal $d.tokens.input 35 'in'; Assert-Equal $d.tokens.output 340 'out'
+    $vs = $d.value.cacheRead + $d.value.cacheWrite5m + $d.value.cacheWrite1h + $d.value.input + $d.value.output
+    Assert-Near $vs $d.valueUsd 'value parts sum to total' 1e-3
+    Assert-Near $d.value.cacheWrite1h (500 * 8.0 / 1e6) 'cw1h priced at 1-h rate' 1e-6
+    Assert-Equal $d.main.steps 2 'main steps'; Assert-Equal $d.sub.steps 1 'sub steps'
+    Assert-Equal @($d.models).Count 2 'two models'
+    Assert-Equal @($d.contextSeries).Count 2 'context series is main thread only'
+    Assert-Equal @($d.compactions).Count 1 'compaction'
+    Assert-Equal $d.prompts 1 'prompts'; Assert-Equal $d.tools[0].tool 'Edit' 'tools'
+    Assert-Near $d.cacheHitRate (1400.0 / (1400 + 1500 + 35)) 'hit rate' 1e-3
+    Assert-True ($null -ne $d.cache.state) 'cache block'
+    Assert-Equal $an.Session('nope') $null 'unknown sid'
+}
+
+Test-Case 'report: cache hit rate, cold starts and per-session rollup' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-AssistantLine -Ts $T0 -MsgId 'r1' -Usage (New-Usage -In 0 -Cw5 1000 -Cw1h 0 -Cr 0 -Out 10)),
+        (New-AssistantLine -Ts ($T0 + 20 * 60000) -MsgId 'r2' -Usage (New-Usage -In 0 -Cw5 2000 -Cw1h 0 -Cr 0 -Out 10))
+    )
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Report($T0 - 1000, $T0 + 3600000, 0, $null, 'all'))
+    Assert-Equal $r.periods[0].coldStarts 1 'one cold start (20 min gap)'
+    Assert-Near $r.periods[0].recacheUsd (2000 * 5.0 / 1e6) 'recache value' 1e-6
+    Assert-Equal $r.periods[0].cacheHitRate 0 'no reads'
+    Assert-Equal @($r.sessionsAll).Count 1 'one session row'
+    Assert-Equal $r.sessionsAll[0].coldStarts 1 'session cold starts'
+    Assert-Equal @($r.sessionsAll[0].perPeriod).Count 1 'perPeriod length = periods'
+}
+
+Test-Case 'config: budgets accept numeric strings, bad values become null' {
+    $c = [CcDash.Config]::FromJson('{"fiveHourBudgetUsd": "100", "weeklyBudgetUsd": "abc", "activeGapMinutes": 0}')
+    Assert-Equal $c.FiveHourBudgetUsd 100 'string number'
+    Assert-Equal $c.WeeklyBudgetUsd $null 'bad string'
+    Assert-Equal $c.ActiveGapMinutes 5 'out-of-range gap keeps default'
+}
+
+# ---------------------------------------------------------------- 8. diff
+
+function Invoke-Git([string]$Dir, [string[]]$GitArgs) {
+    $out = & git -C $Dir @GitArgs 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "git $($GitArgs -join ' ') failed: $out" }
+    $out
+}
+Test-Case 'diff: git repo returns repo=true and the changed lines (redacted)' {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
+    $e = New-TestEnv
+    $repo = Join-Path (New-TempDir) 'repo'
+    [void][IO.Directory]::CreateDirectory($repo)
+    Invoke-Git $repo @('init', '-q')
+    Invoke-Git $repo @('config', 'user.email', 'test@example.invalid')
+    Invoke-Git $repo @('config', 'user.name', 'tester')
+    Invoke-Git $repo @('config', 'commit.gpgsign', 'false')
+    Invoke-Git $repo @('config', 'core.autocrlf', 'false')
+    [IO.File]::WriteAllText((Join-Path $repo 'a.txt'), "old`nkeep`n", $Utf8)
+    Invoke-Git $repo @('add', '-A')
+    Invoke-Git $repo @('commit', '-q', '-m', 'init')
+    [IO.File]::WriteAllText((Join-Path $repo 'a.txt'), "new`nkeep`nextra`npassword=hunter2`n", $Utf8)
+    [IO.File]::WriteAllText((Join-Path $repo 'b.txt'), "untracked`n", $Utf8)
+    Add-Lines (Get-TranscriptPath $e 'S-D') @((New-AssistantLine -Sid S-D -Ts $T0 -MsgId 'd1' -Cwd $repo))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Diff('S-D'))
+    Assert-Equal $r.repo $true 'repo'
+    Assert-Equal $r.cwd $repo 'cwd'
+    Assert-True (-not [string]::IsNullOrWhiteSpace($r.branch)) 'branch'
+    $lines = @($r.lines)
+    Assert-True ($lines -contains '-old') 'has -old'
+    Assert-True ($lines -contains '+new') 'has +new'
+    Assert-True ($lines -contains '+extra') 'has +extra'
+    Assert-True ($r.stat -like '*a.txt*') 'stat names the file'
+    Assert-True (@($r.untracked) -contains 'b.txt') 'untracked file listed'
+    Assert-True (-not ($lines -join "`n").Contains('hunter2')) 'secret in the diff is redacted'
+    Assert-True (($lines -join "`n").Contains('+password=[redacted]')) 'redaction marker present'
+    Assert-Equal $r.truncated $false 'not truncated'
+    # found through a live session as well
+    $e2 = New-TestEnv
+    Write-LiveSession $e2 "$PID.json" $PID 'LIVE-D' 'busy' '' $repo
+    $r2 = ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e2)).Diff('LIVE-D'))
+    Assert-Equal $r2.repo $true 'repo via live session'
+}
+Test-Case 'diff: non-repo, unknown session and missing directory return repo=false' {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
+    $e = New-TestEnv
+    $parent = New-TempDir
+    $plain = Join-Path $parent 'plain'
+    [void][IO.Directory]::CreateDirectory($plain)
+    $old = $env:GIT_CEILING_DIRECTORIES
+    $env:GIT_CEILING_DIRECTORIES = $parent
+    try {
+        Add-Lines (Get-TranscriptPath $e 'S-N') @((New-AssistantLine -Sid S-N -Ts $T0 -MsgId 'n1' -Cwd $plain))
+        Add-Lines (Get-TranscriptPath $e 'S-M') @((New-AssistantLine -Sid S-M -Ts $T0 -MsgId 'n2' -Cwd (Join-Path $parent 'missing')))
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        $an = [CcDash.Analytics]::new($s)
+        Assert-Equal (ConvertTo-Plain ($an.Diff('S-N'))).repo $false 'non-repo'
+        Assert-Equal (ConvertTo-Plain ($an.Diff('S-M'))).repo $false 'missing dir'
+        Assert-Equal (ConvertTo-Plain ($an.Diff('nope'))).repo $false 'unknown sid'
+        Assert-Equal (ConvertTo-Plain ($an.Diff([NullString]::Value))).repo $false 'null sid'
+    }
+    finally { $env:GIT_CEILING_DIRECTORIES = $old }
+}
+
+Test-Case 'redact: camelCase and glued keys, escaped JSON, mysql, SecureString, Stripe' {
+    $cases = [ordered]@{
+        'PGPASSWORD=pgS3cretVal'                         = 'pgS3cretVal'
+        'adminPassword=adm1nPw'                          = 'adm1nPw'
+        'dbPassword = "dbPw123"'                         = 'dbPw123'
+        'accessToken: "acc3ssTok"'                       = 'acc3ssTok'
+        'apiToken=ap1Tok'                                = 'ap1Tok'
+        '{"refreshToken":"r3fresh"}'                     = 'r3fresh'
+        '{\"password\": \"esc4ped\"}'                    = 'esc4ped'
+        'mysql -u root -phunt3r2abc mydb'                = 'hunt3r2abc'
+        '$p = ConvertTo-SecureString "pl4inPw" -AsPlainText -Force' = 'pl4inPw'
+        'key sk_live_51Habcdefghijklmnop end'            = 'sk_live_51Habcdefghijklmnop'  # gitleaks:allow (fake test fixture)
+        'x-api-key: k3yValue1'                           = 'k3yValue1'
+    }
+    foreach ($k in $cases.Keys) {
+        $r = [CcDash.Analytics]::Redact($k)
+        Assert-True (-not $r.Contains($cases[$k])) "masked in: $k -> $r"
+        Assert-True ($r.Contains('[redacted]')) "marker in: $k"
+    }
+    foreach ($t in @('tokenizer: bpe', 'outputTokens: 5', 'totalTokens=12', 'mysql -p mydb', 'secretary = Ann')) {
+        Assert-Equal ([CcDash.Analytics]::Redact($t)) $t "unchanged: $t"
+    }
+}
+Test-Case 'redact: long underscore chains stay fast (no backtracking blow-up)' {
+    $text = ('a_' * 20000) + '=x'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [void][CcDash.Analytics]::Redact($text)
+    $sw.Stop()
+    Assert-True ($sw.ElapsedMilliseconds -lt 1000) "took $($sw.ElapsedMilliseconds) ms"
+}
+Test-Case 'diff: a filter from the repo config does not run' {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
+    $e = New-TestEnv
+    $tmp = New-TempDir
+    $repo = Join-Path $tmp 'repo'
+    [void][IO.Directory]::CreateDirectory($repo)
+    Invoke-Git $repo @('init', '-q')
+    Invoke-Git $repo @('config', 'user.email', 'test@example.invalid')
+    Invoke-Git $repo @('config', 'user.name', 'tester')
+    Invoke-Git $repo @('config', 'commit.gpgsign', 'false')
+    Invoke-Git $repo @('config', 'core.autocrlf', 'false')
+    [IO.File]::WriteAllText((Join-Path $repo 'a.txt'), "one`n", $Utf8)
+    Invoke-Git $repo @('add', '-A')
+    Invoke-Git $repo @('commit', '-q', '-m', 'init')
+    $marker = Join-Path $tmp 'filter-ran'
+    [IO.File]::WriteAllText((Join-Path $repo '.gitattributes'), "*.txt filter=probe`n", $Utf8)
+    Invoke-Git $repo @('config', 'filter.probe.clean', "touch '$($marker -replace '\\','/')'; cat")
+    [IO.File]::WriteAllText((Join-Path $repo 'a.txt'), "two`n", $Utf8)
+    Add-Lines (Get-TranscriptPath $e 'S-FL') @((New-AssistantLine -Sid S-FL -Ts $T0 -MsgId 'fl1' -Cwd $repo))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S-FL'))
+    Assert-Equal $r.repo $true 'repo'
+    Assert-True (-not (Test-Path $marker)) 'the dashboard diff ran the clean filter'
+    # Control: plain git does run it, so the check above means something.
+    & git -C $repo diff 2>&1 | Out-Null
+    if (-not (Test-Path $marker)) { Skip-Test 'this git does not run the probe filter; check not meaningful' }
+}
+Test-Case 'git: filters with odd names, and filters of a submodule, do not run either' {
+    foreach ($name in 'a=b', 'a b', 'sub') {
+        $e = New-TestEnv; $tmp = New-TempDir; $repo = Join-Path $tmp 'repo'; $marker = Join-Path $tmp 'filter-ran'
+        $work = if ($name -eq 'sub') { Join-Path $repo 'sub' } else { $repo }
+        foreach ($d in @($repo, $work | Select-Object -Unique)) {
+            [void][IO.Directory]::CreateDirectory($d)
+            Invoke-Git $d @('init', '-q')
+            foreach ($kv in @('user.email', 'test@example.invalid'), @('user.name', 'tester'), @('commit.gpgsign', 'false'), @('core.autocrlf', 'false')) { Invoke-Git $d (@('config') + $kv) }
+        }
+        [IO.File]::WriteAllText((Join-Path $work 'a.txt'), "one`n", $Utf8)
+        Invoke-Git $work @('add', 'a.txt'); Invoke-Git $work @('commit', '-q', '-m', 'init')
+        if ($name -eq 'sub') { Invoke-Git $repo @('-c', 'advice.addEmbeddedRepo=false', 'add', 'sub'); Invoke-Git $repo @('commit', '-q', '-m', 'init') }
+        # An attribute value cannot hold a space, but a driver with one must not break the list either.
+        [IO.File]::WriteAllText((Join-Path $work '.gitattributes'), "*.txt filter=$($name -replace ' b')`n", $Utf8)
+        $cmd = "touch '$($marker -replace '\\','/')'; cat"
+        [IO.File]::AppendAllText((Join-Path $work '.git\config'), "[filter `"$name`"]`n`tclean = `"$cmd`"`n", $Utf8)
+        [IO.File]::WriteAllText((Join-Path $work 'a.txt'), "two`n", $Utf8)
+        Add-Lines (Get-TranscriptPath $e 'S-OF') @((New-AssistantLine -Sid S-OF -Ts $T0 -MsgId 'of1' -Cwd $repo))
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S-OF'))
+        Assert-True (-not (Test-Path $marker)) "the dashboard diff ran the filter '$name'"
+        if ($name -eq 'a=b') { Assert-True ($r.reason -like 'Diff skipped*') "reason: $($r.reason)" }
+        if ($name -eq 'a b') { Assert-True (($r.lines -join '|') -like '*+two*') 'the diff still works' }
+        # Control: plain git does run it (a driver name with a space cannot be reached from .gitattributes).
+        if ($name -ne 'a b') { & git -C $repo diff 2>&1 | Out-Null; Assert-True (Test-Path $marker) "control: plain git runs '$name'" }
+    }
+}
+Test-Case 'git: a filter name that is not UTF-8 stops the diff' {
+    $e = New-TestEnv; $repo = Join-Path (New-TempDir) 'repo'; [void][IO.Directory]::CreateDirectory($repo); Invoke-Git $repo @('init', '-q')
+    $latin = [Text.Encoding]::Latin1
+    [IO.File]::AppendAllText((Join-Path $repo '.git\config'), "[filter `"x$([char]0xFF)`"]`n`tclean = cat`n", $latin)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e)).DiffForCwd($repo))
+    Assert-True ($r.reason -like 'Diff skipped*') "reason: $($r.reason)"
+}
+Test-Case 'project: a label never holds the full path' {
+    $e = New-TestEnv; $i = 0
+    foreach ($c in 'Q:\foo', 'R:\x\foo', '\\192.0.2.1\share\foo', '\\192.0.2.1\share') { $i++; Add-Lines (Get-TranscriptPath $e "S-L$i") @((New-AssistantLine -Sid "S-L$i" -Ts $T0 -MsgId "l$i" -Cwd $c)) }
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.ProjectLabel('Q:\foo') 'foo (Q:)' 'top of a drive'
+    Assert-Equal $s.ProjectLabel('R:\x\foo') 'x\foo' 'parent'
+    foreach ($c in '\\192.0.2.1\share\foo', '\\192.0.2.1\share') { Assert-True ($s.ProjectLabel($c) -notlike '*192*') $s.ProjectLabel($c) }
+    Assert-Equal ([CcDash.Store]::ProjectName('D:\')) 'D:' 'drive'
+}
+Test-Case 'git: the branch of a worktree comes from its own HEAD, and a repo kept on a share is not opened' {
+    $root = New-TempDir; $repo = Join-Path $root 'repo'; $wt = Join-Path $root 'wt'
+    [void][IO.Directory]::CreateDirectory($repo); Invoke-Git $repo @('init', '-q', '-b', 'main')
+    Invoke-Git $repo @('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init')
+    Invoke-Git $repo @('worktree', 'add', '-q', '-b', 'side', $wt)
+    $an = [CcDash.Analytics]::new((New-LoadedStore (New-TestEnv)))
+    Assert-Equal $an.GitInfo($wt).Item2 'side' 'worktree branch'
+    $share = Join-Path $root 'share'; [void][IO.Directory]::CreateDirectory($share)
+    [IO.File]::WriteAllText((Join-Path $share '.git'), "gitdir: \\192.0.2.1\share\repo\.git`n", $Utf8)
+    Assert-Equal (ConvertTo-Plain $an.DiffForCwd($share)).reason 'Network path: diff skipped' 'share'
+    $hop = Join-Path $root 'hop'; [void][IO.Directory]::CreateDirectory((Join-Path $hop 'g'))
+    [IO.File]::WriteAllText((Join-Path $hop '.git'), "gitdir: ./g`n", $Utf8)
+    [IO.File]::WriteAllText((Join-Path $hop 'g\commondir'), "\\192.0.2.1\share\repo\.git`n", $Utf8)
+    Assert-Equal (ConvertTo-Plain $an.DiffForCwd($hop)).reason 'Network path: diff skipped' 'share behind commondir'
+    Assert-Equal (ConvertTo-Plain $an.DiffForCwd($wt)).repo $true 'a normal worktree still works'
+}
+Test-Case 'git: network paths are skipped, also through a .git file' {
+    Assert-True ([CcDash.Analytics]::IsNetworkPath('\\server\share\x')) 'UNC'
+    Assert-True ([CcDash.Analytics]::IsNetworkPath('//server/share/x')) 'UNC with slashes'
+    Assert-True (-not [CcDash.Analytics]::IsNetworkPath($env:TEMP)) 'local temp folder'
+    $root = New-TempDir
+    $wt = Join-Path $root 'wt'
+    [void][IO.Directory]::CreateDirectory($wt)
+    [IO.File]::WriteAllText((Join-Path $wt '.git'), "gitdir: \\192.0.2.1\share\repo\.git`n", $Utf8)
+    $an = [CcDash.Analytics]::new((New-LoadedStore (New-TestEnv)))
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $gi = $an.GitInfo($wt)
+    $sw.Stop()
+    Assert-Equal $gi.Item1 $true 'still a repo'
+    Assert-Equal $gi.Item2 $null 'no branch read from the share'
+    Assert-True ($sw.ElapsedMilliseconds -lt 2000) "no SMB attempt (took $($sw.ElapsedMilliseconds) ms)"
+}
+Test-Case 'store: a damaged sessions.json or state.json does not stop start-up' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S-DM') @((New-AssistantLine -Sid 'S-DM' -Ts $T0 -MsgId 'dm1' -Cwd 'C:\work\alpha'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $steps = $s.Steps.Count
+    $sp = Join-Path $e.Cfg.DataDir 'sessions.json'
+    $st = Join-Path $e.Cfg.DataDir 'state.json'
+    Assert-True (Test-Path $sp) 'sessions.json written'
+    [IO.File]::WriteAllText($sp, '{not json', $Utf8)
+    $s2 = New-Store $e; $s2.Load(); [void]$s2.Scan($null)
+    Assert-True (Test-Path "$sp.bad") 'bad file kept'
+    Assert-Equal $s2.Sessions['S-DM'].Cwd 'C:\work\alpha' 'session meta read again'
+    Assert-Equal $s2.Steps.Count $steps 'no double count'
+    [IO.File]::WriteAllText($st, '[1,2', $Utf8)
+    $s3 = New-Store $e; $s3.Load(); [void]$s3.Scan($null)
+    Assert-Equal $s3.Steps.Count $steps 'state.json damaged: no double count'
+}
+Test-Case 'projects: moved, then cd into a subfolder, still follows the transcript folder' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'SM2' 'C--work-beta') @(
+        (New-AssistantLine -Sid 'SM2' -Ts $T0 -MsgId 'n1' -Cwd 'C:\work\alpha'),
+        (New-AssistantLine -Sid 'SM2' -Ts ($T0 + 1000) -MsgId 'n2' -Cwd 'C:\work\beta'),
+        (New-AssistantLine -Sid 'SM2' -Ts ($T0 + 2000) -MsgId 'n3' -Cwd 'C:\work\beta\src')
+    )
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    Assert-Equal ($s.ProjCwd('SM2', $null)) 'C:\work\beta' 'label is the moved-to folder'
+}
+Test-Case 'statusline: an older reading does not replace a newer one' {
+    $dir = New-TempDir
+    $script = Join-Path $RepoRoot 'tools\statusline.ps1'
+    $reset = [DateTimeOffset]::UtcNow.AddHours(3).ToUnixTimeSeconds()
+    $hi = @{ rate_limits = @{ five_hour = @{ used_percentage = 40; resets_at = $reset } } } | ConvertTo-Json -Compress -Depth 5
+    $lo = @{ rate_limits = @{ five_hour = @{ used_percentage = 25; resets_at = $reset }; seven_day = @{ used_percentage = 10; resets_at = $reset + 86400 } } } | ConvertTo-Json -Compress -Depth 5
+    $hi | pwsh -NoProfile -File $script -DataDir $dir | Out-Null
+    $lo | pwsh -NoProfile -File $script -DataDir $dir | Out-Null
+    $rec = Get-Content -Raw (Join-Path $dir 'ratelimits.json') | ConvertFrom-Json
+    Assert-Equal ([double]$rec.fiveHour.usedPct) 40 'higher % for the same window kept'
+    Assert-Equal ([double]$rec.sevenDay.usedPct) 10 'new weekly window added'
+    Assert-Equal @(Get-ChildItem $dir -Filter '*.tmp').Count 0 'no temp files left'
+    # Each new reading is kept in the history; a repeated one is not.
+    $lo | pwsh -NoProfile -File $script -DataDir $dir | Out-Null
+    $hist = @(Get-Content (Join-Path $dir 'ratelimits-history.jsonl'))
+    Assert-Equal $hist.Count 2 'two new readings'
+    Assert-Equal ([double]($hist[0] | ConvertFrom-Json).fiveHour.usedPct) 40 'first reading'
+    Assert-Equal $hist[1] (Get-Content -Raw (Join-Path $dir 'ratelimits.json')).Trim() 'the last line is the current reading'
+}
+
+Test-Case 'statusline: each window keeps the time of its own reading' {
+    $dir = New-TempDir
+    $script = Join-Path $RepoRoot 'tools\statusline.ps1'
+    $reset = [DateTimeOffset]::UtcNow.AddHours(3).ToUnixTimeSeconds()
+    # An older file without window times: the kept window takes the reading's time.
+    [IO.File]::WriteAllText((Join-Path $dir 'ratelimits.json'), ('{"capturedAt":1000,"sevenDay":{"usedPct":70,"resetsAt":' + (($reset + 86400) * 1000) + '}}'), $Utf8)
+    $j = @{ rate_limits = @{ five_hour = @{ used_percentage = 5; resets_at = $reset }; seven_day = @{ used_percentage = 3; resets_at = $reset + 86400 } } } | ConvertTo-Json -Compress -Depth 5
+    $j | pwsh -NoProfile -File $script -DataDir $dir | Out-Null
+    $rec = Get-Content -Raw (Join-Path $dir 'ratelimits.json') | ConvertFrom-Json
+    Assert-Equal ([double]$rec.sevenDay.usedPct) 70 'the higher weekly % is kept'
+    Assert-Equal ([long]$rec.sevenDay.capturedAt) 1000 'with the time it was reported'
+    Assert-Equal ([long]$rec.fiveHour.capturedAt) ([long]$rec.capturedAt) 'the new window has the new time'
+    $j2 = @{ rate_limits = @{ five_hour = @{ used_percentage = 8; resets_at = $reset }; seven_day = @{ used_percentage = 4; resets_at = $reset + 86400 } } } | ConvertTo-Json -Compress -Depth 5
+    $j2 | pwsh -NoProfile -File $script -DataDir $dir | Out-Null
+    $rec2 = Get-Content -Raw (Join-Path $dir 'ratelimits.json') | ConvertFrom-Json
+    Assert-Equal ([long]$rec2.sevenDay.capturedAt) 1000 'still the old time on the next write'
+}
+
+Test-Case 'statusline: the reading history drops its older half past 4 MB' {
+    $dir = New-TempDir
+    $script = Join-Path $RepoRoot 'tools\statusline.ps1'
+    $path = Join-Path $dir 'ratelimits-history.jsonl'
+    $old = '{"capturedAt":1,"sevenDay":{"usedPct":1,"resetsAt":2}}' + (' ' * 40)
+    [IO.File]::WriteAllLines($path, [string[]](@($old) * 50000))   # about 4.5 MB
+    $json = @{ rate_limits = @{ seven_day = @{ used_percentage = 12; resets_at = [DateTimeOffset]::UtcNow.AddDays(3).ToUnixTimeSeconds() } } } | ConvertTo-Json -Compress -Depth 5
+    $json | pwsh -NoProfile -File $script -DataDir $dir | Out-Null
+    $lines = [IO.File]::ReadAllLines($path)
+    Assert-True ((Get-Item $path).Length -lt 3MB) "trimmed: $((Get-Item $path).Length) bytes"
+    Assert-Equal ([double]($lines[-1] | ConvertFrom-Json).sevenDay.usedPct) 12 'the new reading is kept'
+    Assert-Equal @(Get-ChildItem $dir -Filter '*.tmp').Count 0 'no temp files left'
+}
+
+# ---------------------------------------------------------------- scheduled plan reading
+
+# Helper processes run in a console with no window: with Windows Terminal as the default terminal, a new console
+# (Start-Process or WMI) opens a window even when asked to hide it. Returns the conhost process; its pwsh is a child.
+$Conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+$PwshExe = (Get-Process -Id $PID).Path   # WMI searches no PATH and cannot start Store app aliases
+function Start-Headless([string[]]$PwshArgs) {
+    Start-Process $Conhost -ArgumentList (@('--headless', "`"$PwshExe`"") + $PwshArgs) -WindowStyle Hidden -PassThru
+}
+function Stop-Tree([int]$Id) { & taskkill.exe /T /F /PID $Id 2>&1 | Out-Null }
+# The same, as a WMI command line (it starts outside the caller's process tree).
+function Get-HeadlessCommandLine([string]$PwshArgs) { "`"$Conhost`" --headless `"$PwshExe`" $PwshArgs" }
+
+# UsageCommand: the /usage step. 'exit' by default, so no test runs the real claude.
+function Invoke-PlanReading([string]$DataDir, [string]$ProjectsDir, [string]$Command, [int]$Timeout = 20, [switch]$Force, [string]$UsageCommand = 'exit') {
+    $script = Join-Path $RepoRoot 'tools\Update-PlanReading.ps1'
+    $extra = @(); if ($Force) { $extra += '-Force' }
+    (pwsh -NoProfile -File $script -DataDir $DataDir -ProjectsDir $ProjectsDir -Command $Command -UsageCommand $UsageCommand -TimeoutSeconds $Timeout @extra | Out-String).Trim()
+}
+function Get-PlanJobState([string]$DataDir) { Get-Content -Raw (Join-Path $DataDir 'plan-reading.json') | ConvertFrom-Json }
+function Set-LastRun([string]$DataDir, [DateTimeOffset]$At) {
+    [IO.File]::WriteAllText((Join-Path $DataDir 'plan-reading.json'), (@{ lastRunEnd = $At.ToUnixTimeMilliseconds() } | ConvertTo-Json -Compress))
+}
+
+Test-Case 'plan reading: first run starts the command and reports a new reading' {
+    $data = New-TempDir; $proj = New-TempDir
+    $rl = Join-Path $data 'ratelimits.json'
+    $out = Invoke-PlanReading $data $proj "Start-Sleep -Milliseconds 500; Set-Content -LiteralPath '$rl' -Value '{}'"
+    Assert-True ($out -like '*updated*') "output: $out"
+    Assert-True (Test-Path (Join-Path $data 'plan-reading.json')) 'last run recorded'
+    Assert-True ((Get-Content -Raw (Join-Path $data 'plan-reading.log')) -like '*updated*') 'result logged'
+}
+
+Test-Case 'plan reading: skips when there was no Claude activity since the last run' {
+    $data = New-TempDir; $proj = New-TempDir
+    $old = Join-Path $proj 'p\s.jsonl'; [void](New-Item -ItemType File -Force $old)
+    (Get-Item $old).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2)
+    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddHours(-1))
+    $marker = Join-Path $data 'ran.txt'
+    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$marker' -Value x"
+    Assert-True ($out -like '*skipped*') "output: $out"
+    Start-Sleep -Milliseconds 500
+    Assert-True (-not (Test-Path $marker)) 'command not started'
+}
+
+Test-Case 'plan reading: runs after new activity and kills a command that hangs' {
+    $data = New-TempDir; $proj = New-TempDir
+    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddHours(-1))
+    $act = Join-Path $proj 'p\s.jsonl'; [void](New-Item -ItemType File -Force $act)   # written now: newer than the last run
+    (Get-Item $act).CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-30)            # an older session, not this run's
+    $pidFile = Join-Path $data 'pid.txt'
+    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$pidFile' -Value `$PID; Start-Sleep 60" 3
+    Assert-True ($out -like '*stuck*') "output: $out"
+    $childPid = [int](Get-Content $pidFile)
+    Assert-True ($null -eq (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) 'hung command killed'
+}
+
+Test-Case 'plan reading: a session that escaped the process tree is killed too' {
+    $data = New-TempDir; $proj = New-TempDir
+    $marker = 'plan reading marker ' + [guid]::NewGuid().ToString('N')
+    $pidFile = Join-Path $data 'stray.txt'
+    # The stray is started through WMI, so it is not a child of the hidden session and taskkill /T misses it.
+    $stray = Get-HeadlessCommandLine "-NoProfile -Command Start-Sleep 60; '$marker'"
+    $cmd = "`$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '$($stray.Replace("'", "''"))' }; " +
+        "Set-Content -LiteralPath '$pidFile' -Value `$r.ProcessId; Start-Sleep 60; `"$marker`""
+    # A process with the marker that started before the run is not touched.
+    $old = Start-Headless '-NoProfile', '-Command', "`"Start-Sleep 90; '$marker'`""
+    try {
+        Start-Sleep -Milliseconds 1500
+        $out = Invoke-PlanReading $data $proj $cmd 6 -Force
+        Assert-True ($out -like '*stuck*') "output: $out"
+        $strayPid = [int](Get-Content $pidFile)
+        Assert-True ($strayPid -gt 0) 'stray was started'
+        Start-Sleep -Milliseconds 500
+        Assert-True ($null -eq (Get-Process -Id $strayPid -ErrorAction SilentlyContinue)) 'stray session killed'
+        Assert-True ($out -like "*leftover*$strayPid*") "kill logged: $out"
+        Assert-True ($null -ne (Get-Process -Id $old.Id -ErrorAction SilentlyContinue)) 'older process with the same text kept'
+    }
+    finally { Stop-Tree $old.Id }
+}
+
+Test-Case 'plan reading: a short or space-free quoted text never sweeps other processes' {
+    $data = New-TempDir; $proj = New-TempDir
+    $pidFile = Join-Path $data 'other.txt'
+    $tag = 'x' + [guid]::NewGuid().ToString('N')
+    $other = Get-HeadlessCommandLine "-NoProfile -Command Start-Sleep 30; '$tag'"
+    $cmd = "`$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '$($other.Replace("'", "''"))' }; " +
+        "Set-Content -LiteralPath '$pidFile' -Value `$r.ProcessId; Start-Sleep 60; `"$tag`""
+    $out = Invoke-PlanReading $data $proj $cmd 6 -Force
+    $otherPid = [int](Get-Content $pidFile)
+    try {
+        Assert-True ($otherPid -gt 0) 'other process started'
+        Assert-True ($null -ne (Get-Process -Id $otherPid -ErrorAction SilentlyContinue)) 'space-free text: no sweep'
+        Assert-True ($out -notlike '*leftover*') "nothing logged: $out"
+    }
+    finally { Stop-Tree $otherPid }
+}
+
+Test-Case 'plan reading: stuck runs are counted; the first stuck time is kept; a reading clears them' {
+    $data = New-TempDir; $proj = New-TempDir
+    $out = Invoke-PlanReading $data $proj 'Start-Sleep 60' 2
+    Assert-True ($out -like '*stuck*') "run 1: $out"
+    $s1 = Get-PlanJobState $data
+    Assert-Equal ([int]$s1.stuckCount) 1 'count after run 1'; Assert-Equal $s1.lastResult 'stuck' 'result 1'
+    [void](Invoke-PlanReading $data $proj 'Start-Sleep 60' 2 -Force)
+    $s2 = Get-PlanJobState $data
+    Assert-Equal ([int]$s2.stuckCount) 2 'count after run 2'; Assert-Equal ([long]$s2.stuckSince) ([long]$s1.stuckSince) 'first stuck time kept'
+    $rl = Join-Path $data 'ratelimits.json'
+    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$rl' -Value '{}'" 20 -Force
+    Assert-True ($out -like '*updated*') "run 3: $out"
+    $s3 = Get-PlanJobState $data
+    Assert-Equal ([int]$s3.stuckCount) 0 'cleared by a reading'; Assert-Equal ([long]$s3.stuckSince) 0 'since cleared'
+}
+
+Test-Case 'plan reading: a session that sent its prompt but changed nothing is unchanged, not stuck' {
+    $data = New-TempDir; $proj = New-TempDir
+    $t = Join-Path $proj 'p\new.jsonl'
+    $out = Invoke-PlanReading $data $proj "New-Item -ItemType File -Force -Path '$t' | Out-Null; Start-Sleep 60" 3
+    Assert-True ($out -like '*unchanged*') "output: $out"
+    $s = Get-PlanJobState $data
+    Assert-Equal $s.lastResult 'unchanged' 'result'; Assert-Equal ([int]$s.stuckCount) 0 'not stuck'
+}
+
+Test-Case 'plan reading: the session runs in its own folder, and that folder does not count as activity' {
+    $data = New-TempDir; $proj = New-TempDir; $wd = Join-Path (New-TempDir) '.plan-reading'
+    $cwdFile = Join-Path $data 'cwd.txt'
+    $script = Join-Path $RepoRoot 'tools\Update-PlanReading.ps1'
+    $cmd = "Set-Content -LiteralPath '$cwdFile' -Value (Get-Location).Path"
+    [void](pwsh -NoProfile -File $script -DataDir $data -ProjectsDir $proj -WorkingDirectory $wd -UsageCommand exit -Command $cmd -TimeoutSeconds 3)
+    Assert-Equal ((Get-Content $cwdFile).Trim()) $wd 'session cwd'
+    # Only the plan reading folder's own transcripts changed since the last run: no real activity.
+    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddHours(-1))
+    $own = Join-Path $proj "$([CcDash.Store]::EncodeProjectDir($wd))\s.jsonl"; [void](New-Item -ItemType File -Force $own)
+    $out = (pwsh -NoProfile -File $script -DataDir $data -ProjectsDir $proj -WorkingDirectory $wd -UsageCommand exit -Command 'exit' -TimeoutSeconds 3 | Out-String).Trim()
+    Assert-True ($out -like '*skipped*') "output: $out"
+    # A neighbour folder whose name starts the same (.plan-reading-x) is real activity.
+    $near = Join-Path $proj "$([CcDash.Store]::EncodeProjectDir($wd + '-x'))\s.jsonl"; [void](New-Item -ItemType File -Force $near)
+    (Get-Item $near).CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-30)
+    $out = (pwsh -NoProfile -File $script -DataDir $data -ProjectsDir $proj -WorkingDirectory $wd -UsageCommand exit -Command 'exit' -TimeoutSeconds 3 | Out-String).Trim()
+    Assert-True ($out -notlike '*skipped*') "neighbour folder counts: $out"
+}
+
+Test-Case 'plan reading: the default command uses Haiku and skips the Chrome prompt' {
+    $src = Get-Content -Raw (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1')
+    Assert-True ($src -match "\[string\]\`$Command = 'claude --model haiku --no-chrome") 'default command'
+    # The prompt text finds stray processes: it must be one no other command is likely to contain.
+    Assert-True ($src -match '\[string\]\$Command = .*"Reply with just: ok \(dashboard plan reading\)"') 'unusual prompt text'
+}
+
+Test-Case 'plan reading: per-model weekly limits come from the /usage text' {
+    $data = New-TempDir; $proj = New-TempDir
+    $reset = [DateTime]::UtcNow.Date.AddDays(3).AddHours(17).AddMinutes(30)   # 3 days on, 5:30pm UTC
+    $text = @(
+        'Current session: 10% used · resets 11:10pm (UTC)'
+        'Current week (all models): 20% used · day 2 of 7 · resets Mar 3, 9am (UTC)'
+        "Current week (Fable): 45% used · resets $($reset.ToString('MMM d, h:mmtt', [Globalization.CultureInfo]::InvariantCulture).ToLowerInvariant()) (UTC)"
+        'Current week (Other model): 7.5% used'
+        "`e[1mCurrent week (Zoned): 5% used · resets Mar 3, 9am (No/Such_Zone)`e[0m"
+        'Some later line: 99% used'
+    ) -join "`n"
+    $txtFile = Join-Path $data 'usage.txt'; [IO.File]::WriteAllText($txtFile, $text, $Utf8)
+    $out = Invoke-PlanReading $data $proj 'exit' 3 -Force -UsageCommand "Get-Content -Raw -LiteralPath '$txtFile'"
+    Assert-True ($out -like '*per model: Fable 45%, Other model 7.5%, Zoned 5%*') "output: $out"
+    $rec = Get-Content -Raw (Join-Path $data 'ratelimits-models.json') | ConvertFrom-Json
+    Assert-Equal @($rec.windows).Count 3 'all-models and session lines left out; colour codes stripped'
+    Assert-Equal ([long]$rec.windows[2].resetsAt) 0 'unknown time zone: reset unknown, not guessed'
+    Assert-Equal $rec.windows[0].name 'Fable' 'name'; Assert-Equal ([double]$rec.windows[0].usedPct) 45 'pct'
+    Assert-Equal ([long]$rec.windows[0].resetsAt) ([DateTimeOffset]::new($reset).ToUnixTimeMilliseconds()) 'reset time in the named zone'
+    Assert-Equal ([long]$rec.windows[1].resetsAt) 0 'no reset text: 0'
+    Assert-Equal ([double]$rec.week.usedPct) 20 'the all-models weekly line is kept as week'
+    Assert-True ([long]$rec.week.resetsAt -gt 0) 'with its reset time'
+    Assert-True ($out -like '*; week 20%*') "logged: $out"
+    # Only the week line: the per-model windows stay, the week is new.
+    $out = Invoke-PlanReading $data $proj 'exit' 3 -Force -UsageCommand "'Current week (all models): 25% used · resets Mar 3, 9am (UTC)'"
+    $rec = Get-Content -Raw (Join-Path $data 'ratelimits-models.json') | ConvertFrom-Json
+    Assert-Equal @($rec.windows).Count 3 'per-model windows kept'; Assert-Equal ([double]$rec.week.usedPct) 25 'new week'
+    # No per-model line (or no output): the last reading stays and the log says so.
+    $before = Get-Content -Raw (Join-Path $data 'ratelimits-models.json')
+    $out = Invoke-PlanReading $data $proj 'exit' 3 -Force -UsageCommand "'nothing here'"
+    Assert-True ($out -like '*per model: no reading*') "output: $out"
+    Assert-Equal (Get-Content -Raw (Join-Path $data 'ratelimits-models.json')) $before 'last reading kept'
+}
+
+Test-Case 'plan reading: the default /usage command is the local claude -p /usage' {
+    $src = Get-Content -Raw (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1')
+    Assert-True ($src -match "\[string\]\`$UsageCommand = 'claude -p /usage'") 'default usage command'
+}
+
+Test-Case 'plan reading: without -ProjectsDir it looks in CLAUDE_CONFIG_DIR' {
+    $data = New-TempDir; $claude = New-TempDir; $wd = New-TempDir
+    $f = Join-Path $claude 'projects\p\s.jsonl'; [void](New-Item -ItemType File -Force $f)
+    (Get-Item $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-2)
+    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddDays(-1))
+    $psi = [Diagnostics.ProcessStartInfo]::new('pwsh')
+    foreach ($a in '-NoProfile', '-File', (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1'), '-DataDir', $data, '-WorkingDirectory', $wd, '-Command', 'exit', '-UsageCommand', 'exit', '-TimeoutSeconds', '3') { $psi.ArgumentList.Add($a) }
+    $psi.Environment['CLAUDE_CONFIG_DIR'] = $claude   # for the child only: tests run side by side in this process
+    $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($psi); $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    Assert-True ($out -like '*skipped*') "no activity there since the last run: $out"
+}
+
+Test-Case 'plan reading: a run that starts while another is going is skipped' {
+    $data = New-TempDir; $proj = New-TempDir
+    $marker = Join-Path $data 'ran.txt'
+    $lock = [IO.File]::Open((Join-Path $data 'plan-reading.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$marker' -Value x" 3 -Force
+        Assert-True ($out -like '*skipped*another*') "output: $out"
+        Assert-True (-not (Test-Path $marker)) 'command not started'
+    }
+    finally { $lock.Dispose() }
+    $rl = Join-Path $data 'ratelimits.json'
+    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$rl' -Value '{}'" 20 -Force
+    Assert-True ($out -like '*updated*') "runs again once the lock is free: $out"
+}
+
+Test-Case 'ingest: transcripts from the plan reading folder are hidden' {
+    $e = New-TestEnv
+    $wd = Join-Path $e.Root 'dash\.plan-reading'
+    $cfg = [CcDash.Config]::FromJson((@{ claudeDir = $e.ClaudeDir; dataDir = $e.DataDir; pricingPath = $PricingPath; planReadingDir = $wd } | ConvertTo-Json -Compress))
+    Assert-Equal $cfg.PlanReadingDir $wd 'config key'
+    $e.Cfg = $cfg
+    $hidden = [CcDash.Store]::EncodeProjectDir($wd)
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Sid 'S1' -Ts $T0 -MsgId 'm1' -Usage (New-Usage -In 10 -Cw5 0 -Cw1h 0 -Cr 0 -Out 1)))
+    Add-Lines (Get-TranscriptPath $e 'PR' $hidden) @((New-AssistantLine -Sid 'PR' -Ts $T0 -MsgId 'm2' -Usage (New-Usage -In 10 -Cw5 0 -Cw1h 0 -Cr 0 -Out 1)))
+    Add-Lines (Get-TranscriptPath $e 'NX' ([CcDash.Store]::EncodeProjectDir($wd + '-x'))) @((New-AssistantLine -Sid 'NX' -Ts $T0 -MsgId 'm3' -Usage (New-Usage -In 10 -Cw5 0 -Cw1h 0 -Cr 0 -Out 1)))
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    Assert-Equal $s.Steps.Count 2 'the normal session and the .plan-reading-x neighbour'
+    Assert-True (-not $s.Sessions.ContainsKey('PR')) 'plan reading session not stored'
+    Assert-True ($s.Sessions.ContainsKey('NX')) 'neighbour folder with the same prefix is kept'
+    # Same folder name in another case: Windows paths are case-insensitive.
+    $e2 = New-TestEnv
+    $e2.Cfg = [CcDash.Config]::FromJson((@{ claudeDir = $e2.ClaudeDir; dataDir = $e2.DataDir; pricingPath = $PricingPath; planReadingDir = $wd.ToUpperInvariant() } | ConvertTo-Json -Compress))
+    Add-Lines (Get-TranscriptPath $e2 'PR' $hidden) @((New-AssistantLine -Sid 'PR' -Ts $T0 -MsgId 'm2' -Usage (New-Usage -In 10 -Cw5 0 -Cw1h 0 -Cr 0 -Out 1)))
+    $s2 = New-Store $e2; $s2.Load(); [void]$s2.Scan()
+    Assert-Equal $s2.Steps.Count 0 'case-insensitive match'
+}
+
+Test-Case 'live: a running plan reading session is not listed' {
+    $e = New-TestEnv
+    $wd = Join-Path $e.Root 'dash\.plan-reading'
+    $e.Cfg = [CcDash.Config]::FromJson((@{ claudeDir = $e.ClaudeDir; dataDir = $e.DataDir; pricingPath = $PricingPath; planReadingDir = $wd } | ConvertTo-Json -Compress))
+    Write-LiveSession $e 'a.json' $PID 'S1' 'busy'
+    Write-LiveSession $e 'b.json' $PID 'PR' 'busy' -Cwd ($wd.ToUpperInvariant() + '\')
+    Write-LiveSession $e 'c.json' $PID 'NX' 'busy' -Cwd ($wd + '-x')
+    $s = New-LoadedStore $e
+    $ids = @([CcDash.Analytics]::new($s).ReadLiveSessions() | ForEach-Object Sid)
+    Assert-SetEqual $ids @('S1', 'NX') 'the plan reading session is hidden, a neighbour folder is not'
+}
+
+Test-Case 'live: plan reading job shows as stuck after two stuck runs in a row' {
+    $e = New-TestEnv
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $since = (Get-NowMs) - 2 * $MS_HOUR
+    $state = Join-Path $e.DataDir 'plan-reading.json'
+    [void][IO.Directory]::CreateDirectory($e.DataDir)
+    [IO.File]::WriteAllText($state, (@{ lastRunEnd = 1; lastResult = 'stuck'; stuckCount = 1; stuckSince = $since } | ConvertTo-Json -Compress), $Utf8)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    Assert-Equal $r.planJob.stuck $false 'one stuck run is not enough'
+    [IO.File]::WriteAllText($state, (@{ lastRunEnd = 1; lastResult = 'stuck'; stuckCount = 2; stuckSince = $since } | ConvertTo-Json -Compress), $Utf8)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    Assert-Equal $r.planJob.stuck $true 'stuck'; Assert-Equal ([long]$r.planJob.since) $since 'since'; Assert-Equal ([int]$r.planJob.runs) 2 'runs'
+    Remove-Item $state
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
+    Assert-Equal $r.planJob.stuck $false 'no job state: not stuck'
+}
+
+# ---------------------------------------------------------------- browser choice
+
+. (Join-Path $RepoRoot 'tools\Browser.ps1')
+
+Test-Case 'browser: empty or default means the system default browser' {
+    Assert-Equal (Resolve-Browser '') $null 'empty'
+    Assert-Equal (Resolve-Browser 'default') $null 'default'
+    Assert-Equal (Resolve-Browser 'Default') $null 'case'
+}
+
+Test-Case 'browser: a full path to an existing exe is used as is; a missing one fails' {
+    $dir = New-TempDir
+    $exe = Join-Path $dir 'my browser.exe'; [IO.File]::WriteAllText($exe, '')
+    Assert-Equal (Resolve-Browser $exe) $exe 'existing path'
+    $err = $null
+    try { [void](Resolve-Browser (Join-Path $dir 'missing.exe')) } catch { $err = $_.Exception.Message }
+    Assert-True ($err -like '*not found*') "missing path: $err"
+}
+
+Test-Case 'browser: a name is found through App Paths, with friendly aliases' {
+    $dir = New-TempDir
+    $exe = Join-Path $dir 'msedge.exe'; [IO.File]::WriteAllText($exe, '')
+    $fox = Join-Path $dir 'waterfox.exe'; [IO.File]::WriteAllText($fox, '')
+    $key = 'HKCU:\Software\CcDashTest-' + [guid]::NewGuid().ToString('N')
+    try {
+        foreach ($p in $exe, $fox) {
+            $k = New-Item -Force -Path (Join-Path $key ('App Paths\' + (Split-Path -Leaf $p)))
+            Set-ItemProperty -Path $k.PSPath -Name '(default)' -Value $p
+        }
+        $roots = @(Join-Path $key 'App Paths')
+        Assert-Equal (Resolve-Browser 'edge' -AppPathsRoots $roots) $exe 'alias edge -> msedge.exe'
+        Assert-Equal (Resolve-Browser 'msedge' -AppPathsRoots $roots) $exe 'exe name'
+        Assert-Equal (Resolve-Browser 'Waterfox' -AppPathsRoots $roots) $fox 'any name, case-insensitive'
+        $err = $null
+        try { [void](Resolve-Browser 'nosuchbrowser' -AppPathsRoots $roots) } catch { $err = $_.Exception.Message }
+        Assert-True ($err -like '*nosuchbrowser*full path*') "unknown name: $err"
+    }
+    finally { Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue }
+}
+
+# ---------------------------------------------------------------- feed
+
+Test-Case 'feed: items, redaction, ordering, truncation, eligibility' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 10 * $MS_MIN
+    $long = 'word ' * 300
+    Add-Lines (Get-TranscriptPath $e 'S-F') @(
+        (New-UserLine -Sid S-F -Uuid f1 -Ts $t -Content 'deploy it with password=hunter2 please'),
+        (New-AssistantLine -Sid S-F -Ts ($t + 1000) -MsgId f_a -Content @((New-TextBlock 'Working on it. token: abc123'))),
+        (New-AssistantLine -Sid S-F -Ts ($t + 2000) -MsgId f_b -Content @((New-ToolUse 'ft1' 'Bash' @{ command = 'curl https://x.invalid --data api_key=SECRETVALUE' }))),
+        (New-AssistantLine -Sid S-F -Ts ($t + 3000) -MsgId f_c -Content @((New-ToolUse 'ft2' 'Edit' @{ file_path = 'C:\work\alpha\a.txt' }))),
+        (New-AssistantLine -Sid S-F -Ts ($t + 4000) -MsgId f_d -Content @((New-ToolUse 'ft3' 'WebFetch' @{ url = 'https://example.com/path?q=1' }))),
+        (New-CompactLine -Sid S-F -Uuid fc -Ts ($t + 5000)),
+        (New-AssistantLine -Sid S-F -Ts ($t + 6000) -MsgId f_e -Side -Content @((New-TextBlock 'SIDECHAIN TEXT'))),
+        (New-UserLine -Sid S-F -Uuid fm -Ts ($t + 7000) -Content 'meta prompt' -Meta),
+        (New-EditResultLine -Sid S-F -Uuid fr -Ts ($t + 8000) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('+x'))) }),
+        (New-UserLine -Sid S-F -Uuid f2 -Ts ($t + 9000) -Content $long)
+    )
+    Add-Lines (Get-TranscriptPath $e 'S-OLD') @((New-UserLine -Sid S-OLD -Uuid fo -Ts ($now - 2 * $MS_HOUR) -Content 'stale session prompt'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Feed(80))
+    $items = @($r.items)
+    Assert-Equal (($items | ForEach-Object kind) -join ',') 'prompt,text,tool,tool,tool,compact,prompt' 'kinds in time order'
+    Assert-Equal (($items.ts | Sort-Object) -join ',') ($items.ts -join ',') 'ascending ts'
+    Assert-True ($items[0].text -notlike '*hunter2*') 'prompt secret masked'
+    Assert-True ($items[0].text.Contains('password=[redacted]')) 'prompt marker'
+    Assert-Equal $items[1].text 'Working on it. token: [redacted]' 'assistant text masked'
+    Assert-Equal $items[2].tool 'Bash' 'tool name'
+    Assert-True ($items[2].text -notlike '*SECRETVALUE*') 'command secret masked'
+    Assert-Equal $items[3].text 'a.txt' 'file tool shows the file name'
+    Assert-Equal $items[4].text 'example.com' 'url tool shows the host'
+    Assert-Equal $items[5].text 'Context compacted' 'compact text'
+    Assert-Equal $items[6].text.Length 400 'long prompt truncated to 400'
+    Assert-True ($items[6].text.EndsWith([string][char]0x2026)) 'ellipsis'
+    Assert-True (-not (($items | ForEach-Object text) -contains 'SIDECHAIN TEXT')) 'sidechain skipped'
+    Assert-True (-not (($items | ForEach-Object text) -contains 'stale session prompt')) 'stale session not listed'
+    Assert-Equal @($items | Where-Object { $_.sid -ne 'S-F' }).Count 0 'all items belong to S-F'
+    $r3 = ConvertTo-Plain ($an.Feed(3))
+    Assert-Equal @($r3.items).Count 3 'max items'
+    Assert-Equal @($r3.items)[2].kind 'prompt' 'max keeps the newest'
+}
+Test-Case 'feed: feedShowText=false hides all text' {
+    $e = New-TestEnv -FeedShowText $false
+    $t = (Get-NowMs) - 5 * $MS_MIN
+    Add-Lines (Get-TranscriptPath $e 'S-F') @(
+        (New-UserLine -Sid S-F -Uuid f1 -Ts $t -Content 'secret plans'),
+        (New-AssistantLine -Sid S-F -Ts ($t + 1000) -MsgId f_a -Content @((New-TextBlock 'answer'), (New-ToolUse 'ft1' 'Bash' @{ command = 'ls' }))),
+        (New-CompactLine -Sid S-F -Uuid fc -Ts ($t + 2000))
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $items = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Feed(80))).items)
+    Assert-Equal $items.Count 4 'items'
+    foreach ($i in $items | Where-Object kind -ne 'compact') { Assert-Equal $i.text $null "text hidden for $($i.kind)" }
+}
+
+Test-Case 'startup task: -Stop stops the process that runs the dashboard script, and only that one' {
+    # A stand-in for Start-Dashboard.ps1 in a temp folder, so the real dashboard is never touched.
+    $dir = New-TempDir
+    $fake = Join-Path $dir 'Start-Dashboard.ps1'
+    Set-Content -LiteralPath $fake -Value 'Start-Sleep 60'
+    # As the scheduled task runs it: conhost --headless, then pwsh -File. Both have the script in their command line.
+    $runner = Start-Headless '-NoProfile', '-File', "`"$fake`""
+    # Only mentions the path: must survive.
+    $other = Start-Headless '-NoProfile', '-Command', "`"Start-Sleep 60; '$fake'`""
+    try {
+        Start-Sleep -Milliseconds 800
+        $script = Join-Path $RepoRoot 'tools\Register-StartupTask.ps1'
+        $out = (pwsh -NoProfile -File $script -Stop -TaskName "ccdash-test-$([guid]::NewGuid().ToString('N'))" -DashboardScript $fake *>&1 | Out-String).Trim()
+        Assert-True ($out -like '*Stopped the dashboard (2 process*') "conhost and pwsh: $out"
+        Assert-True $runner.HasExited 'the process running the script is stopped'
+        Assert-True (-not $other.HasExited) 'a process that only mentions the path keeps running'
+        $out2 = (pwsh -NoProfile -File $script -Stop -TaskName 'ccdash-test-none' -DashboardScript $fake *>&1 | Out-String).Trim()
+        Assert-True ($out2 -like '*not running*') "second stop: $out2"
+    }
+    finally {
+        foreach ($p in $runner, $other) { Stop-Tree $p.Id }
+    }
+}
+
+# A copy of the dashboard, so config.local.json, data and the instance lock of this folder are never used.
+function New-AppCopy([hashtable]$Config = @{}) {
+    $app = New-TempDir
+    foreach ($x in 'Setup.ps1', 'Start-Dashboard.ps1', 'config.json', 'pricing.json', 'src', 'tools', 'www') { Copy-Item (Join-Path $RepoRoot $x) $app -Recurse }
+    [IO.File]::WriteAllText((Join-Path $app 'config.local.json'), ($Config | ConvertTo-Json), $Utf8)
+    $app
+}
+function Get-FreePort { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p }
+# The environment is for the child only: tests run side by side.
+function Start-AppScript([string]$App, [string]$ClaudeDir, [string[]]$Arguments) {
+    $psi = [Diagnostics.ProcessStartInfo]::new('pwsh'); $psi.WorkingDirectory = $App
+    foreach ($x in @('-NoProfile', '-File') + $Arguments) { $psi.ArgumentList.Add($x) }
+    $psi.Environment['CLAUDE_CONFIG_DIR'] = $ClaudeDir
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
+    $p
+}
+function Invoke-Setup([string]$App, [string]$ClaudeDir, [string[]]$Arguments) {
+    $p = Start-AppScript $App $ClaudeDir (@((Join-Path $App 'Setup.ps1'), '-TaskName', 'ccdash-test-none') + $Arguments)
+    $err = $p.StandardError.ReadToEndAsync(); $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    # The error view wraps long messages at any space.
+    @{ code = $p.ExitCode; text = ($out + $err.Result) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' ' }
+}
+
+Test-Case 'setup: the status line is added with a backup, once, and uninstall takes only it away' {
+    $app = New-AppCopy; $dir = New-TempDir; $f = Join-Path $dir 'settings.json'
+    $orig = '{"zeta":1,"since":"2026-01-02T03:04:05Z","permissions":{"allow":["Bash(a && b)"]},"deep":{"a":{"b":{"c":[1.50,null]}}}}'
+    [IO.File]::WriteAllText($f, $orig, $Utf8)
+    $r = Invoke-Setup $app $dir @('-StatusLine'); Assert-Equal $r.code 0 "exit: $($r.text)"
+    $bak = @(Get-ChildItem $dir -Filter 'settings.json.bak-*'); Assert-Equal $bak.Count 1 'one backup'
+    Assert-Equal ([IO.File]::ReadAllText($bak[0].FullName)) $orig 'backup is the old file'
+    Assert-True (Test-Path (Join-Path $app 'data')) 'data folder made: the status line needs it'
+    $new = [IO.File]::ReadAllText($f)
+    $cmd = ($new | ConvertFrom-Json).statusLine.command
+    Assert-Equal $cmd "pwsh -NoProfile -File `"$((Join-Path $app 'tools\statusline.ps1').Replace('\', '/'))`"" 'command'
+    $r = Invoke-Setup $app $dir @('-StatusLine'); Assert-True ($r.text -like '*set already*') "second run: $($r.text)"
+    Assert-Equal ([IO.File]::ReadAllText($f)) $new 'second run changes nothing'
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 0 "uninstall: $($r.text)"
+    $left = [Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($f)).ToJsonString([Text.Json.JsonSerializerOptions]@{ Encoder = [Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping })
+    Assert-Equal $left $orig 'all other settings are the same, in the same order'
+}
+Test-Case 'setup: another status line and a settings file with comments are left alone; one from a deleted folder is replaced' {
+    $app = New-AppCopy; $dir = New-TempDir; $f = Join-Path $dir 'settings.json'
+    foreach ($text in '{"statusLine":{"type":"command","command":"my-line"}}', "{ // note`n}") {
+        [IO.File]::WriteAllText($f, $text, $Utf8)
+        [void](Invoke-Setup $app $dir @('-StatusLine')); [void](Invoke-Setup $app $dir @('-Uninstall'))
+        Assert-Equal ([IO.File]::ReadAllText($f)) $text 'unchanged'
+    }
+    Assert-Equal @(Get-ChildItem $dir).Count 1 'no backup, because nothing changed'
+    [IO.File]::WriteAllText($f, '{"statusLine":{"type":"command","command":"pwsh -NoProfile -File \"C:/no-such-folder/tools/statusline.ps1\""}}', $Utf8)
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*status line points to a folder that is gone*') $r.text
+    [void](Invoke-Setup $app $dir @('-StatusLine'))
+    Assert-True ((Get-Content -Raw $f | ConvertFrom-Json).statusLine.command -notlike '*no-such-folder*') 'replaced'
+}
+Test-Case 'setup: no settings file yet, no choice without a console, claudeDir from the config, and -Check changes nothing' {
+    $app = New-AppCopy; $dir = New-TempDir; $f = Join-Path $dir 'settings.json'
+    $r = Invoke-Setup $app $dir @(); Assert-Equal $r.code 1 'nothing chosen'; Assert-True ($r.text -like '*Nothing chosen*') $r.text
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*status line is not set*') $r.text
+    Assert-Equal @(Get-ChildItem $dir).Count 0 'still empty'
+    $r = Invoke-Setup $app (Join-Path $dir 'none') @('-Check'); Assert-Equal $r.code 1 'no Claude folder: exit 1'
+    # claudeDir in the config wins over the environment, as in Start-Dashboard.ps1.
+    $app2 = New-AppCopy @{ claudeDir = $dir }
+    $r = Invoke-Setup $app2 (Join-Path $dir 'none') @('-StatusLine'); Assert-Equal $r.code 0 $r.text
+    Assert-True ((Get-Content -Raw $f | ConvertFrom-Json).statusLine.command -like '*statusline.ps1*') 'file made there'
+}
+Test-Case 'setup: another program on the port is refused, and never taken for the dashboard' {
+    $dir = New-TempDir; $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start()
+    try {
+        $app = New-AppCopy @{ port = $l.LocalEndpoint.Port }
+        $r = Invoke-Setup $app $dir @('-Check'); Assert-Equal $r.code 1 'check fails'; Assert-True ($r.text -like '*Another program uses port*') $r.text
+        $r = Invoke-Setup $app $dir @('-StartAtLogon', '-NoBrowser'); Assert-Equal $r.code 1 'refused'; Assert-True ($r.text -like '*Another program uses port*') $r.text
+        Assert-True ($null -eq (Get-ScheduledTask 'ccdash-test-none' -ErrorAction SilentlyContinue)) 'no task made'
+    }
+    finally { $l.Stop() }
+}
+Test-Case 'setup: a dashboard started by hand with a relative path is seen, and it does not print its token' {
+    $dir = New-TempDir; $app = New-AppCopy @{ port = (Get-FreePort) }
+    $p = Start-AppScript $app $dir @('.\Start-Dashboard.ps1', '-NoBrowser'); $out = $p.StandardOutput.ReadToEndAsync()
+    try {
+        for ($n = 0; $n -lt 20; $n++) { $r = Invoke-Setup $app $dir @('-Check'); if ($r.text -like '*OK The dashboard runs: http*') { break } }
+        Assert-Equal $r.code 0 'nothing missing'; Assert-True ($r.text -like '*OK The dashboard runs: http*') $r.text
+        $r = Invoke-Setup $app $dir @('-StartAtLogon', '-NoBrowser'); Assert-Equal $r.code 1 'refused'; Assert-True ($r.text -like '*started by hand*') $r.text
+        $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-True ($r.text -like '*started by hand still runs*') $r.text
+    }
+    finally { Stop-Tree $p.Id }
+    $token = [IO.File]::ReadAllText((Join-Path $app 'data\token')).Trim()
+    Assert-True ($out.Result -like '*Dashboard on http*' -and -not $out.Result.Contains($token)) 'started, no token in the output'
+}
+Test-Case 'setup: -Port is saved next to the other settings, and a bad or taken port changes nothing' {
+    $dir = New-TempDir; $app = New-AppCopy @{ weeklyBudgetUsd = 12.5 }; $f = Join-Path $app 'config.local.json'
+    $port = Get-FreePort
+    $r = Invoke-Setup $app $dir @('-Port', "$port"); Assert-Equal $r.code 0 $r.text
+    $c = Get-Content -Raw $f | ConvertFrom-Json; Assert-Equal $c.port $port 'saved'; Assert-Equal $c.weeklyBudgetUsd 12.5 'the rest stays'
+    Assert-Equal @(Get-ChildItem $dir).Count 0 'Claude settings not touched'
+    $before = [IO.File]::ReadAllText($f)
+    Assert-Equal (Invoke-Setup $app $dir @('-Port', '80')).code 1 'out of range'
+    $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start()
+    try { $r = Invoke-Setup $app $dir @('-Port', "$($l.LocalEndpoint.Port)"); Assert-Equal $r.code 1 'taken'; Assert-True ($r.text -like '*Another program uses port*for example -Port*') $r.text }
+    finally { $l.Stop() }
+    Assert-Equal ([IO.File]::ReadAllText($f)) $before 'unchanged'
+}
+Test-Case 'setup: the questions ask for the port again until it is a free number, and save it' {
+    $dir = New-TempDir; $app = New-AppCopy; $f = Join-Path $app 'config.local.json'; $log = Join-Path $dir 'log.txt'
+    $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $port = Get-FreePort
+    # A hidden console of its own, because Setup.ps1 asks nothing when its input is redirected. The answers come from a stand-in Read-Host.
+    $run = Join-Path $dir 'run.ps1'
+    [IO.File]::WriteAllText($run, @"
+`$env:CLAUDE_CONFIG_DIR = '$dir'
+`$global:a = [Collections.Queue]@('abc', '80', '$($l.LocalEndpoint.Port)', '$port', 'n', 'n', 'n')
+function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
+& '$(Join-Path $app 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
+"left `$(`$global:a.Count)" >> '$log'
+"@, $Utf8)
+    try {
+        $psi = [Diagnostics.ProcessStartInfo]::new('pwsh', "-NoProfile -File `"$run`""); $psi.UseShellExecute = $true; $psi.WindowStyle = 'Hidden'
+        $p = [Diagnostics.Process]::Start($psi)
+        if (-not $p.WaitForExit(60000)) { $p.Kill($true); throw 'still waiting for an answer' }
+    }
+    finally { $l.Stop() }
+    $text = [IO.File]::ReadAllText($log)
+    Assert-Equal ([regex]::Matches($text, 'Type a number').Count) 2 $text
+    Assert-True ($text -like "*Another program uses port*Saved port $port*left 0*") $text
+    Assert-Equal (Get-Content -Raw $f | ConvertFrom-Json).port $port 'saved'
+}
+Test-Case 'open: the sign-in link is not opened when no dashboard runs' {
+    $app = New-AppCopy; $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data)
+    [IO.File]::WriteAllText((Join-Path $data 'token'), 'made-up', $Utf8)
+    $out = & pwsh -NoProfile -File (Join-Path $app 'tools\Open-Dashboard.ps1') -Browser "$env:SystemRoot\System32\where.exe" 2>&1 | Out-String
+    Assert-True ($LASTEXITCODE -ne 0) 'exit code'
+    Assert-True ($out -match 'does not run' -and $out -notmatch 'made-up|Opened') $out
+    # Still reading transcripts: the lock is held, but the port is not ours yet.
+    . (Join-Path $app 'tools\Instance.ps1')
+    $m = [Threading.Mutex]::new($false, (Get-InstanceMutexName $data))
+    try {
+        $out = & pwsh -NoProfile -File (Join-Path $app 'tools\Open-Dashboard.ps1') -Browser "$env:SystemRoot\System32\where.exe" 2>&1 | Out-String
+        Assert-True ($out -match 'does not run' -and $out -notmatch 'made-up|Opened') $out
+        Assert-True (Test-InstanceRunning $data) 'lock'; Assert-True (-not (Test-InstanceRunning $data 8787)) 'port signal'
+    }
+    finally { $m.Dispose() }
+}
+Test-Case 'demo: a folder that is not a demo folder is refused and left alone' {
+    $dir = Join-Path (New-TempDir) 'work[1]'; [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir 'mine.txt'), 'x')
+    $out = (pwsh -NoProfile -File (Join-Path $RepoRoot 'tools\Start-Demo.ps1') -Root $dir -Port (Get-FreePort) -NoBrowser *>&1 | Out-String)
+    Assert-True ($out -like '*not a demo folder*') $out
+    Assert-Equal ([IO.Directory]::GetFileSystemEntries($dir).Count) 1 'nothing added or removed'
+}
+
+Test-Case 'icons: Build-Icons writes a valid ICO and PNG, and index.html links them' {
+    $out = New-TempDir
+    & (Join-Path $RepoRoot 'tools\Build-Icons.ps1') -OutDir $out | Out-Null
+    $ico = [IO.File]::ReadAllBytes((Join-Path $out 'favicon.ico'))
+    Assert-Equal ([BitConverter]::ToUInt16($ico, 2)) 1 'ICO type'
+    Assert-Equal ([BitConverter]::ToUInt16($ico, 4)) 3 'ICO entry count'
+    $sizes = foreach ($i in 0..2) { $ico[6 + 16 * $i] }
+    Assert-SetEqual $sizes @(16, 32, 48) 'ICO sizes'
+    $off = [BitConverter]::ToUInt32($ico, 6 + 12)
+    Assert-Equal ([Text.Encoding]::ASCII.GetString($ico, $off + 1, 3)) 'PNG' 'first entry is PNG data'
+    $png = [IO.File]::ReadAllBytes((Join-Path $out 'icon-192.png'))
+    Assert-Equal ([Text.Encoding]::ASCII.GetString($png, 1, 3)) 'PNG' 'PNG signature'
+    Assert-Equal ([BitConverter]::ToUInt32(($png[19..16]), 0)) 192 'PNG width'
+    foreach ($x in '/', '/app.js', '/api/live') { Assert-Equal ([CcDash.Server]::CacheControlFor($x)) 'no-store' "$x is no-store" }
+    $html = Get-Content (Join-Path $RepoRoot 'www\index.html') -Raw
+    foreach ($f in 'favicon.ico', 'favicon.svg', 'icon-192.png') {
+        Assert-True ($html -match [regex]::Escape("href=`"/$f`"")) "index.html links $f"
+        Assert-True (Test-Path (Join-Path $RepoRoot "www\$f")) "www\$f exists"
+        Assert-True ((Get-Content (Join-Path $RepoRoot 'src\Server.cs') -Raw) -match [regex]::Escape("[`"/$f`"]")) "server serves $f"
+        Assert-Equal ([CcDash.Server]::CacheControlFor("/$f")) 'max-age=86400' "$f may be cached"
+    }
+}
+
+# ---------------------------------------------------------------- summary and cleanup
+
+foreach ($d in $script:TempDirs) {
+    try { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop } catch { Write-Host "warning: could not delete $d : $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+$pass = @($script:Results | Where-Object Status -eq 'PASS').Count
+$fail = @($script:Results | Where-Object Status -eq 'FAIL').Count
+$skip = @($script:Results | Where-Object Status -eq 'SKIP').Count
+Write-Host ''
+Write-Host "Summary: $pass passed, $fail failed, $skip skipped, $($script:Results.Count) total"
+if ($fail -gt 0) {
+    Write-Host 'Failed tests:' -ForegroundColor Red
+    $script:Results | Where-Object Status -eq 'FAIL' | ForEach-Object { Write-Host "  - $($_.Name)" -ForegroundColor Red }
+    exit 1
+}
+exit 0

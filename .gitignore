@@ -1,0 +1,9 @@
+data/
+config.local.json
+*.log
+*.out
+*.err
+.env
+.env.*
+.claude/settings.local.json
+.plan-reading/

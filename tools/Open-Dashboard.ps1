@@ -1,0 +1,48 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+    Opens the running dashboard in a browser, signed in with the access token.
+.DESCRIPTION
+    Use it when the dashboard runs from the logon task (no browser opens then), after a token rotation,
+    or for another browser. The token goes into the URL fragment, which never reaches a server; the page keeps it
+    in local storage and removes it from the address bar. The script does not print the token.
+.PARAMETER Browser
+    edge, chrome, firefox, waterfox, 'default', or the full path to a browser's .exe.
+    Default: "browser" from config.local.json / config.json, else the system default browser.
+.PARAMETER ResolveOnly
+    Prints which browser would open (path or 'default') and opens nothing.
+.EXAMPLE
+    pwsh -File .\tools\Open-Dashboard.ps1
+.EXAMPLE
+    pwsh -File .\tools\Open-Dashboard.ps1 -Browser waterfox
+#>
+[CmdletBinding()]
+param([string]$Browser, [switch]$ResolveOnly)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'Browser.ps1')
+. (Join-Path $PSScriptRoot 'Instance.ps1')
+
+$cfg = @{}
+foreach ($name in 'config.json', 'config.local.json') {
+    $p = Join-Path $root $name
+    if (Test-Path -LiteralPath $p) {
+        $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable
+        foreach ($k in $c.Keys) { if ($k -notlike '_*') { $cfg[$k] = $c[$k] } }
+    }
+}
+if (-not $PSBoundParameters.ContainsKey('Browser')) { $Browser = [string]$cfg.browser }
+
+$exe = Resolve-Browser $Browser
+if ($ResolveOnly) { if ($exe) { $exe } else { 'default' }; return }
+
+$port = if ($cfg.port) { [int]$cfg.port } else { 8787 }
+$dataDir = if ($cfg.dataDir) { [IO.Path]::GetFullPath($cfg.dataDir, $root) } else { Join-Path $root 'data' }
+$tokenPath = Join-Path $dataDir 'token'
+if (-not (Test-Path -LiteralPath $tokenPath)) { throw "No access token in $dataDir. Start the dashboard first (Start-Dashboard.ps1)." }
+# The link holds the token, so never open it when another program can answer on the port.
+if (-not (Test-InstanceRunning $dataDir $port)) { throw "The dashboard does not run on port $port. Start it first (Start-Dashboard.ps1 or the logon task). If it started just now, wait a moment and try again." }
+
+$token = (Get-Content -Raw -LiteralPath $tokenPath).Trim()
+Open-Url -Url "http://localhost:$port/#t=$token" -Browser $Browser
+Write-Host "Opened the dashboard in $(if ($exe) { Split-Path -Leaf $exe } else { 'the default browser' })."

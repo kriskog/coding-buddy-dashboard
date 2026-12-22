@@ -1,0 +1,19 @@
+{
+  "_comment": "Shared defaults. Put personal values in config.local.json (same keys, git-ignored). Empty paths use defaults: claudeDir = $env:CLAUDE_CONFIG_DIR or ~/.claude, dataDir = ./data. weeklyResetAnchorUtc = any past weekly reset time (ISO, UTC); empty = rolling 7 days. Budgets are in API-price USD, with Fable counted fableWeight times; see README for how to calibrate. fableWeight = how many times faster Fable uses the plan's limits per list-price dollar (README, Fable weight). excludedSessionsPath = file with the ids of sessions to leave out of the plan gauges (README, Excluded sessions); empty = none. planRates = time ranges in which the plan counts use at another rate, for example a promotion: [{\"from\": ISO, \"to\": ISO, \"rate\": 0.5}] (README, Plan rates). backgroundScanMinutes = how often new transcript lines are read while no page is open (0 = only when the page asks). browser = where the dashboard opens: empty or default = system default, or edge, chrome, firefox, waterfox, or the full path to a browser's .exe.",
+  "port": 8787,
+  "claudeDir": "",
+  "dataDir": "",
+  "weeklyResetAnchorUtc": "",
+  "fiveHourBudgetUsd": null,
+  "weeklyBudgetUsd": null,
+  "fableWeight": 2.5,
+  "excludedSessionsPath": "",
+  "planRates": [],
+  "feedShowText": true,
+  "diffEnabled": true,
+  "activeGapMinutes": 5,
+  "backgroundScanMinutes": 5,
+  "heatThresholdsOutputPerMin": [500, 2000, 5000],
+  "openBrowser": true,
+  "browser": ""
+}

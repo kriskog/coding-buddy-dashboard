@@ -1,0 +1,1167 @@
+// Core: incremental transcript ingest, local data store and analytics.
+// Reads the transcripts (*.jsonl) in Claude Code's projects folder and keeps a
+// compact derived store in the data directory. No network access of any kind.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace CcDash
+{
+    public sealed class Config
+    {
+        public int Port = 8787;
+        public string ClaudeDir = "";
+        public string DataDir = "";
+        public string WwwDir = "";
+        public string PricingPath = "";
+        public string WeeklyResetAnchorUtc = "";
+        public double? FiveHourBudgetUsd;
+        public double? WeeklyBudgetUsd;
+        /// <summary>How much faster Fable (claude-fable-*, Mythos) uses the plan's limits per list-price dollar than other models.
+        /// 2.5 is an estimate from plan readings; the plan's Fable page says only "faster".</summary>
+        public double FableWeight = DefaultFableWeight;
+        public const double DefaultFableWeight = 2.5;
+        public bool FeedShowText = true;
+        public bool DiffEnabled = true;
+        public int ActiveGapMinutes = 5;
+        /// <summary>Minutes between ingest passes when no page is open; 0 = off.</summary>
+        public int BackgroundScanMinutes = 5;
+        public double[] HeatThresholds = new double[] { 500, 2000, 5000 };
+        /// <summary>Working folder of the scheduled plan reading session (tools\Update-PlanReading.ps1); its sessions are hidden. Empty = none.</summary>
+        public string PlanReadingDir = "";
+        /// <summary>Text file with one session id per line: sessions left out of the plan gauges. Empty or missing = none.</summary>
+        public string ExcludedSessionsPath = "";
+        /// <summary>Heading of their list on the page.</summary>
+        public string ExcludedSessionsLabel = "Excluded";
+        /// <summary>Time ranges in which the plan counts use at another rate (a promotion: 0.5 = use counts half).
+        /// Sorted by start; ranges that overlap an earlier one are left out.</summary>
+        public List<PlanRate> PlanRates = new List<PlanRate>();
+        public const double MaxPlanRate = 10;
+
+        public static Config FromJson(string json)
+        {
+            var c = new Config();
+            using var doc = JsonDocument.Parse(json);
+            var r = doc.RootElement;
+            if (r.TryGetProperty("port", out var v))
+            {
+                if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var pd) && pd >= 1 && pd <= 65535 && pd == Math.Floor(pd)) c.Port = (int)pd;
+                else if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out var ps) && ps >= 1 && ps <= 65535) c.Port = ps;
+                else throw new ArgumentException("config: port must be a whole number from 1 to 65535");
+            }
+            c.ClaudeDir = J.Str(r, "claudeDir") ?? "";
+            c.DataDir = J.Str(r, "dataDir") ?? "";
+            c.WwwDir = J.Str(r, "wwwDir") ?? "";
+            c.PricingPath = J.Str(r, "pricingPath") ?? "";
+            c.PlanReadingDir = J.Str(r, "planReadingDir") ?? "";
+            c.ExcludedSessionsPath = J.Str(r, "excludedSessionsPath") ?? "";
+            var label = J.Str(r, "excludedSessionsLabel")?.Trim();
+            if (!string.IsNullOrEmpty(label)) c.ExcludedSessionsLabel = label.Length <= 40 ? label : label.Substring(0, 40);
+            c.WeeklyResetAnchorUtc = J.Str(r, "weeklyResetAnchorUtc") ?? "";
+            c.FiveHourBudgetUsd = OptNum(r, "fiveHourBudgetUsd");
+            c.WeeklyBudgetUsd = OptNum(r, "weeklyBudgetUsd");
+            var fw = OptNum(r, "fableWeight");
+            if (fw.HasValue && double.IsFinite(fw.Value) && fw.Value > 0 && fw.Value <= 20) c.FableWeight = fw.Value;
+            if (r.TryGetProperty("feedShowText", out v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)) c.FeedShowText = v.GetBoolean();
+            var gap = OptNum(r, "activeGapMinutes");
+            if (gap.HasValue && gap.Value >= 1 && gap.Value <= 240) c.ActiveGapMinutes = (int)Math.Round(gap.Value);
+            c.DiffEnabled = !(r.TryGetProperty("diffEnabled", out v) && v.ValueKind == JsonValueKind.False);
+            var bg = OptNum(r, "backgroundScanMinutes");
+            if (bg.HasValue && bg.Value >= 0 && bg.Value <= 1440) c.BackgroundScanMinutes = (int)Math.Round(bg.Value);
+            if (r.TryGetProperty("heatThresholdsOutputPerMin", out v) && v.ValueKind == JsonValueKind.Array)
+                c.HeatThresholds = v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Number).Select(x => x.GetDouble()).ToArray();
+            if (J.Arr(r, "planRates", out var rates)) c.PlanRates = ParsePlanRates(rates);
+            return c;
+        }
+
+        /// <summary>Valid entries only: from and to as ISO times (no offset = UTC), from before to, rate above 0 and at most MaxPlanRate.</summary>
+        static List<PlanRate> ParsePlanRates(JsonElement a)
+        {
+            var list = new List<PlanRate>();
+            foreach (var x in a.EnumerateArray())
+            {
+                long from = J.ParseTs(J.Str(x, "from")), to = J.ParseTs(J.Str(x, "to"));
+                var rate = x.ValueKind == JsonValueKind.Object ? OptNum(x, "rate") : null;
+                if (from <= 0 || to <= from || !rate.HasValue || !double.IsFinite(rate.Value) || rate.Value <= 0 || rate.Value > MaxPlanRate) continue;
+                list.Add(new PlanRate { From = from, To = to, Rate = rate.Value });
+            }
+            list.Sort((p, q) => p.From.CompareTo(q.From));
+            var kept = new List<PlanRate>();
+            foreach (var p in list) if (kept.Count == 0 || p.From >= kept[kept.Count - 1].To) kept.Add(p);
+            return kept;
+        }
+
+        /// <summary>The rate at a time: the range that holds it, else 1.</summary>
+        public double PlanRateAt(long ts)
+        {
+            foreach (var p in PlanRates) if (ts >= p.From && ts < p.To) return p.Rate;
+            return 1;
+        }
+
+        /// <summary>A number given as JSON number or numeric string; null when absent, null or not a number.</summary>
+        static double? OptNum(JsonElement r, string name)
+        {
+            if (!r.TryGetProperty(name, out var v)) return null;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d)) return d;
+            if (v.ValueKind == JsonValueKind.String && double.TryParse(v.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var s)) return s;
+            return null;
+        }
+    }
+
+    /// <summary>A time range [From, To) in which the plan counts use at Rate times the usual rate.</summary>
+    public sealed class PlanRate
+    {
+        public long From, To; public double Rate;
+    }
+
+    /// <summary>Small JSON helpers over JsonElement.</summary>
+    public static class J
+    {
+        /// <summary>Serializes any object (anonymous types included) with its runtime type. Handy from PowerShell.</summary>
+        public static string ToJson(object o) => JsonSerializer.Serialize(o, o?.GetType() ?? typeof(object));
+
+        public static string Str(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        public static long Num(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+        public static bool Bool(JsonElement e, string name) =>
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+        public static bool Obj(JsonElement e, string name, out JsonElement o)
+        {
+            o = default;
+            return e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out o) && o.ValueKind == JsonValueKind.Object;
+        }
+        public static bool Arr(JsonElement e, string name, out JsonElement o)
+        {
+            o = default;
+            return e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out o) && o.ValueKind == JsonValueKind.Array;
+        }
+        public static long ParseTs(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            return DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var d) ? d.ToUnixTimeMilliseconds() : 0;
+        }
+        public static int CountLines(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            int n = 0;
+            foreach (var ch in s) if (ch == '\n') n++;
+            return s[s.Length - 1] == '\n' ? n : n + 1;
+        }
+    }
+
+    public sealed class Price
+    {
+        public double In, Cw5, Cw1h, Cr, Out, FastMult = 1;
+    }
+
+    public sealed class Pricing
+    {
+        readonly List<KeyValuePair<string, Price>> _byPrefix = new List<KeyValuePair<string, Price>>();
+        Price _fallback;
+
+        public static Pricing Load(string path)
+        {
+            var p = new Pricing();
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var r = doc.RootElement;
+            if (J.Obj(r, "models", out var models))
+            {
+                foreach (var m in models.EnumerateObject())
+                {
+                    var e = m.Value;
+                    if (e.ValueKind != JsonValueKind.Object) continue;
+                    var price = new Price
+                    {
+                        In = D(e, "input"), Cw5 = D(e, "cacheWrite5m"), Cw1h = D(e, "cacheWrite1h"),
+                        Cr = D(e, "cacheRead"), Out = D(e, "output"),
+                        FastMult = e.TryGetProperty("fastMultiplier", out var f) && f.ValueKind == JsonValueKind.Number ? f.GetDouble() : 1
+                    };
+                    p._byPrefix.Add(new KeyValuePair<string, Price>(m.Name, price));
+                }
+            }
+            p._byPrefix.Sort((a, b) => b.Key.Length.CompareTo(a.Key.Length));
+            var fb = J.Str(r, "fallback");
+            p._fallback = p._byPrefix.FirstOrDefault(x => x.Key == fb).Value ?? p._byPrefix.FirstOrDefault().Value ?? new Price();
+            return p;
+        }
+
+        static double D(JsonElement e, string n) => e.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
+
+        public Price Get(string model, out bool known)
+        {
+            if (!string.IsNullOrEmpty(model))
+            {
+                foreach (var kv in _byPrefix)
+                    if (model.StartsWith(kv.Key, StringComparison.OrdinalIgnoreCase)) { known = true; return kv.Value; }
+            }
+            known = false;
+            return _fallback;
+        }
+    }
+
+    /// <summary>One deduplicated API response (a "step").</summary>
+    public sealed class Step
+    {
+        public long Ts;
+        public string Sid, Cwd, Model, Key;
+        public bool Agent, Fast;
+        public long In, Cw5, Cw1h, Cr, Out;
+        // Valuation cache (filled by Store.ValueParts; refreshed when Out changes on upsert).
+        public double[] VP;
+        public long VPOut = -1;
+        public bool KnownModel = true;
+        public long Cw => Cw5 + Cw1h;
+        public long Raw => In + Cw5 + Cw1h + Cr + Out;
+        public long Context => In + Cw5 + Cw1h + Cr;
+    }
+
+    /// <summary>Event kinds: p = user prompt, t = tool call, c = compaction, e = file edit.</summary>
+    public sealed class Ev
+    {
+        public long Ts;
+        public string Sid, Key, File;
+        public char K;
+        public int Add, Del;
+        public bool Agent;
+    }
+
+    public sealed class SessMeta
+    {
+        public string Sid, Cwd, Title, Branch, Entry, File;
+        /// <summary>Name made from the first prompt of an untitled excluded session (Store.NameExcluded). Not saved: it depends on feedShowText.</summary>
+        internal string AutoName;
+        internal long AutoNameLength = -1;
+        /// <summary>The name to show: the title, else the generated name, else null.</summary>
+        public string Name => string.IsNullOrEmpty(Title) ? AutoName : Title;
+        /// <summary>First cwd seen in the main transcript; set once.</summary>
+        public string Pcwd;
+        public long First, Last;
+        /// <summary>Fork: the session whose copied history starts this transcript (those lines keep the other session's id).</summary>
+        public string ForkOf;
+        /// <summary>Continued chat: the older transcript whose last messages this one repeats under its own id.</summary>
+        public string ContOf;
+        /// <summary>The link check ran (it reads other transcripts, so it runs once per session and LinkVersion).</summary>
+        public bool LinkChecked;
+        /// <summary>When this session's transcript file was created (Unix ms), or 0 before the link check.</summary>
+        public long Born;
+        /// <summary>Cache for Store.ProjCwd (not persisted).</summary>
+        internal string ProjCacheKey, ProjCacheVal;
+    }
+
+    public sealed class Store
+    {
+        public readonly Config Cfg;
+        public readonly Pricing Pricing;
+        public readonly Dictionary<string, Step> Steps = new Dictionary<string, Step>();
+        public readonly Dictionary<string, Ev> Events = new Dictionary<string, Ev>();
+        public readonly Dictionary<string, SessMeta> Sessions = new Dictionary<string, SessMeta>();
+        readonly Dictionary<string, long> _offsets = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        List<Step> _stepList;
+        List<Ev> _evList;
+        readonly List<Step> _newSteps = new List<Step>();
+        readonly List<Ev> _newEvents = new List<Ev>();
+        bool _sessionsDirty;
+
+        public string StepsPath => Path.Combine(Cfg.DataDir, "steps.tsv");
+        public string EventsPath => Path.Combine(Cfg.DataDir, "events.tsv");
+        public string SessionsPath => Path.Combine(Cfg.DataDir, "sessions.json");
+        public string StatePath => Path.Combine(Cfg.DataDir, "state.json");
+        public string ProjectsDir => Path.Combine(Cfg.ClaudeDir, "projects");
+
+        /// <summary>Transcript folder of the plan reading session (with a trailing separator), or null. Scan skips it.</summary>
+        public string HiddenProjectDir => string.IsNullOrEmpty(Cfg.PlanReadingDir) ? null
+            : Path.Combine(ProjectsDir, EncodeProjectDir(Cfg.PlanReadingDir.TrimEnd('\\', '/'))) + Path.DirectorySeparatorChar;
+
+        /// <summary>True for the plan reading session's working folder (case-insensitive, trailing separator ignored).</summary>
+        public bool IsPlanReadingCwd(string cwd) =>
+            !string.IsNullOrEmpty(Cfg.PlanReadingDir) && !string.IsNullOrEmpty(cwd) && ProjectKey(cwd) == ProjectKey(Cfg.PlanReadingDir);
+
+        public Store(Config cfg, Pricing pricing)
+        {
+            Cfg = cfg;
+            Pricing = pricing;
+            Directory.CreateDirectory(cfg.DataDir);
+        }
+
+        public List<Step> StepList
+        {
+            get
+            {
+                if (_stepList == null) _stepList = Steps.Values.OrderBy(s => s.Ts).ToList();
+                return _stepList;
+            }
+        }
+
+        public List<Ev> EventList
+        {
+            get
+            {
+                if (_evList == null) _evList = Events.Values.OrderBy(e => e.Ts).ToList();
+                return _evList;
+            }
+        }
+
+        // ---------- persistence ----------
+
+        static string Clean(string s) => string.IsNullOrEmpty(s) ? "" : s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+
+        public void Load()
+        {
+            _parentCache.Clear();
+            int stepLines = 0;
+            if (File.Exists(StepsPath))
+            {
+                foreach (var line in File.ReadLines(StepsPath))
+                {
+                    stepLines++;
+                    var f = line.Split('\t');
+                    // Exactly 12 fields and a sane timestamp; anything else is a torn or merged row.
+                    if (f.Length != 12 || L(f[0]) < 1_000_000_000_000L || f[4].Length == 0) continue;
+                    var s = new Step
+                    {
+                        Ts = L(f[0]), Sid = f[1], Cwd = f[2], Model = f[3], Key = f[4],
+                        Agent = f[5] == "1", Fast = f[6] == "1",
+                        In = L(f[7]), Cw5 = L(f[8]), Cw1h = L(f[9]), Cr = L(f[10]), Out = L(f[11])
+                    };
+                    UpsertStep(s, false);
+                }
+            }
+            if (File.Exists(EventsPath))
+            {
+                foreach (var line in File.ReadLines(EventsPath))
+                {
+                    var f = line.Split('\t');
+                    if (f.Length != 8 || L(f[0]) < 1_000_000_000_000L || f[3].Length == 0) continue;
+                    var e = new Ev
+                    {
+                        Ts = L(f[0]), Sid = f[1], K = f[2].Length > 0 ? f[2][0] : '?', Key = f[3],
+                        Add = (int)L(f[4]), Del = (int)L(f[5]), Agent = f[6] == "1", File = f[7]
+                    };
+                    Events[e.Key] = e;
+                }
+            }
+            // A damaged sessions.json or state.json must not stop start-up. The bad file is kept as *.bad and all
+            // transcripts are read again (steps and events are keyed, so nothing is counted twice).
+            bool rescan = false;
+            if (File.Exists(SessionsPath))
+            {
+                try
+                {
+                using var doc = JsonDocument.Parse(File.ReadAllText(SessionsPath));
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException("not an object");
+                foreach (var p in doc.RootElement.EnumerateObject())
+                {
+                    var e = p.Value;
+                    if (e.ValueKind != JsonValueKind.Object) continue;
+                    Sessions[p.Name] = new SessMeta
+                    {
+                        Sid = p.Name, Cwd = J.Str(e, "cwd"), Title = J.Str(e, "title"), Branch = J.Str(e, "branch"),
+                        Entry = J.Str(e, "entry"), File = J.Str(e, "file"), First = J.Num(e, "first"), Last = J.Num(e, "last"),
+                        Pcwd = J.Str(e, "pcwd")
+                    };
+                    // Links from an older rule are found again.
+                    if (J.Num(e, "linkV") == LinkVersion)
+                    {
+                        var sm = Sessions[p.Name];
+                        sm.ForkOf = J.Str(e, "forkOf"); sm.ContOf = J.Str(e, "contOf"); sm.Born = J.Num(e, "born"); sm.LinkChecked = true;
+                    }
+                }
+                }
+                catch (Exception ex) when (ex is JsonException || ex is IOException || ex is InvalidOperationException)
+                {
+                    Sessions.Clear(); rescan = true; SetAside(SessionsPath);
+                }
+            }
+            if (File.Exists(StatePath) && !rescan)
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(StatePath));
+                    if (J.Obj(doc.RootElement, "offsets", out var o))
+                        foreach (var p in o.EnumerateObject())
+                            if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt64(out var n)) _offsets[p.Name] = n;
+                }
+                catch (Exception ex) when (ex is JsonException || ex is IOException || ex is InvalidOperationException)
+                {
+                    _offsets.Clear(); SetAside(StatePath);
+                }
+            }
+            if (rescan) { _offsets.Clear(); _sessionsDirty = true; }
+            _stepList = null;
+            _evList = null;
+
+            // Updated steps are appended again; compact the file when duplicates pile up.
+            if (stepLines > Steps.Count + Math.Max(100, Steps.Count / 20))
+            {
+                // Crash-safe: write a complete new file, then swap it in with one rename.
+                try
+                {
+                    var sb = new StringBuilder();
+                    foreach (var s in Steps.Values.OrderBy(s => s.Ts)) AppendStepRow(sb, s);
+                    var tmp = StepsPath + ".new";
+                    File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                    File.Move(tmp, StepsPath, true);
+                }
+                catch (Exception) { /* keep the old file; try again next start */ }
+            }
+
+            // Backfill the stable project cwd for sessions stored before it existed.
+            foreach (var s in StepList)
+            {
+                if (s.Agent || string.IsNullOrEmpty(s.Cwd)) continue;
+                if (Sessions.TryGetValue(s.Sid, out var m) && string.IsNullOrEmpty(m.Pcwd)) { m.Pcwd = s.Cwd; _sessionsDirty = true; }
+            }
+        }
+
+        /// <summary>
+        /// The cwd used for project attribution: the session's first main cwd, so a `cd` mid-session does not split it.
+        /// Exception: a session moved to another folder. Claude Code then files the transcript under the project
+        /// folder of the new cwd, so when the transcript folder matches the current cwd, the current cwd wins.
+        /// </summary>
+        public string ProjCwd(string sid, string fallback)
+        {
+            if (sid == null || !Sessions.TryGetValue(sid, out var m)) return fallback;
+            if (string.IsNullOrEmpty(m.Pcwd)) return fallback;
+            if (string.IsNullOrEmpty(m.Cwd) || m.File == null || string.Equals(m.Cwd, m.Pcwd, StringComparison.OrdinalIgnoreCase)) return m.Pcwd;
+            string key = m.Cwd + "|" + m.File + "|" + m.Pcwd;
+            if (m.ProjCacheKey != key)
+            {
+                string dir = Path.GetFileName(Path.GetDirectoryName(m.File) ?? "");
+                m.ProjCacheVal = m.Pcwd;
+                // The current cwd or a parent of it (moved, then cd into a subfolder) owns the transcript folder.
+                for (var c = m.Cwd; !string.IsNullOrEmpty(c); c = Path.GetDirectoryName(c))
+                {
+                    if (string.Equals(dir, EncodeProjectDir(c.TrimEnd('\\', '/')), StringComparison.OrdinalIgnoreCase)) { m.ProjCacheVal = c; break; }
+                    if (string.Equals(c, m.Pcwd, StringComparison.OrdinalIgnoreCase)) break;
+                }
+                m.ProjCacheKey = key;
+            }
+            return m.ProjCacheVal;
+        }
+
+        /// <summary>Claude Code's project folder name for a cwd: every character that is not a letter or digit becomes '-'.</summary>
+        public static string EncodeProjectDir(string cwd)
+        {
+            var chars = cwd.ToCharArray();
+            for (int i = 0; i < chars.Length; i++) if (!(chars[i] < 128 && char.IsLetterOrDigit(chars[i]))) chars[i] = '-';
+            return new string(chars);
+        }
+
+        static long L(string s) => long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0;
+
+        static void AppendStepRow(StringBuilder sb, Step s) =>
+            sb.Append(s.Ts).Append('\t').Append(Clean(s.Sid)).Append('\t').Append(Clean(s.Cwd)).Append('\t').Append(Clean(s.Model)).Append('\t')
+              .Append(Clean(s.Key)).Append('\t').Append(s.Agent ? "1" : "0").Append('\t').Append(s.Fast ? "1" : "0").Append('\t')
+              .Append(s.In).Append('\t').Append(s.Cw5).Append('\t').Append(s.Cw1h).Append('\t').Append(s.Cr).Append('\t').Append(s.Out).Append('\n');
+
+        void Persist()
+        {
+            if (_newSteps.Count > 0)
+            {
+                var sb = new StringBuilder();
+                foreach (var s in _newSteps) AppendStepRow(sb, s);
+                AppendRows(StepsPath, sb.ToString());
+                _newSteps.Clear();
+            }
+            if (_newEvents.Count > 0)
+            {
+                var sb = new StringBuilder();
+                foreach (var e in _newEvents)
+                    sb.Append(e.Ts).Append('\t').Append(Clean(e.Sid)).Append('\t').Append(e.K).Append('\t').Append(Clean(e.Key)).Append('\t')
+                      .Append(e.Add).Append('\t').Append(e.Del).Append('\t').Append(e.Agent ? "1" : "0").Append('\t').Append(Clean(e.File)).Append('\n');
+                AppendRows(EventsPath, sb.ToString());
+                _newEvents.Clear();
+            }
+            if (_sessionsDirty)
+            {
+                var dict = Sessions.ToDictionary(kv => kv.Key, kv => new
+                {
+                    cwd = kv.Value.Cwd, title = kv.Value.Title, branch = kv.Value.Branch, entry = kv.Value.Entry,
+                    file = kv.Value.File, first = kv.Value.First, last = kv.Value.Last, pcwd = kv.Value.Pcwd,
+                    forkOf = kv.Value.ForkOf, contOf = kv.Value.ContOf, born = kv.Value.Born, linkV = kv.Value.LinkChecked ? LinkVersion : 0
+                });
+                WriteAtomic(SessionsPath, JsonSerializer.Serialize(dict));
+                _sessionsDirty = false;
+            }
+            WriteAtomic(StatePath, JsonSerializer.Serialize(new { version = 1, offsets = _offsets }));
+        }
+
+        /// <summary>Appends rows; if a crash left a torn last row (no newline), starts on a fresh line.</summary>
+        static void AppendRows(string path, string rows)
+        {
+            using var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+            if (fs.Length > 0)
+            {
+                fs.Seek(-1, SeekOrigin.End);
+                if (fs.ReadByte() != '\n') fs.WriteByte((byte)'\n');
+            }
+            fs.Seek(0, SeekOrigin.End);
+            var bytes = new UTF8Encoding(false).GetBytes(rows);
+            fs.Write(bytes, 0, bytes.Length);
+        }
+
+        internal static void WriteAtomic(string path, string text)
+        {
+            var tmp = path + ".tmp";
+            var bytes = new UTF8Encoding(false).GetBytes(text);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(true); // on disk before the rename, so a power loss leaves the old or the new file
+            }
+            File.Move(tmp, path, true);
+        }
+
+        static void SetAside(string path)
+        {
+            try { File.Move(path, path + ".bad", true); } catch (Exception) { }
+        }
+
+        // ---------- ingest ----------
+
+        bool UpsertStep(Step s, bool track)
+        {
+            if (Steps.TryGetValue(s.Key, out var old))
+            {
+                // Claude Code writes one entry per content block with the same usage;
+                // keep the most complete one (highest output count).
+                if (old.Out >= s.Out) return false;
+                old.Out = s.Out; old.In = s.In; old.Cw5 = s.Cw5; old.Cw1h = s.Cw1h; old.Cr = s.Cr;
+                if (track) _newSteps.Add(old);
+                return true;
+            }
+            Steps[s.Key] = s;
+            if (track) _newSteps.Add(s);
+            _stepList = null;
+            return true;
+        }
+
+        void AddEvent(Ev e)
+        {
+            if (string.IsNullOrEmpty(e.Key) || Events.ContainsKey(e.Key)) return;
+            Events[e.Key] = e;
+            _newEvents.Add(e);
+            _evList = null;
+        }
+
+        /// <summary>Reads new transcript lines since the last scan. Returns the number of new records.</summary>
+        public int Scan(Action<string> progress = null)
+        {
+            if (!Directory.Exists(ProjectsDir)) return 0;
+            int before = _newSteps.Count + _newEvents.Count, added = 0;
+            List<string> files;
+            try
+            {
+                var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                files = Directory.EnumerateFiles(ProjectsDir, "*.jsonl", opts).ToList();
+            }
+            catch (Exception) { return 0; } // folder removed mid-enumeration (cleanup); try again next scan
+            int i = 0;
+            bool anyRead = false;
+            var hiddenDir = HiddenProjectDir;
+            foreach (var path in files)
+            {
+                i++;
+                if (hiddenDir != null && path.StartsWith(hiddenDir, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    var fi = new FileInfo(path);
+                    if (!fi.Exists) continue;
+                    _offsets.TryGetValue(path, out var off);
+                    if (fi.Length < off)
+                    {
+                        // File was rewritten shorter: forget the old offset now, even if no complete line exists yet.
+                        off = 0;
+                        _offsets[path] = 0;
+                        anyRead = true;
+                    }
+                    if (fi.Length == off) continue;
+                    progress?.Invoke($"[{i}/{files.Count}] {Path.GetFileName(Path.GetDirectoryName(path))}");
+                    long newOff = off;
+                    // Read in chunks so a huge transcript never needs one giant buffer.
+                    for (int guard = 0; guard < 10_000; guard++)
+                    {
+                        long next = ReadFrom(path, newOff);
+                        if (next == newOff) break;
+                        newOff = next;
+                    }
+                    if (newOff != off) { _offsets[path] = newOff; anyRead = true; }
+                }
+                catch (Exception) { /* deleted, locked or unreadable: skip this round */ }
+            }
+            LinkSessions();   // cheap once every session is checked
+            NameExcluded();
+            if (anyRead || _sessionsDirty) _parentCache.Clear();   // titles, times or links may have changed
+            added = _newSteps.Count + _newEvents.Count - before;
+            if (added > 0 || _sessionsDirty || anyRead)
+            {
+                try { Persist(); } catch (Exception) { /* store file locked (AV/indexer); retried next scan */ }
+            }
+            return added;
+        }
+
+        // ---------- excluded sessions ----------
+        // Sessions that do not count towards this account's plan, for example because they were billed to an API key. Nothing in
+        // a transcript says so, so the user lists their ids in a file (Cfg.ExcludedSessionsPath).
+
+        HashSet<string> _excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        (string path, long length, DateTime mtime) _excludedKey;
+
+        /// <summary>Ids of the excluded sessions. Read again when the file changes.</summary>
+        public HashSet<string> ExcludedSids()
+        {
+            try
+            {
+                var fi = string.IsNullOrEmpty(Cfg.ExcludedSessionsPath) ? null : new FileInfo(Cfg.ExcludedSessionsPath);
+                if (fi == null || !fi.Exists)
+                {
+                    if (_excluded.Count > 0) _excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _excludedKey = default;
+                    return _excluded;
+                }
+                var key = (fi.FullName, fi.Length, fi.LastWriteTimeUtc);
+                if (key == _excludedKey) return _excluded;
+                _excluded = new HashSet<string>(ReadLinesShared(fi.FullName).Select(l => l.Trim()).Where(l => l.Length > 0), StringComparer.OrdinalIgnoreCase);
+                _excludedKey = key;
+            }
+            catch (Exception) { /* locked or being written: keep the last list, try again next time */ }
+            return _excluded;
+        }
+
+        public bool IsExcluded(string sid) => sid != null && ExcludedSids().Contains(sid);
+
+        const int PromptNameMax = 80;
+        // Heading marks and a one-word label at the start of a prompt ("# Goal: …") say nothing about the session.
+        static readonly Regex PromptHeading = new Regex(@"^(#+\s*)?([A-Za-z]{2,}\s*:(\s+|$))?", RegexOptions.CultureInvariant);
+
+        /// <summary>Names untitled excluded sessions (not every kind of run gets a title) from the first line of their first prompt.
+        /// No name when feedShowText is off, or while there is no prompt yet (looked for again when the file has grown).</summary>
+        void NameExcluded()
+        {
+            if (!Cfg.FeedShowText) return;
+            foreach (var sid in ExcludedSids())
+            {
+                if (!Sessions.TryGetValue(sid, out var m) || m.Name != null || m.File == null) continue;
+                try
+                {
+                    var fi = new FileInfo(m.File);
+                    if (!fi.Exists || fi.Length == m.AutoNameLength) continue;
+                    long length = fi.Length;
+                    m.AutoName = FirstPromptLine(m.File);
+                    m.AutoNameLength = length;
+                }
+                catch (Exception) { /* unreadable now: try again next scan */ }
+            }
+        }
+
+        static string FirstPromptLine(string path)
+        {
+            foreach (var line in ReadLinesShared(path).Take(200))
+            {
+                if (!line.Contains("\"type\":\"user\"")) continue;
+                string text;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    if (J.Str(doc.RootElement, "type") != "user" || J.Bool(doc.RootElement, "isMeta") || !J.Obj(doc.RootElement, "message", out var msg)) continue;
+                    text = PromptText(msg);
+                }
+                catch (JsonException) { continue; }
+                if (text == null) continue;
+                // Redact before the cut: half a key would no longer look like one.
+                foreach (var part in Analytics.Redact(text).Split('\n'))
+                {
+                    var t = PromptHeading.Replace(part.Trim(), "", 1).Trim();
+                    if (t.Length > 0) return t.Length <= PromptNameMax ? t : t.Substring(0, PromptNameMax).TrimEnd() + "…";
+                }
+            }
+            return null;
+        }
+
+        // ---------- forks and continued chats ----------
+
+        /// <summary>File length at the last link check that found no message of the session's own: skip until it grows.</summary>
+        readonly Dictionary<string, long> _linkTriedLength = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Time for link checks per scan: the first pass after an upgrade reads many transcripts under the server lock.
+        /// The first session of a scan always finishes, so every session gets checked in the end. Settable for tests.</summary>
+        public static int LinkBudgetMs = 300;
+
+        /// <summary>
+        /// Links each new transcript once to the session it came from. A fork's transcript starts with copied lines
+        /// that keep the other session's id. A continued chat (the desktop app goes on in a new transcript) repeats the
+        /// old transcript's last messages under its own id: its first message is found in the old file.
+        /// </summary>
+        void LinkSessions()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool first = true;
+            foreach (var m in Sessions.Values.ToList())
+            {
+                if (m.LinkChecked || m.File == null) continue;
+                if (!first && sw.ElapsedMilliseconds >= LinkBudgetMs) break;   // the rest next scan
+                // The first session that reads a file has no budget; sessions with nothing to read do not use up that place.
+                try { if (CheckLink(m, first ? null : sw)) first = false; }
+                catch (Exception) { first = false; /* unreadable now: try again next scan */ }
+            }
+        }
+
+        /// <summary>All lines of a transcript, also while Claude Code has it open for writing.</summary>
+        static IEnumerable<string> ReadLinesShared(string path)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sr = new StreamReader(fs, Encoding.UTF8);
+            string line;
+            while ((line = sr.ReadLine()) != null) yield return line;
+        }
+
+        /// <summary>Links one session. With a stopwatch, it may stop when the budget runs out: the session stays
+        /// unchecked and is checked again on the next scan. It is marked as checked only when the search is complete.
+        /// Returns false when it read no file.</summary>
+        bool CheckLink(SessMeta m, System.Diagnostics.Stopwatch budget)
+        {
+            if (!string.Equals(Path.GetFileNameWithoutExtension(m.File), m.Sid, StringComparison.OrdinalIgnoreCase)) return false;
+            var fi = new FileInfo(m.File);
+            if (!fi.Exists) return false;
+            if (_linkTriedLength.TryGetValue(m.File, out var tried) && tried == fi.Length) return false;
+            string uuid = null, lastForeign = null; long ts = 0;
+            // Up to this session's own first message; the copied history of a fork comes before it.
+            foreach (var line in ReadLinesShared(m.File))
+            {
+                if (!line.Contains("\"uuid\"") || !(line.Contains("\"type\":\"user\"") || line.Contains("\"type\":\"assistant\""))) continue;
+                JsonDocument doc;
+                try { doc = JsonDocument.Parse(line); } catch (JsonException) { continue; }   // torn or bad line
+                using (doc)
+                {
+                    var r = doc.RootElement;
+                    var type = J.Str(r, "type");
+                    if (type != "user" && type != "assistant") continue;   // the text was nested, not the line's own type
+                    var lineSid = J.Str(r, "sessionId");
+                    if (string.IsNullOrEmpty(lineSid)) continue;
+                    if (!string.Equals(lineSid, m.Sid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // The last copied part is the direct source: a fork of a fork also holds the grandparent's lines, before them.
+                        if (Sessions.ContainsKey(lineSid)) lastForeign = lineSid;
+                        continue;
+                    }
+                    uuid = J.Str(r, "uuid"); ts = J.ParseTs(J.Str(r, "timestamp"));
+                }
+                break;
+            }
+            if (uuid == null || ts == 0) { _linkTriedLength[m.File] = fi.Length; return true; }   // no message of its own yet
+            _linkTriedLength.Remove(m.File);
+            long born = BornOf(m);
+            string forkOf = null, contOf = null;
+            if (lastForeign != null)
+            {
+                forkOf = lastForeign;
+                // After copied history, the first own message is new: a copy or restore gives the file a later creation time.
+                if (ts < born) born = ts;
+            }
+            // A message written fresh is newer than its file; a repeated one is older (it keeps its time).
+            else if (ts < born - 60_000)
+            {
+                var dir = Path.GetDirectoryName(m.File);
+                var needle = "\"uuid\":\"" + uuid + "\"";
+                // Only an older transcript can be the source: two forks that copied the same history must not point at each other.
+                // Oldest first: the oldest transcript that holds the message is where it was written. Another continuation
+                // of the same chat holds only a copy, and must not become the source of its sibling.
+                foreach (var c in Sessions.Values.Where(c => c.Sid != m.Sid && c.File != null && c.First <= ts && c.Last >= ts
+                             && string.Equals(Path.GetDirectoryName(c.File), dir, StringComparison.OrdinalIgnoreCase))
+                             .OrderBy(c => BornOf(c)).ToList())
+                {
+                    if (budget != null && budget.ElapsedMilliseconds >= LinkBudgetMs) return true;   // not checked yet: next scan
+                    if (!File.Exists(c.File) || BornOf(c) >= born) continue;
+                    if (ReadLinesShared(c.File).Any(l => l.Contains(needle))) { contOf = c.Sid; break; }
+                }
+            }
+            m.Born = born; m.ForkOf = forkOf; m.ContOf = contOf;
+            m.LinkChecked = true; _sessionsDirty = true;
+            return true;
+        }
+
+        static long BornOf(SessMeta m)
+        {
+            if (m.Born > 0) return m.Born;
+            try { return m.File != null && File.Exists(m.File) ? new DateTimeOffset(File.GetCreationTimeUtc(m.File)).ToUnixTimeMilliseconds() : 0; }
+            catch (Exception) { return 0; }
+        }
+
+        const string ForkSuffix = " (fork)";
+        /// <summary>Bump to find all links again with a changed rule.</summary>
+        public const int LinkVersion = 3;
+
+        /// <summary>
+        /// The session this one came from: (sid, "fork" | "continuation"), or (null, null).
+        /// The source is found from copied history (ForkOf: lines that keep the other id; ContOf: messages repeated
+        /// under this id). The kind does not depend on how: a "(fork)" title is a fork; otherwise it is a fork when the
+        /// source was still used after this transcript was created (the two ran side by side), else a continuation
+        /// (the chat went on here, for example after a move to another folder or when its context ran out).
+        /// A fork with no copied history is matched by its "&lt;title&gt; (fork)" name to the latest session with that
+        /// title in the same project.
+        /// </summary>
+        public (string sid, string kind) ParentOf(string sid)
+        {
+            if (sid == null) return (null, null);
+            if (_parentCache.TryGetValue(sid, out var hit)) return hit;
+            var p = FindParent(sid);
+            _parentCache[sid] = p;
+            return p;
+        }
+
+        /// <summary>ParentOf per session until the next scan or load: the "(fork)" title match looks at every session,
+        /// and the live view asks for every session on each poll.</summary>
+        readonly Dictionary<string, (string sid, string kind)> _parentCache = new Dictionary<string, (string, string)>();
+
+        (string sid, string kind) FindParent(string sid)
+        {
+            if (!Sessions.TryGetValue(sid, out var m)) return (null, null);
+            bool forkTitle = m.Title != null && m.Title.EndsWith(ForkSuffix, StringComparison.Ordinal) && m.Title.Length > ForkSuffix.Length;
+            var src = !string.IsNullOrEmpty(m.ForkOf) ? m.ForkOf : m.ContOf;
+            if (!string.IsNullOrEmpty(src) && src != sid && Sessions.TryGetValue(src, out var sm))
+                return (src, forkTitle || (m.Born > 0 && sm.Last > m.Born + 10 * 60_000L) ? "fork" : "continuation");
+            if (forkTitle)
+            {
+                var baseTitle = m.Title.Substring(0, m.Title.Length - ForkSuffix.Length);
+                var pk = ProjectKey(ProjCwd(sid, m.Cwd));
+                var p = Sessions.Values.Where(x => x.Sid != sid && x.Title == baseTitle && x.First <= m.First && ProjectKey(ProjCwd(x.Sid, x.Cwd)) == pk)
+                    .OrderByDescending(x => x.Last).FirstOrDefault();
+                if (p != null) return (p.Sid, "fork");
+            }
+            return (null, null);
+        }
+
+        /// <summary>The first session of the chain this one belongs to (itself when it has no parent).</summary>
+        public string RootOf(string sid)
+        {
+            var seen = new HashSet<string>();
+            var cur = sid;
+            while (cur != null && seen.Add(cur))
+            {
+                var p = ParentOf(cur).Item1;
+                if (p == null) break;
+                cur = p;
+            }
+            return cur;
+        }
+
+        /// <summary>RootOf for every session at once (reports call it per step).</summary>
+        public Dictionary<string, string> RootMap()
+        {
+            var d = new Dictionary<string, string>();
+            foreach (var sid in Sessions.Keys) d[sid] = RootOf(sid);
+            return d;
+        }
+
+        public const int ChunkBytes = 64 * 1024 * 1024;
+
+        /// <summary>Reads complete lines from offset (at most one chunk). Returns the new offset.</summary>
+        long ReadFrom(string path, long offset)
+        {
+            byte[] buf;
+            bool full;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                fs.Seek(offset, SeekOrigin.Begin);
+                long avail = fs.Length - offset;
+                if (avail <= 0) return offset;
+                int len = (int)Math.Min(avail, ChunkBytes);
+                full = len == ChunkBytes && avail > ChunkBytes;
+                buf = new byte[len];
+                int read = 0;
+                while (read < len) { int n = fs.Read(buf, read, len - read); if (n <= 0) break; read += n; }
+                if (read < len) Array.Resize(ref buf, read);
+            }
+            int lastNl = Array.LastIndexOf(buf, (byte)'\n');
+            if (lastNl < 0)
+            {
+                // One line longer than a whole chunk: skip it rather than stall forever.
+                return full ? offset + buf.Length : offset;
+            }
+
+            // <proj>\<sid>\subagents\agent-*.jsonl, also deeper (subagents\workflows\wf_*\agent-*.jsonl).
+            var marker = Path.DirectorySeparatorChar + "subagents" + Path.DirectorySeparatorChar;
+            int mi = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            bool subagentFile = mi >= 0;
+            string parentSid = subagentFile ? Path.GetFileName(path.Substring(0, mi)) : null;
+
+            int start = 0;
+            for (int p = 0; p <= lastNl; p++)
+            {
+                if (buf[p] != (byte)'\n') continue;
+                int len = p - start;
+                if (len > 2)
+                {
+                    var line = Encoding.UTF8.GetString(buf, start, len);
+                    try { ParseLine(line, path, subagentFile, parentSid); } catch (Exception) { /* malformed line */ }
+                }
+                start = p + 1;
+            }
+            return offset + lastNl + 1;
+        }
+
+        static readonly string[] PromptSkipPrefixes =
+        {
+            "<system-reminder>", "<command-", "<local-command", "Caveat:", "[Request interrupted", "<bash-", "<task-notification", "<side-sessions"
+        };
+
+        /// <summary>Returns the first text of a user message that looks typed by a person, or null.</summary>
+        public static string PromptText(JsonElement msg)
+        {
+            if (!msg.TryGetProperty("content", out var c)) return null;
+            if (c.ValueKind == JsonValueKind.String) return IsPrompt(c.GetString()) ? c.GetString() : null;
+            if (c.ValueKind != JsonValueKind.Array) return null;
+            string found = null;
+            foreach (var b in c.EnumerateArray())
+            {
+                var t = J.Str(b, "type");
+                if (t == "tool_result") return null;
+                if (t == "text" && found == null)
+                {
+                    var txt = J.Str(b, "text");
+                    if (IsPrompt(txt)) found = txt;
+                }
+            }
+            return found;
+        }
+
+        static bool IsPrompt(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            var t = s.TrimStart();
+            foreach (var p in PromptSkipPrefixes) if (t.StartsWith(p, StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        // Cheap pre-filter so huge request blobs and attachments are never parsed.
+        static bool Interesting(string line) =>
+            line.Contains("\"usage\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary") || line.Contains("\"custom-title\"");
+
+        void ParseLine(string line, string path, bool subagentFile, string parentSid)
+        {
+            if (!Interesting(line)) return;
+            using var doc = JsonDocument.Parse(line);
+            var r = doc.RootElement;
+            if (r.ValueKind != JsonValueKind.Object) return;
+            var type = J.Str(r, "type");
+            var sid = subagentFile ? parentSid : J.Str(r, "sessionId");
+            if (string.IsNullOrEmpty(sid)) return;
+            long ts = J.ParseTs(J.Str(r, "timestamp"));
+            bool agent = subagentFile || J.Bool(r, "isSidechain");
+            var uuid = J.Str(r, "uuid");
+
+            if (type == "custom-title")
+            {
+                var m = Meta(sid);
+                var title = J.Str(r, "customTitle");
+                if (!string.IsNullOrEmpty(title) && m.Title != title) { m.Title = title; _sessionsDirty = true; }
+                return;
+            }
+            if (ts == 0) return;
+            TouchMeta(sid, r, ts, agent ? null : path);
+
+            if (type == "assistant" && J.Obj(r, "message", out var msg))
+            {
+                if (J.Obj(msg, "usage", out var u))
+                {
+                    long cw5 = 0, cw1h = 0;
+                    if (J.Obj(u, "cache_creation", out var cc))
+                    {
+                        cw5 = J.Num(cc, "ephemeral_5m_input_tokens");
+                        cw1h = J.Num(cc, "ephemeral_1h_input_tokens");
+                    }
+                    long cwTotal = J.Num(u, "cache_creation_input_tokens");
+                    if (cw5 + cw1h == 0) cw5 = cwTotal;
+                    var model = J.Str(msg, "model") ?? "";
+                    var mid = J.Str(msg, "id");
+                    var rid = J.Str(r, "requestId");
+                    var key = mid != null ? mid + ":" + (rid ?? "") : uuid;
+                    var s = new Step
+                    {
+                        Ts = ts, Sid = sid, Cwd = J.Str(r, "cwd") ?? "", Model = model, Key = key, Agent = agent,
+                        Fast = J.Str(u, "speed") == "fast",
+                        In = J.Num(u, "input_tokens"), Cw5 = cw5, Cw1h = cw1h, Cr = J.Num(u, "cache_read_input_tokens"), Out = J.Num(u, "output_tokens")
+                    };
+                    if (key != null && s.Raw > 0 && model != "<synthetic>") UpsertStep(s, true);
+                }
+                if (J.Arr(msg, "content", out var content))
+                {
+                    foreach (var b in content.EnumerateArray())
+                    {
+                        if (J.Str(b, "type") != "tool_use") continue;
+                        AddEvent(new Ev { Ts = ts, Sid = sid, K = 't', Key = J.Str(b, "id"), File = ShortTool(J.Str(b, "name")), Agent = agent });
+                    }
+                }
+                return;
+            }
+
+            if (type == "user" && J.Obj(r, "message", out var umsg))
+            {
+                // Compaction summaries are written as user lines but are not prompts.
+                if (!agent && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary") && uuid != null && PromptText(umsg) != null)
+                    AddEvent(new Ev { Ts = ts, Sid = sid, K = 'p', Key = uuid, Agent = agent });
+
+                if (J.Obj(r, "toolUseResult", out var tr))
+                {
+                    var file = J.Str(tr, "filePath");
+                    if (file != null)
+                    {
+                        int add = 0, del = 0;
+                        bool hasPatch = false;
+                        if (J.Arr(tr, "structuredPatch", out var patch))
+                        {
+                            foreach (var h in patch.EnumerateArray())
+                            {
+                                if (!J.Arr(h, "lines", out var lines)) continue;
+                                foreach (var l in lines.EnumerateArray())
+                                {
+                                    if (l.ValueKind != JsonValueKind.String) continue;
+                                    var ls = l.GetString();
+                                    if (ls.StartsWith("+")) { add++; hasPatch = true; }
+                                    else if (ls.StartsWith("-")) { del++; hasPatch = true; }
+                                }
+                            }
+                        }
+                        if (!hasPatch && J.Str(tr, "type") == "create") add = J.CountLines(J.Str(tr, "content"));
+                        if (add + del > 0 && uuid != null)
+                            AddEvent(new Ev { Ts = ts, Sid = sid, K = 'e', Key = uuid + ":e", Add = add, Del = del, File = file, Agent = agent });
+                    }
+                }
+                return;
+            }
+
+            if (type == "system" && J.Str(r, "subtype") == "compact_boundary" && uuid != null)
+                AddEvent(new Ev { Ts = ts, Sid = sid, K = 'c', Key = uuid, Agent = agent });
+        }
+
+        public static string ShortTool(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "tool";
+            if (name.StartsWith("mcp__"))
+            {
+                int i = name.IndexOf("__", 5, StringComparison.Ordinal);
+                if (i > 0) return name.Substring(i + 2);
+            }
+            return name;
+        }
+
+        SessMeta Meta(string sid)
+        {
+            if (!Sessions.TryGetValue(sid, out var m)) { m = new SessMeta { Sid = sid }; Sessions[sid] = m; _sessionsDirty = true; }
+            return m;
+        }
+
+        void TouchMeta(string sid, JsonElement r, long ts, string mainFile)
+        {
+            var m = Meta(sid);
+            // Decide on time, not on file order, so a cold scan and an incremental scan give the same result.
+            bool latest = ts == 0 || ts >= m.Last;
+            bool earliest = ts != 0 && (m.First == 0 || ts <= m.First);
+            if (m.First == 0 || ts < m.First) { m.First = ts; _sessionsDirty = true; }
+            if (ts > m.Last) { m.Last = ts; _sessionsDirty = true; }
+            if (mainFile != null)
+            {
+                // Prefer <sid>.jsonl; a resumed session can also log into another file.
+                bool own = string.Equals(Path.GetFileNameWithoutExtension(mainFile), sid, StringComparison.OrdinalIgnoreCase);
+                bool curOwn = m.File != null && string.Equals(Path.GetFileNameWithoutExtension(m.File), sid, StringComparison.OrdinalIgnoreCase);
+                if (m.File != mainFile && (own || !curOwn)) { m.File = mainFile; _sessionsDirty = true; }
+                var cwd = J.Str(r, "cwd");
+                if (latest && !string.IsNullOrEmpty(cwd) && m.Cwd != cwd) { m.Cwd = cwd; _sessionsDirty = true; }
+                if (!string.IsNullOrEmpty(cwd) && (string.IsNullOrEmpty(m.Pcwd) || (earliest && m.Pcwd != cwd))) { m.Pcwd = cwd; _sessionsDirty = true; }
+                var br = J.Str(r, "gitBranch");
+                if (latest && !string.IsNullOrEmpty(br) && m.Branch != br) { m.Branch = br; _sessionsDirty = true; }
+                var ep = J.Str(r, "entrypoint");
+                if (!string.IsNullOrEmpty(ep) && m.Entry != ep) { m.Entry = ep; _sessionsDirty = true; }
+            }
+            else if (string.IsNullOrEmpty(m.Cwd))
+            {
+                var cwd = J.Str(r, "cwd");
+                if (!string.IsNullOrEmpty(cwd)) { m.Cwd = cwd; _sessionsDirty = true; }
+            }
+        }
+
+        // ---------- valuation ----------
+
+        public double Value(Step s)
+        {
+            var vp = ValueParts(s);
+            return vp[0] + vp[1] + vp[2] + vp[3];
+        }
+
+        /// <summary>Value split into the four token categories (cache read, cache write, uncached input, output), in USD. Cached per step.</summary>
+        public double[] ValueParts(Step s)
+        {
+            if (s.VP != null && s.VPOut == s.Out) return s.VP;
+            var p = Pricing.Get(s.Model, out var known);
+            double m = s.Fast ? p.FastMult : 1;
+            s.KnownModel = known;
+            s.VPOut = s.Out;
+            s.VP = new[]
+            {
+                s.Cr * p.Cr * m / 1e6,
+                (s.Cw5 * p.Cw5 + s.Cw1h * p.Cw1h) * m / 1e6,
+                s.In * p.In * m / 1e6,
+                s.Out * p.Out * m / 1e6
+            };
+            return s.VP;
+        }
+
+        /// <summary>Weighted units with Opus-style list-price ratios: input 1, cache write 1.25 (5m) / 2 (1h), cache read 0.1, output 5.</summary>
+        public static double Weighted(Step s) => s.In + s.Cw5 * 1.25 + s.Cw1h * 2.0 + s.Cr * 0.1 + s.Out * 5.0;
+
+        /// <summary>Stable project key: the full working directory, normalised (case-insensitive on Windows).</summary>
+        public static string ProjectKey(string cwd)
+        {
+            if (string.IsNullOrEmpty(cwd)) return "";
+            var t = cwd.Replace('/', Path.DirectorySeparatorChar).TrimEnd(Path.DirectorySeparatorChar);
+            if (t.Length == 2 && t[1] == ':') t += Path.DirectorySeparatorChar; // drive root
+            return OperatingSystem.IsWindows() ? t.ToLowerInvariant() : t;
+        }
+
+        Dictionary<string, string> _labels;
+        int _labelsFor = -1;
+
+        /// <summary>Display label per project key: the folder name, or parent\folder when two projects share a folder name.</summary>
+        public string ProjectLabel(string cwd)
+        {
+            if (_labels == null || _labelsFor != Steps.Count + Sessions.Count)
+            {
+                var keys = Steps.Values.Select(s => s.Cwd).Concat(Sessions.Values.Select(m => m.Cwd)).Concat(Sessions.Values.Select(m => m.Pcwd))
+                    .Where(c => !string.IsNullOrEmpty(c))
+                    .GroupBy(ProjectKey).Select(g => g.First()).ToList();
+                var byLeaf = keys.GroupBy(ProjectName, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+                var map = new Dictionary<string, string>();
+                foreach (var c in keys)
+                {
+                    var leaf = ProjectName(c);
+                    string label = leaf;
+                    if (byLeaf[leaf] > 1)
+                    {
+                        var parent = Path.GetFileName(Path.GetDirectoryName(c.TrimEnd('\\', '/')) ?? "");
+                        // Never the full path: labels also go into exported reports.
+                        var top = Path.GetPathRoot(c) ?? "";
+                        label = !string.IsNullOrEmpty(parent) ? parent + Path.DirectorySeparatorChar + leaf
+                            : leaf + (top.Length > 1 && top[1] == ':' ? " (" + top.Substring(0, 2) + ")" : " (network)");
+                    }
+                    map[ProjectKey(c)] = label;
+                }
+                _labels = map;
+                _labelsFor = Steps.Count + Sessions.Count;
+            }
+            return _labels.TryGetValue(ProjectKey(cwd), out var l) ? l : ProjectName(cwd);
+        }
+
+        public static string ProjectName(string cwd)
+        {
+            if (string.IsNullOrEmpty(cwd)) return "(unknown)";
+            var t = cwd.TrimEnd('\\', '/');
+            var n = t.Substring(t.LastIndexOfAny(new[] { '\\', '/' }) + 1); // for \\server\share this is "share"
+            return n.Length == 0 ? cwd : n;
+        }
+    }
+}

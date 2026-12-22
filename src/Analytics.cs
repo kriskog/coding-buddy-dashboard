@@ -1,0 +1,1771 @@
+// Analytics: live view, activity feed, git diff and period reports.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+
+namespace CcDash
+{
+    public sealed class LiveSession
+    {
+        public int Pid;
+        public string Sid, Name, Cwd, Status, Kind, Entry;
+        public long StartedAt, UpdatedAt, StatusUpdatedAt;
+    }
+
+    public sealed class Analytics
+    {
+        readonly Store S;
+        readonly Config C;
+        public readonly long ServerStart = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        public Analytics(Store s) { S = s; C = s.Cfg; }
+
+        static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        static long LocalMidnight() => new DateTimeOffset(DateTime.Today).ToUnixTimeMilliseconds();
+
+        // ---------- live sessions (from ~/.claude/sessions/<pid>.json) ----------
+
+        public List<LiveSession> ReadLiveSessions()
+        {
+            var list = new List<LiveSession>();
+            var dir = Path.Combine(C.ClaudeDir, "sessions");
+            if (!Directory.Exists(dir)) return list;
+            foreach (var f in Directory.EnumerateFiles(dir, "*.json"))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(f));
+                    var r = doc.RootElement;
+                    var ls = new LiveSession
+                    {
+                        Pid = (int)J.Num(r, "pid"), Sid = J.Str(r, "sessionId"), Name = J.Str(r, "name"), Cwd = J.Str(r, "cwd"),
+                        Status = J.Str(r, "status") ?? "unknown", Kind = J.Str(r, "kind"), Entry = J.Str(r, "entrypoint"),
+                        StartedAt = J.Num(r, "startedAt"), UpdatedAt = J.Num(r, "updatedAt"), StatusUpdatedAt = J.Num(r, "statusUpdatedAt")
+                    };
+                    if (ls.Pid <= 0 || string.IsNullOrEmpty(ls.Sid) || !Alive(ls.Pid, ls.StartedAt)) continue;
+                    if (S.IsPlanReadingCwd(ls.Cwd)) continue; // the hidden plan reading session
+                    list.Add(ls);
+                }
+                catch (Exception) { /* file being rewritten or not a session file */ }
+            }
+            return list;
+        }
+
+        /// <summary>True if the PID runs and was started before the session (so a reused PID does not count).</summary>
+        static bool Alive(int pid, long sessionStartedAt)
+        {
+            try
+            {
+                using var p = Process.GetProcessById(pid);
+                if (p.HasExited) return false;
+                if (sessionStartedAt <= 0) return true;
+                long procStart = new DateTimeOffset(p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
+                return procStart <= sessionStartedAt + 10_000;
+            }
+            catch (Exception) { return false; }
+        }
+
+        static string StatusGroup(string status)
+        {
+            switch ((status ?? "").ToLowerInvariant())
+            {
+                case "busy": case "working": case "running": case "streaming": return "working";
+                case "waiting": case "requires_action": case "needs_input": case "permission": case "blocked": case "awaiting_input": return "waiting";
+                default: return "idle"; // "idle", "ready" and anything unknown
+            }
+        }
+
+        // ---------- 5-hour and weekly windows ----------
+
+        /// <summary>
+        /// 5-hour windows: a window opens at the first step after the previous window ended,
+        /// snapped down to the full hour (observed plan behaviour), and lasts five hours.
+        /// </summary>
+        public (long start, long end) CurrentFiveHourWindow(long now, long knownEnd = 0)
+        {
+            const long W = 5 * 3600_000L, H = 3600_000L;
+            // knownEnd: the reset time of a real window the plan reported; later windows follow from it.
+            long start = 0, end = knownEnd;
+            foreach (var s in PlanSteps())
+            {
+                if (s.Ts >= end) { start = Math.Max(knownEnd, s.Ts - (s.Ts % H)); end = start + W; }
+            }
+            return now < end ? (start, end) : (0, 0);
+        }
+
+        public (long start, long end) CurrentWeek(long now)
+        {
+            const long W = 7 * 24 * 3600_000L;
+            // The weekly reset is fixed per plan: a reset time learned from a real reading wins over the config anchor.
+            long anchor = Memory().WeekAnchor;
+            if (anchor <= 0) anchor = J.ParseTs(C.WeeklyResetAnchorUtc);
+            if (anchor <= 0) return (now - W, now);
+            long k = (long)Math.Floor((now - anchor) / (double)W);
+            long start = anchor + k * W;
+            return (start, start + W);
+        }
+
+        // ---------- real plan limits (written by tools/statusline.ps1) ----------
+
+        /// <summary>One window of a reading. CapturedAt: when the plan reported this %; the status line keeps a window's
+        /// older, higher reading and its time when a session repeats a stale one.</summary>
+        public sealed class PlanWindow { public double UsedPct; public long ResetsAt, CapturedAt; }
+        public sealed class PlanLimits { public long CapturedAt; public PlanWindow Five, Week; }
+
+        const long FiveHourMs = 5 * 3600_000L, WeekMs = 7 * 24 * 3600_000L;
+        /// <summary>Ended sessions in the live list: those of the last 7 days, the latest RecentEndedMax of them.</summary>
+        public const long RecentEndedMs = 7 * 24 * 3600_000L;
+        public const int RecentEndedMax = 30;
+        /// <summary>Below this share the reading is too coarse to derive a budget from.</summary>
+        const double MinPctForBudget = 5;
+
+        PlanLimits _plan;
+        DateTime _planMtime;
+        public string PlanLimitsPath => Path.Combine(C.DataDir, "ratelimits.json");
+
+        /// <summary>Last reading of the plan's own limits, or null. Cached until the file changes.</summary>
+        public PlanLimits ReadPlanLimits()
+        {
+            try
+            {
+                var fi = new FileInfo(PlanLimitsPath);
+                if (!fi.Exists) { _plan = null; return null; }
+                if (_plan != null && fi.LastWriteTimeUtc == _planMtime) return _plan;
+                using var doc = JsonDocument.Parse(File.ReadAllText(fi.FullName));
+                var r = doc.RootElement;
+                long at = J.Num(r, "capturedAt");
+                if (at <= 0) return null;
+                var p = new PlanLimits { CapturedAt = at, Five = PlanWin(r, "fiveHour", at), Week = PlanWin(r, "sevenDay", at) };
+                _plan = p; _planMtime = fi.LastWriteTimeUtc;
+                return p;
+            }
+            catch (Exception) { return _plan; /* being replaced, or bad JSON: keep the last good reading */ }
+        }
+
+        // ---------- per-model weekly limits (data/ratelimits-models.json, written by tools/Update-PlanReading.ps1) ----------
+
+        public sealed class ModelWindow { public string Name; public double UsedPct; public long ResetsAt; }
+        /// <summary>Week: the all-models weekly line of the same /usage run, or null. Always fresh, unlike the status line.</summary>
+        public sealed class ModelLimits { public long CapturedAt; public PlanWindow Week; public List<ModelWindow> Windows = new List<ModelWindow>(); }
+        ModelLimits _models;
+        DateTime _modelsMtime;
+        public string ModelLimitsPath => Path.Combine(C.DataDir, "ratelimits-models.json");
+
+        /// <summary>Last /usage reading of the per-model weekly limits (for example Fable), or null. Cached until the file changes.</summary>
+        public ModelLimits ReadModelLimits()
+        {
+            try
+            {
+                var fi = new FileInfo(ModelLimitsPath);
+                if (!fi.Exists) { _models = null; return null; }
+                if (_models != null && fi.LastWriteTimeUtc == _modelsMtime) return _models;
+                using var doc = JsonDocument.Parse(File.ReadAllText(fi.FullName));
+                var r = doc.RootElement;
+                var p = new ModelLimits { CapturedAt = J.Num(r, "capturedAt") };
+                if (p.CapturedAt <= 0) return null;
+                var wk = PlanWin(r, "week", p.CapturedAt);
+                if (wk != null && wk.ResetsAt > 0) { wk.CapturedAt = p.CapturedAt; p.Week = wk; }
+                if (r.TryGetProperty("windows", out var ws) && ws.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var w in ws.EnumerateArray())
+                    {
+                        if (w.ValueKind != JsonValueKind.Object || !w.TryGetProperty("name", out var n) || n.ValueKind != JsonValueKind.String) continue;
+                        if (!w.TryGetProperty("usedPct", out var u) || u.ValueKind != JsonValueKind.Number) continue;
+                        double pct = u.GetDouble(); string name = n.GetString().Trim();
+                        if (!double.IsFinite(pct) || pct < 0 || name.Length == 0 || name.Length > 40) continue;
+                        p.Windows.Add(new ModelWindow { Name = name, UsedPct = pct, ResetsAt = J.Num(w, "resetsAt") });
+                    }
+                }
+                _models = p; _modelsMtime = fi.LastWriteTimeUtc;
+                return p;
+            }
+            catch (Exception) { return _models; /* being replaced, or bad JSON: keep the last good reading */ }
+        }
+
+        /// <summary>One gauge per model window. Value: this computer's steps whose model id holds the first word of the
+        /// window's name (Fable: claude-fable-*), in the week before the reset. A window whose reset has passed has no
+        /// current %. One with no known reset (0: /usage text the job could not read) keeps its % but has no value.</summary>
+        List<object> ModelSummaries(long now)
+        {
+            var m = ReadModelLimits();
+            var list = new List<object>();
+            if (m == null) return list;
+            foreach (var w in m.Windows)
+            {
+                bool known = w.ResetsAt > 0;
+                bool current = !known || w.ResetsAt > now;
+                long start = known ? w.ResetsAt - WeekMs : 0;
+                string key = w.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
+                double value = 0, since = 0;
+                // A recorded limit reset clears this window too. After the reading, its % is from before the reset: 0 until the next one.
+                long reset = current && known ? ResetIn(start, Math.Min(now, w.ResetsAt)) : 0;
+                bool resetAfterReading = reset > m.CapturedAt;
+                long countFrom = Math.Max(start, reset), sinceFrom = resetAfterReading ? reset : m.CapturedAt;
+                if (current && known)
+                {
+                    foreach (var s in PlanSteps())
+                    {
+                        if (s.Ts < countFrom || s.Ts >= w.ResetsAt || s.Model == null || s.Model.IndexOf(key, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        double v = S.Value(s);
+                        value += v;
+                        if (s.Ts >= sinceFrom) since += v;
+                    }
+                }
+                list.Add(new
+                {
+                    name = w.Name, current, resetKnown = known, start, end = w.ResetsAt, planPct = resetAfterReading ? 0 : w.UsedPct, capturedAt = m.CapturedAt,
+                    valueUsd = Math.Round(value, 4), sinceUsd = Math.Round(since, 4), resetAt = reset, resetAfterReading
+                });
+            }
+            return list;
+        }
+
+        // ---------- plan memory (data/plan-memory.json, written by the server) ----------
+        // Readings come only from Claude Code CLI sessions, so they can be rare. The memory keeps what one good
+        // reading taught us: the weekly reset time and the budget per window. A newer good reading replaces it.
+
+        public sealed class PlanMemory
+        {
+            public long WeekAnchor; public double FiveBudgetUsd, WeekBudgetUsd;
+            /// <summary>One implied five-hour budget per window (key: the window's reset time), oldest first.</summary>
+            public readonly List<(long ResetsAt, double Budget)> FiveSamples = new List<(long, double)>();
+        }
+        /// <summary>Five-hour windows kept for the median. The plan counts use this dashboard cannot see (claude.ai,
+        /// the phone, other devices), so one window can imply a budget far too small or large.</summary>
+        const int FiveSamplesKept = 20;
+
+        static double Median(IEnumerable<double> values)
+        {
+            var v = values.OrderBy(x => x).ToList();
+            if (v.Count == 0) return 0;
+            int mid = v.Count / 2;
+            return v.Count % 2 == 1 ? v[mid] : (v[mid - 1] + v[mid]) / 2;
+        }
+        PlanMemory _mem;
+        public string PlanMemoryPath => Path.Combine(C.DataDir, "plan-memory.json");
+
+        public PlanMemory Memory()
+        {
+            if (_mem != null) return _mem;
+            var m = new PlanMemory();
+            try
+            {
+                if (File.Exists(PlanMemoryPath))
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(PlanMemoryPath));
+                    var r = doc.RootElement;
+                    m.WeekAnchor = J.Num(r, "weekAnchor");
+                    // Budgets are in weighted dollars (Fable x FableWeight). Ones learned with another weight, or before
+                    // weights (version 1), are on another scale: drop them; the next reading learns them again.
+                    // Before version 3, excluded sessions were counted in them.
+                    if (J.Num(r, "version") < 3 || Math.Abs(PositiveDouble(r, "fableWeight") - C.FableWeight) > 1e-9) return _mem = m;
+                    m.FiveBudgetUsd = PositiveDouble(r, "fiveBudgetUsd");
+                    m.WeekBudgetUsd = PositiveDouble(r, "weekBudgetUsd");
+                    if (r.TryGetProperty("fiveSamples", out var fs) && fs.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var x in fs.EnumerateArray())
+                        {
+                            if (x.ValueKind != JsonValueKind.Object) continue;
+                            long at = J.Num(x, "resetsAt"); double b = PositiveDouble(x, "budgetUsd");
+                            if (at > 0 && b > 0) m.FiveSamples.Add((at, b));
+                        }
+                        m.FiveSamples.Sort((a, b) => a.ResetsAt.CompareTo(b.ResetsAt));
+                    }
+                    // Plan rate ranges changed since the budgets were learned: a window that reaches into a changed range was
+                    // counted at the wrong rate. Keep the five-hour samples of windows that ended before it; the weekly
+                    // budget comes back with the next reading.
+                    long changedFrom = ChangedRateStart(ReadRates(r), C.PlanRates);
+                    if (changedFrom <= Now())
+                    {
+                        // A range that has not started yet changes no learned budget.
+                        m.WeekBudgetUsd = 0;
+                        m.FiveSamples.RemoveAll(x => x.ResetsAt > changedFrom);
+                        m.FiveBudgetUsd = 0;
+                    }
+                    if (m.FiveSamples.Count > 0) m.FiveBudgetUsd = Median(m.FiveSamples.Select(x => x.Budget));
+                }
+            }
+            catch (Exception) { m = new PlanMemory(); /* damaged: start empty, the next reading fills it again */ }
+            return _mem = m;
+        }
+
+        /// <summary>The plan rate ranges a memory file was learned with (none in files from before them).</summary>
+        static List<PlanRate> ReadRates(JsonElement r)
+        {
+            var list = new List<PlanRate>();
+            if (!J.Arr(r, "planRates", out var a)) return list;
+            foreach (var x in a.EnumerateArray())
+            {
+                if (x.ValueKind != JsonValueKind.Object || !x.TryGetProperty("rate", out var rv) || rv.ValueKind != JsonValueKind.Number) continue;
+                list.Add(new PlanRate { From = J.Num(x, "from"), To = J.Num(x, "to"), Rate = rv.GetDouble() });
+            }
+            return list;
+        }
+
+        /// <summary>Earliest start of a range that is in one list and not the other; long.MaxValue when both are the same.</summary>
+        static long ChangedRateStart(List<PlanRate> a, List<PlanRate> b)
+        {
+            static bool Same(PlanRate x, PlanRate y) => x.From == y.From && x.To == y.To && Math.Abs(x.Rate - y.Rate) < 1e-9;
+            long first = long.MaxValue;
+            foreach (var x in a) if (!b.Any(y => Same(x, y))) first = Math.Min(first, x.From);
+            foreach (var y in b) if (!a.Any(x => Same(x, y))) first = Math.Min(first, y.From);
+            return first;
+        }
+
+        static double PositiveDouble(JsonElement r, string name)
+        {
+            if (!r.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Number) return 0;
+            double d = v.GetDouble();
+            return double.IsFinite(d) && d > 0 ? d : 0;
+        }
+
+        public string PlanJobPath => Path.Combine(C.DataDir, "plan-reading.json");
+        const int StuckRunsToWarn = 2;
+
+        /// <summary>State of the scheduled plan reading job (tools\Update-PlanReading.ps1). Stuck after two runs in a row
+        /// where the hidden session sent no prompt: it waits at a startup prompt nobody can answer.</summary>
+        public object PlanJob()
+        {
+            try
+            {
+                if (File.Exists(PlanJobPath))
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(PlanJobPath));
+                    var r = doc.RootElement;
+                    long runs = J.Num(r, "stuckCount"), since = J.Num(r, "stuckSince");
+                    if (runs >= StuckRunsToWarn && since > 0) return new { stuck = true, since, runs };
+                }
+            }
+            catch (Exception) { /* damaged or being written: not stuck as far as we know */ }
+            return new { stuck = false, since = 0L, runs = 0L };
+        }
+
+        /// <summary>Learns from the current reading without a page request (the server's background pass).</summary>
+        public void LearnFromReading() => Remember(CurrentPlan(out _));
+
+        /// <summary>A weekly % that fell inside one window: only a limit reset does that. From, to: the readings before and
+        /// after it. SuggestedAt: a guess at the reset time, from the use since it at the learned budget.</summary>
+        public sealed class PlanDrop { public long From, To, ResetsAt, SuggestedAt; public double FromPct, ToPct; }
+        /// <summary>A drop smaller than this is rounding (/usage prints whole percents).</summary>
+        const double DropPct = 3;
+        /// <summary>/usage prints the reset to the minute in a named zone, the status line exactly: the same window within this.</summary>
+        const long SameWindowMs = 90 * 60_000L;
+
+        /// <summary>The reading to use: the status line's, with its weekly window replaced by the /usage one when that is newer.
+        /// The status line never takes a lower % in the same window (an idle session repeats an old reading), so after a
+        /// limit reset only /usage shows the new %. A lower /usage % is used once a reset between the two is recorded;
+        /// until then the status line's reading stays, and drop says what fell.</summary>
+        public PlanLimits CurrentPlan(out PlanDrop drop)
+        {
+            drop = null;
+            var p = ReadPlanLimits();
+            var fresh = ReadModelLimits()?.Week;
+            var st = p?.Week;
+            if (fresh == null || fresh.CapturedAt <= (st?.CapturedAt ?? 0)) return p;
+            PlanWindow week;
+            if (st == null || st.ResetsAt <= 0 || fresh.ResetsAt - st.ResetsAt > SameWindowMs) week = fresh; // none, or a later window
+            else if (st.ResetsAt - fresh.ResetsAt > SameWindowMs) week = st;                                // /usage is behind
+            else
+            {
+                // Same window: keep the status line's exact reset time.
+                var same = new PlanWindow { UsedPct = fresh.UsedPct, ResetsAt = st.ResetsAt, CapturedAt = fresh.CapturedAt };
+                if (fresh.UsedPct >= st.UsedPct || ResetIn(st.CapturedAt, fresh.CapturedAt) > 0) week = same;
+                else if (fresh.UsedPct > st.UsedPct - DropPct) week = st; // rounding: keep the exact one
+                else
+                {
+                    week = st;
+                    drop = new PlanDrop
+                    {
+                        From = st.CapturedAt, To = fresh.CapturedAt, ResetsAt = st.ResetsAt, FromPct = st.UsedPct, ToPct = fresh.UsedPct,
+                        SuggestedAt = SuggestResetTime(st.CapturedAt, fresh.CapturedAt, fresh.UsedPct, Memory().WeekBudgetUsd)
+                    };
+                }
+            }
+            return new PlanLimits { CapturedAt = Math.Max(p?.CapturedAt ?? 0, week.CapturedAt), Five = p?.Five, Week = week };
+        }
+
+        /// <summary>Walks back from the reading after the drop until the use reaches its % at the budget: the reset came
+        /// just before that step. Without a budget, or when the use never reaches it: just after the reading before.</summary>
+        long SuggestResetTime(long from, long to, double pctAfter, double budget)
+        {
+            long fallback = from + 60_000;
+            if (budget <= 0) return Math.Min(fallback, to);
+            double target = pctAfter / 100 * budget, sum = 0;
+            foreach (var s in PlanSteps().Where(x => x.Ts > from && x.Ts <= to).OrderByDescending(x => x.Ts))
+            {
+                sum += PlanValue(s);
+                if (sum >= target) return Math.Max(fallback, s.Ts - 60_000);
+            }
+            return Math.Min(fallback, to);
+        }
+
+        /// <summary>Learns the weekly reset and the budgets from a reading. Writes the file only when something changed.</summary>
+        void Remember(PlanLimits plan)
+        {
+            if (plan == null) return;
+            var m = Memory();
+            bool changed = false;
+            if (plan.Week != null && plan.Week.ResetsAt > 0 && plan.Week.ResetsAt != m.WeekAnchor) { m.WeekAnchor = plan.Week.ResetsAt; changed = true; }
+            var five = ImpliedBudget(plan.Five, FiveHourMs);
+            if (five.HasValue)
+            {
+                // One sample per window: a later reading in the same window replaces it (it has seen more use).
+                // Same window within a minute: the reset time comes from the CLI and may drift a little between readings.
+                int i = m.FiveSamples.FindIndex(x => Math.Abs(x.ResetsAt - plan.Five.ResetsAt) < 60_000);
+                if (i < 0 || Math.Abs(m.FiveSamples[i].Budget - five.Value) >= 0.005)
+                {
+                    if (i >= 0) m.FiveSamples[i] = (plan.Five.ResetsAt, five.Value);
+                    else
+                    {
+                        m.FiveSamples.Add((plan.Five.ResetsAt, five.Value));
+                        m.FiveSamples.Sort((a, b) => a.ResetsAt.CompareTo(b.ResetsAt));
+                        if (m.FiveSamples.Count > FiveSamplesKept) m.FiveSamples.RemoveRange(0, m.FiveSamples.Count - FiveSamplesKept);
+                    }
+                    m.FiveBudgetUsd = Median(m.FiveSamples.Select(x => x.Budget));
+                    changed = true;
+                }
+            }
+            var week = ImpliedBudget(plan.Week, WeekMs);
+            if (week.HasValue && Math.Abs(week.Value - m.WeekBudgetUsd) >= 0.005) { m.WeekBudgetUsd = week.Value; changed = true; }
+            if (changed) SaveMemory(m);
+        }
+
+        void SaveMemory(PlanMemory m)
+        {
+            try
+            {
+                Directory.CreateDirectory(C.DataDir);
+                Store.WriteAtomic(PlanMemoryPath, JsonSerializer.Serialize(new
+                {
+                    version = 3, fableWeight = C.FableWeight, weekAnchor = m.WeekAnchor,
+                    fiveBudgetUsd = Math.Round(m.FiveBudgetUsd, 4), weekBudgetUsd = Math.Round(m.WeekBudgetUsd, 4),
+                    fiveSamples = m.FiveSamples.Select(x => new { resetsAt = x.ResetsAt, budgetUsd = Math.Round(x.Budget, 4) }),
+                    planRates = C.PlanRates.Select(x => new { from = x.From, to = x.To, rate = x.Rate })
+                }));
+            }
+            catch (Exception) { /* locked (AV/indexer): kept in memory, written on the next change */ }
+        }
+
+        /// <summary>A window of a reading. Its own capturedAt (newer status lines) wins over the reading's.</summary>
+        static PlanWindow PlanWin(JsonElement r, string name, long readingAt)
+        {
+            if (!J.Obj(r, name, out var o) || !o.TryGetProperty("usedPct", out var u) || u.ValueKind != JsonValueKind.Number) return null;
+            double pct = u.GetDouble();
+            if (double.IsNaN(pct) || pct < 0) return null;
+            long at = J.Num(o, "capturedAt");
+            return new PlanWindow { UsedPct = pct, ResetsAt = J.Num(o, "resetsAt"), CapturedAt = at > 0 && at <= readingAt ? at : readingAt };
+        }
+
+        /// <summary>Fable models: claude-fable-*, and Mythos if it shows up.</summary>
+        public static bool IsFableModel(string model) =>
+            model != null && (model.StartsWith("claude-fable", StringComparison.OrdinalIgnoreCase) || model.IndexOf("mythos", StringComparison.OrdinalIgnoreCase) >= 0);
+
+        /// <summary>A step's weight in the plan's % math: list value, times FableWeight for Fable, times the plan rate at
+        /// its time (planRates). The plan limits count Fable faster per list-price dollar than other models. Budgets are
+        /// in these weighted dollars; the page still shows the plain list value.</summary>
+        double PlanValue(Step s) => S.Value(s) * (IsFableModel(s.Model) ? C.FableWeight : 1) * C.PlanRateAt(s.Ts);
+
+        // ---------- recorded limit resets (data/plan-resets.json, written from the page) ----------
+        // A plan can offer a one-time reset that clears the five-hour and weekly use (Fable included) without moving the
+        // reset times. Nothing in the readings shows it, so the page records it. A window that holds a reset counts
+        // its value from the reset on.
+
+        public string PlanResetsPath => Path.Combine(C.DataDir, "plan-resets.json");
+        /// <summary>Resets older than this are dropped: no window reaches back that far.</summary>
+        const long ResetsKeptMs = 30L * 24 * 3600_000;
+        List<long> _resets;
+        DateTime _resetsMtime;
+
+        /// <summary>Recorded resets, oldest first. Cached until the file changes.</summary>
+        public List<long> PlanResets()
+        {
+            try
+            {
+                var fi = new FileInfo(PlanResetsPath);
+                if (!fi.Exists) return _resets = new List<long>();
+                if (_resets != null && fi.LastWriteTimeUtc == _resetsMtime) return _resets;
+                using var doc = JsonDocument.Parse(File.ReadAllText(fi.FullName));
+                var list = new List<long>();
+                if (J.Arr(doc.RootElement, "resets", out var a))
+                    foreach (var x in a.EnumerateArray()) if (x.ValueKind == JsonValueKind.Number && x.TryGetInt64(out var t) && t > 0) list.Add(t);
+                list.Sort();
+                _resetsMtime = fi.LastWriteTimeUtc;
+                return _resets = list;
+            }
+            catch (Exception)
+            {
+                if (_resets != null) return _resets; // being replaced: keep the last good list
+                // Damaged, and nothing read before: keep a copy, so the next recorded reset does not overwrite it unseen.
+                try { File.Move(PlanResetsPath, PlanResetsPath + ".bad", true); } catch (Exception) { }
+                return new List<long>();
+            }
+        }
+
+        /// <summary>Latest recorded reset in (start, end], or 0.</summary>
+        long ResetIn(long start, long end)
+        {
+            long r = 0;
+            foreach (var t in PlanResets()) if (t > start && t <= end) r = t;
+            return r;
+        }
+
+        /// <summary>Records a reset at a time in the last 7 days (not in the future), or removes one. Then learns again
+        /// from the current reading, which may already be after the reset. False when the time is out of range or the
+        /// file cannot be written.</summary>
+        public bool ChangePlanReset(long at, bool remove)
+        {
+            long now = Now();
+            if (at <= 0 || (!remove && (at > now + 60_000 || at < now - WeekMs))) return false;
+            var list = new List<long>(PlanResets());
+            if (remove) { if (list.RemoveAll(t => t == at) == 0) return true; }
+            else if (!list.Contains(at)) list.Add(at);
+            list = list.Where(t => t >= now - ResetsKeptMs).OrderBy(t => t).ToList();
+            if (list.Count > ResetsKeptMax) list.RemoveRange(0, list.Count - ResetsKeptMax);
+            try
+            {
+                Directory.CreateDirectory(C.DataDir);
+                Store.WriteAtomic(PlanResetsPath, JsonSerializer.Serialize(new { resets = list }));
+            }
+            catch (Exception) { return false; }
+            _resets = null;
+            // Five-hour samples of windows that hold this time were learned without (or with) it. The current window's
+            // sample comes back from the current reading below; older ones have no reading left, so they go.
+            var m = Memory();
+            if (m.FiveSamples.RemoveAll(x => at > x.ResetsAt - FiveHourMs && at <= x.ResetsAt) > 0)
+            {
+                m.FiveBudgetUsd = Median(m.FiveSamples.Select(x => x.Budget));
+                SaveMemory(m);
+            }
+            LearnFromReading();
+            return true;
+        }
+        const int ResetsKeptMax = 50;
+
+        /// <summary>The steps that count towards this account's plan: all but the excluded sessions.</summary>
+        IEnumerable<Step> PlanSteps()
+        {
+            var excluded = S.ExcludedSids();
+            return excluded.Count == 0 ? S.StepList : S.StepList.Where(s => !excluded.Contains(s.Sid));
+        }
+
+        double ValueIn(long start, long end)
+        {
+            double v = 0;
+            foreach (var s in PlanSteps()) if (s.Ts >= start && s.Ts < end) v += PlanValue(s);
+            return v;
+        }
+
+        /// <summary>
+        /// Budget implied by a real reading: our own value in that window up to the reading, divided by the
+        /// share the plan reported. Still valid after the window has reset. Null when the reading is too small.
+        /// A recorded reset before the reading: the plan counts from the reset, so the value does too.
+        /// </summary>
+        double? ImpliedBudget(PlanWindow pw, long span)
+        {
+            long capturedAt = pw?.CapturedAt ?? 0;
+            if (pw == null || pw.ResetsAt <= 0 || capturedAt <= 0 || pw.UsedPct < MinPctForBudget) return null;
+            long upTo = Math.Min(capturedAt, pw.ResetsAt);
+            long start = pw.ResetsAt - span;
+            start = Math.Max(start, ResetIn(start, upTo));
+            double v = ValueIn(start, upTo);
+            return v > 0 ? v / (pw.UsedPct / 100) : (double?)null;
+        }
+
+        /// <summary>
+        /// One plan window. With a current real reading: the plan's own bounds, and its % plus our value
+        /// since the reading at the implied budget. Otherwise: the estimated bounds and value / budget.
+        /// </summary>
+        object WindowSummary(PlanWindow pw, long span, long estStart, long estEnd, bool estActive, double learned, double? cfgBudget, long now,
+            bool fiveHour = false)
+        {
+            long capturedAt = pw?.CapturedAt ?? 0;
+            // Budget: from the current reading, else the last good reading (plan memory), else config.
+            // Five-hour: the memory's median over recent windows, which already holds the current reading.
+            double? fromMemory = learned > 0 ? learned : (double?)null;
+            double? implied = fiveHour ? fromMemory ?? ImpliedBudget(pw, span) : ImpliedBudget(pw, span) ?? fromMemory;
+            double? budget = implied ?? (cfgBudget.HasValue && cfgBudget.Value > 0 ? cfgBudget : null);
+            bool real = pw != null && pw.ResetsAt > now && capturedAt > 0;
+            long start = real ? pw.ResetsAt - span : estStart, end = real ? pw.ResetsAt : estEnd;
+            bool active = real || estActive;
+            // A recorded reset in this window: count from it. After the reading, the reading's % is from before the reset.
+            long reset = active ? ResetIn(start, Math.Min(now, end)) : 0;
+            bool resetAfterReading = real && reset > capturedAt;
+            long countFrom = Math.Max(start, reset), sinceFrom = resetAfterReading ? reset : capturedAt;
+
+            // value and since: plain list value, shown on the page. planValue and planSince: weighted, for the % math.
+            double value = 0, planValue = 0, weighted = 0, since = 0, planSince = 0; long raw = 0, steps = 0;
+            bool hasFable = false, rated = false; // what made the plan value differ from the list value, for the tooltip
+            if (active)
+            {
+                foreach (var s in PlanSteps())
+                {
+                    if (s.Ts < countFrom || s.Ts >= end) continue;
+                    hasFable |= IsFableModel(s.Model);
+                    rated |= C.PlanRateAt(s.Ts) != 1;
+                    double v = S.Value(s), pv = PlanValue(s);
+                    value += v; planValue += pv; weighted += Store.Weighted(s); raw += s.Raw; steps++;
+                    if (s.Ts >= sinceFrom) { since += v; planSince += pv; }
+                }
+            }
+            double? pct;
+            bool capped = false;
+            if (resetAfterReading) pct = budget.HasValue ? planSince / budget.Value * 100 : (double?)null;
+            else if (real)
+            {
+                pct = pw.UsedPct + (budget.HasValue ? planSince / budget.Value * 100 : 0);
+                // Five-hour only: a projection over 100 % that the plan has not reported is more likely a bad budget than a real
+                // overrun: show the reading itself and the use since it (the page adds "+").
+                if (fiveHour && pct > 100 && pw.UsedPct < 100) { pct = pw.UsedPct; capped = true; }
+            }
+            else pct = budget.HasValue ? planValue / budget.Value * 100 : (double?)null;
+            double rateNow = C.PlanRateAt(now);
+            return new
+            {
+                active, start, end, valueUsd = Math.Round(value, 4), planValueUsd = Math.Round(planValue, 4), weighted = Math.Round(weighted), raw, steps,
+                budgetUsd = budget.HasValue ? Math.Round(budget.Value, 2) : (double?)null,
+                budgetSource = implied.HasValue ? "plan" : budget.HasValue ? "config" : null,
+                pct = pct.HasValue ? Math.Round(pct.Value, 1) : (double?)null,
+                source = real ? "plan" : "estimate",
+                planPct = real ? pw.UsedPct : (double?)null,
+                capped, sinceUsd = real ? Math.Round(since, 4) : 0,
+                capturedAt = real ? capturedAt : 0,
+                resetAt = reset, resetAfterReading, hasFable, rated,
+                rate = rateNow, rateUntil = rateNow != 1 ? C.PlanRates.First(x => now >= x.From && now < x.To).To : 0
+            };
+        }
+
+        // ---------- /api/live ----------
+
+        public object Live() => Live(null);
+
+        /// <summary>Live view data. pins: session ids the page keeps listed however long ago they ended.</summary>
+        public object Live(IEnumerable<string> pins)
+        {
+            long now = Now(), midnight = LocalMidnight();
+            var live = ReadLiveSessions();
+            var liveBySid = live.GroupBy(l => l.Sid).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.UpdatedAt).First());
+
+            // Per-session aggregates over all time plus recent rates.
+            var agg = new Dictionary<string, (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs)>();
+            long fiveMinAgo = now - 5 * 60_000;
+            double todayValue = 0; long todayRaw = 0, todaySteps = 0;
+            foreach (var s in S.StepList)
+            {
+                agg.TryGetValue(s.Sid, out var a);
+                a.raw += s.Raw; a.value += S.Value(s); a.steps++;
+                if (s.Ts >= fiveMinAgo) a.outLast5 += s.Out;
+                if (s.Ts >= a.lastTs) { a.lastTs = s.Ts; a.model = s.Model; }
+                if (!s.Agent && s.Ts >= a.ctxTs) { a.ctx = s.Context; a.ctxTs = s.Ts; }
+                agg[s.Sid] = a;
+                if (s.Ts >= midnight) { todayValue += S.Value(s); todayRaw += s.Raw; todaySteps++; }
+            }
+
+            int prompts = 0, tools = 0, linesAdd = 0, linesDel = 0, compactions = 0;
+            var lastPromptBySid = new Dictionary<string, long>();
+            foreach (var e in S.EventList)
+            {
+                if (e.K == 'p') lastPromptBySid[e.Sid] = e.Ts;
+                if (e.Ts < midnight) continue;
+                switch (e.K)
+                {
+                    case 'p': prompts++; break;
+                    case 't': tools++; break;
+                    case 'c': compactions++; break;
+                    case 'e': linesAdd += e.Add; linesDel += e.Del; break;
+                }
+            }
+
+            var sessions = new List<object>();
+            var shown = new HashSet<string>();
+            var mainBySid = MainStepsBySid();
+            var mixBySid = new Dictionary<string, long[]>();
+            foreach (var s in S.StepList)
+            {
+                if (!mixBySid.TryGetValue(s.Sid, out var mx)) { mx = new long[4]; mixBySid[s.Sid] = mx; }
+                mx[0] += s.Cr; mx[1] += s.Cw; mx[2] += s.In; mx[3] += s.Out;
+            }
+            CacheInfo Cache(string sid) => CacheState(mainBySid.TryGetValue(sid, out var ms) ? ms : null, now);
+            long[] Mix(string sid) => mixBySid.TryGetValue(sid, out var mx) ? mx : new long[4];
+            // Forks and continued chats. An ended older transcript folds into the card of the chat that continues it;
+            // a fork keeps its own card with a label.
+            var parents = new Dictionary<string, (string sid, string kind)>();
+            // Excluded and other sessions never share a card: only one of them is in the gauges.
+            var excluded = S.ExcludedSids();
+            foreach (var sid in S.Sessions.Keys)
+            {
+                var p = S.ParentOf(sid);
+                if (p.Item1 != null && excluded.Contains(sid) == excluded.Contains(p.Item1)) parents[sid] = (p.Item1, p.Item2);
+            }
+            // An older transcript folds into one card only: the newest transcript that continues it.
+            var heir = new Dictionary<string, string>();
+            foreach (var x in parents.Where(x => x.Value.kind == "continuation"))
+            {
+                long born = S.Sessions.TryGetValue(x.Key, out var xm) ? xm.Born : 0;
+                if (!heir.TryGetValue(x.Value.sid, out var cur) || (S.Sessions.TryGetValue(cur, out var cm) ? cm.Born : 0) < born) heir[x.Value.sid] = x.Key;
+            }
+            var continued = new HashSet<string>(heir.Keys);
+            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) Combined(string sid, out int parts)
+            {
+                agg.TryGetValue(sid, out var a);
+                parts = 1;
+                var seen = new HashSet<string> { sid };
+                for (var cur = sid; parents.TryGetValue(cur, out var p) && p.kind == "continuation" && heir.TryGetValue(p.sid, out var h) && h == cur
+                         && seen.Add(p.sid) && !liveBySid.ContainsKey(p.sid); cur = p.sid)
+                {
+                    agg.TryGetValue(p.sid, out var pa);
+                    a.raw += pa.raw; a.value += pa.value; a.steps += pa.steps;
+                    parts++;
+                }
+                return a;
+            }
+            object ForkLabel(string sid)
+            {
+                if (!parents.TryGetValue(sid, out var p) || p.kind != "fork") return null;
+                S.Sessions.TryGetValue(p.sid, out var pm);
+                var name = liveBySid.TryGetValue(p.sid, out var pl) && !string.IsNullOrEmpty(pl.Name) ? pl.Name : pm?.Name ?? Store.ProjectName(pm?.Cwd);
+                return new { sid = p.sid, name };
+            }
+            // The transcript that shows a chat: the newest one that continues it, unless the older one is running.
+            string NewestOf(string sid)
+            {
+                var seen = new HashSet<string> { sid };
+                while (!liveBySid.ContainsKey(sid) && heir.TryGetValue(sid, out var next) && seen.Add(next)) sid = next;
+                return sid;
+            }
+            // Pins by the session that shows them. A pinned chat that went on in a newer transcript shows there.
+            var pinsBySid = new Dictionary<string, List<string>>();
+            foreach (var pin in (pins ?? Enumerable.Empty<string>()).Distinct())
+            {
+                if (string.IsNullOrEmpty(pin)) continue;
+                var target = NewestOf(pin);
+                if (!pinsBySid.TryGetValue(target, out var list)) { list = new List<string>(); pinsBySid[target] = list; }
+                list.Add(pin);
+            }
+            List<string> PinsOf(string sid) => pinsBySid.TryGetValue(sid, out var list) ? list : new List<string>();
+            // Ended sessions that can have a card of their own: pinned, or ended in the last 7 days.
+            var ended = S.Sessions.Values.Where(x => !liveBySid.ContainsKey(x.Sid)).OrderByDescending(x => x.Last).ToList();
+            var recent = ended.Where(x => !pinsBySid.ContainsKey(x.Sid) && !continued.Contains(x.Sid) && x.Last >= now - RecentEndedMs && x.File != null).ToList();
+            var visible = new HashSet<string>(liveBySid.Keys.Concat(pinsBySid.Keys).Concat(recent.Select(x => x.Sid)));
+            // An ended fork folds into its main session's card, whatever its age (so the total does not drop when the fork gets old).
+            // Forks of forks go to the top-most session that has a card. Running and pinned forks keep their own card.
+            string ForkTarget(string sid)
+            {
+                string top = null;
+                bool fork = false;
+                var seen = new HashSet<string>();
+                for (var cur = sid; seen.Add(cur) && parents.TryGetValue(cur, out var p); cur = p.sid)
+                {
+                    if (p.kind == "fork") fork = true;
+                    var card = NewestOf(p.sid);
+                    if (fork && card != sid && visible.Contains(card)) top = card;
+                }
+                return top;
+            }
+            var forksOf = new Dictionary<string, List<string>>();
+            var folded = new HashSet<string>();
+            foreach (var m in ended)
+            {
+                if (pinsBySid.ContainsKey(m.Sid) || continued.Contains(m.Sid)) continue;
+                var target = ForkTarget(m.Sid);
+                if (target == null) continue;
+                if (!forksOf.TryGetValue(target, out var list)) { list = new List<string>(); forksOf[target] = list; }
+                list.Add(m.Sid); folded.Add(m.Sid);
+            }
+            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) CardTotals(string sid, out int parts, out int forks)
+            {
+                var a = Combined(sid, out parts);
+                forks = 0;
+                if (!forksOf.TryGetValue(sid, out var list)) return a;
+                foreach (var f in list)
+                {
+                    var fa = Combined(f, out _);
+                    a.raw += fa.raw; a.value += fa.value; a.steps += fa.steps;
+                    forks++;
+                }
+                return a;
+            }
+            int hot = 0, cooling = 0, cold = 0;
+            (string sid, string name, long at) nextExpiry = (null, null, 0);
+            foreach (var l in liveBySid.Values.OrderByDescending(x => x.UpdatedAt))
+            {
+                var a = CardTotals(l.Sid, out var lparts, out var lforks);
+                S.Sessions.TryGetValue(l.Sid, out var m);
+                var ci = Cache(l.Sid);
+                if (ci.State == "hot") hot++; else if (ci.State == "cooling") cooling++; else if (ci.State == "cold") cold++;
+                if ((ci.State == "hot" || ci.State == "cooling") && (nextExpiry.at == 0 || ci.ExpiresAt < nextExpiry.at))
+                    nextExpiry = (l.Sid, l.Name ?? m?.Name ?? Store.ProjectName(l.Cwd ?? m?.Cwd), ci.ExpiresAt);
+                sessions.Add(SessionRow(l.Sid, true, l.Name ?? m?.Name, l.Cwd ?? m?.Cwd, l.Status, StatusGroup(l.Status), l.Kind, l.Entry ?? m?.Entry,
+                    m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, lastPromptBySid.TryGetValue(l.Sid, out var lp) ? lp : 0, l.Pid, ci, Mix(l.Sid),
+                    lparts, ForkLabel(l.Sid), PinsOf(l.Sid), lforks));
+                shown.Add(l.Sid);
+            }
+            // A card is as recent as its latest fork, so a fork's use does not drop out of the list with an older main session.
+            long LastUse(SessMeta x) => !forksOf.TryGetValue(x.Sid, out var list) ? x.Last
+                : Math.Max(x.Last, list.Max(f => S.Sessions.TryGetValue(f, out var fm) ? fm.Last : 0));
+            // Ended: every pinned one, then the latest of the last 7 days (pins do not use up those places).
+            // Excluded sessions have a list of their own, so they do not push other sessions out.
+            var cardsLeft = recent.Where(x => !folded.Contains(x.Sid)).OrderByDescending(LastUse).ToList();
+            var excludedCards = cardsLeft.Where(x => excluded.Contains(x.Sid)).ToList();
+            foreach (var m in ended.Where(x => pinsBySid.ContainsKey(x.Sid)).Concat(cardsLeft.Where(x => !excluded.Contains(x.Sid)).Take(RecentEndedMax))
+                         .Concat(excludedCards.Take(RecentEndedMax)))
+            {
+                var a = CardTotals(m.Sid, out var eparts, out var eforks);
+                sessions.Add(SessionRow(m.Sid, false, m.Name, m.Cwd, "ended", "ended", null, m.Entry, m.Branch, m.First, m.Last, a,
+                    lastPromptBySid.TryGetValue(m.Sid, out var lp) ? lp : 0, 0, Cache(m.Sid), Mix(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks));
+            }
+            var cacheSummary = new
+            {
+                hot, cooling, cold,
+                nextExpiry = nextExpiry.sid == null ? null : new { sid = nextExpiry.sid, name = nextExpiry.name, expiresAt = nextExpiry.at }
+            };
+
+            // Token heat: output and cache-read tokens per minute for the last hour.
+            var outPerMin = new long[60];
+            var crPerMin = new long[60];
+            long hourAgo = now - 60 * 60_000;
+            foreach (var s in S.StepList)
+            {
+                if (s.Ts < hourAgo || s.Ts > now) continue;
+                int idx = 59 - (int)((now - s.Ts) / 60_000);
+                if (idx < 0 || idx > 59) continue;
+                outPerMin[idx] += s.Out; crPerMin[idx] += s.Cr;
+            }
+            double current = (outPerMin[57] + outPerMin[58] + outPerMin[59]) / 3.0;
+            int peakIdx = Array.IndexOf(outPerMin, outPerMin.Max());
+            long peakTs = outPerMin[peakIdx] > 0 ? now - (59 - peakIdx) * 60_000L : 0;
+
+            // Files touched today.
+            var rootOf = new Dictionary<string, string>();
+            string RootCached(string sid) { if (!rootOf.TryGetValue(sid, out var r)) rootOf[sid] = r = S.RootOf(sid); return r; }
+            var touched = S.EventList.Where(e => e.K == 'e' && e.Ts >= midnight)
+                .GroupBy(e => e.File, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new
+                {
+                    file = g.Key, name = Path.GetFileName(g.Key), add = g.Sum(x => x.Add), del = g.Sum(x => x.Del),
+                    ts = g.Max(x => x.Ts), roots = g.Select(x => RootCached(x.Sid)).Distinct().ToList(),
+                    projectKey = Store.ProjectKey(S.ProjCwd(g.First().Sid, S.Sessions.TryGetValue(g.First().Sid, out var mk) ? mk.Cwd : null)),
+                    project = S.ProjectLabel(S.ProjCwd(g.First().Sid, S.Sessions.TryGetValue(g.First().Sid, out var mm) ? mm.Cwd : null))
+                })
+                .OrderByDescending(x => x.ts).Take(30).ToList();
+
+            var plan = CurrentPlan(out var drop);
+            Remember(plan);
+            // A drop the user can still record: its window has not reset yet.
+            if (drop != null && drop.ResetsAt <= now) drop = null;
+            var mem = Memory();
+            var five = CurrentFiveHourWindow(now, plan?.Five?.ResetsAt ?? 0);
+            var week = CurrentWeek(now);
+            var groups = live.GroupBy(l => StatusGroup(l.Status)).ToDictionary(g => g.Key, g => g.Count());
+
+            return new
+            {
+                now, serverStart = ServerStart,
+                windows = new
+                {
+                    fiveHour = WindowSummary(plan?.Five, FiveHourMs, five.start, five.end, five.end > 0, mem.FiveBudgetUsd, C.FiveHourBudgetUsd, now, fiveHour: true),
+                    weekly = WindowSummary(plan?.Week, WeekMs, week.start, week.end, true, mem.WeekBudgetUsd, C.WeeklyBudgetUsd, now),
+                    planDrop = drop == null ? null : new { from = drop.From, to = drop.To, fromPct = drop.FromPct, toPct = drop.ToPct, suggestedAt = drop.SuggestedAt },
+                    weeklyAnchorSet = mem.WeekAnchor > 0 || J.ParseTs(C.WeeklyResetAnchorUtc) > 0 || (plan?.Week != null && plan.Week.ResetsAt > now),
+                    models = ModelSummaries(now),
+                    fableWeight = C.FableWeight,
+                    // Recorded limit resets of the last 7 days, so the page can offer to remove one.
+                    planResets = PlanResets().Where(t => t > now - WeekMs).ToList()
+                },
+                planJob = PlanJob(),
+                counts = new
+                {
+                    working = groups.TryGetValue("working", out var w) ? w : 0,
+                    idle = groups.TryGetValue("idle", out var i) ? i : 0,
+                    waiting = groups.TryGetValue("waiting", out var wt) ? wt : 0
+                },
+                today = new { prompts, toolCalls = tools, linesAdded = linesAdd, linesRemoved = linesDel, compactions, valueUsd = Math.Round(todayValue, 4), raw = todayRaw, steps = todaySteps },
+                sessions,
+                // All ended excluded sessions of the last 7 days, also those past the card limit.
+                excludedSummary = new { label = C.ExcludedSessionsLabel, count = excludedCards.Count, valueUsd = Math.Round(excludedCards.Sum(x => CardTotals(x.Sid, out _, out _).value), 4) },
+                cacheSummary,
+                heat = new { outPerMin, crPerMin, current = Math.Round(current), peak = outPerMin.Max(), peakTs, thresholds = C.HeatThresholds },
+                touched,
+                store = new { steps = S.Steps.Count, events = S.Events.Count, sessions = S.Sessions.Count }
+            };
+        }
+
+        object SessionRow(string sid, bool live, string name, string cwd, string status, string group, string kind, string entry, string branch,
+            long started, long last, (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) a, long lastPrompt, int pid,
+            CacheInfo cache, long[] mix, int parts, object forkOf, List<string> pins, int forks)
+        {
+            bool git = InGitRepo(cwd);
+            return new
+            {
+                sid, live, pid, name = string.IsNullOrEmpty(name) ? "(untitled)" : name, cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)),
+                projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), status, group, kind, entry, git, branch = BranchLabel(cwd, branch), startedAt = started, lastActivity = last, lastPrompt,
+                raw = a.raw, valueUsd = Math.Round(a.value, 4), steps = a.steps, outPerMin = Math.Round(a.outLast5 / 5.0), model = a.model, context = a.ctx,
+                mix = new { cacheRead = mix[0], cacheWrite = mix[1], input = mix[2], output = mix[3] },
+                cache = cache.ToJson(),
+                parts, forkOf, pins, forks, excluded = S.IsExcluded(sid),
+                // Shared by a chat and all its forks and continuations.
+                root = S.RootOf(sid)
+            };
+        }
+
+        // ---------- git or not ----------
+
+        readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long at, bool git, string branch)> _gitDirCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, (long, bool, string)>(StringComparer.OrdinalIgnoreCase);
+
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _netRoot =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>UNC path, or a drive letter mapped to a share. Those are skipped: slow, and not ours.</summary>
+        public static bool IsNetworkPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            if (path.StartsWith(@"\\") || path.StartsWith("//")) return true;
+            string root;
+            try { root = Path.GetPathRoot(path); } catch (Exception) { return true; }
+            if (string.IsNullOrEmpty(root)) return false;
+            return _netRoot.GetOrAdd(root, r =>
+            {
+                try { return new DriveInfo(r).DriveType == DriveType.Network; } catch (Exception) { return false; }
+            });
+        }
+
+        /// <summary>True when the folder or a parent has .git. See GitInfo.</summary>
+        public bool InGitRepo(string cwd) => GitInfo(cwd).git;
+
+        /// <summary>
+        /// Repo state of a folder from the file system, no git process: is there a .git in it or a parent (a folder,
+        /// or a file for worktrees), and the branch from HEAD ("detached" for a bare commit). Only the session's own
+        /// folder counts, so a commit into another repo does not make a session a repo session. Cached for 60 s.
+        /// </summary>
+        public (bool git, string branch) GitInfo(string cwd)
+        {
+            if (string.IsNullOrEmpty(cwd) || IsNetworkPath(cwd)) return (false, null);
+            long now = Now();
+            if (_gitDirCache.TryGetValue(cwd, out var c) && now - c.at < 60_000) return (c.git, c.branch);
+            bool git = false; string branch = null;
+            try
+            {
+                for (var d = new DirectoryInfo(cwd); d != null; d = d.Parent)
+                {
+                    var g = Path.Combine(d.FullName, ".git");
+                    string gitDir = null;
+                    if (Directory.Exists(g)) gitDir = g;
+                    else if (File.Exists(g))
+                    {
+                        // Worktree: ".git" is a file with "gitdir: <path>".
+                        var line = File.ReadAllText(g).Trim();
+                        if (line.StartsWith("gitdir:")) gitDir = Path.GetFullPath(Path.Combine(d.FullName, line.Substring(7).Trim()));
+                        // A .git file must not point the dashboard at a share (SMB connect leaks an NTLM hash).
+                        if (gitDir == null || IsNetworkPath(gitDir)) gitDir = "";
+                    }
+                    if (gitDir == null) continue;
+                    git = true;
+                    var head = gitDir.Length > 0 ? Path.Combine(gitDir, "HEAD") : null;
+                    if (head != null && File.Exists(head))
+                    {
+                        var h = File.ReadAllText(head).Trim();
+                        branch = h.StartsWith("ref: refs/heads/") ? h.Substring(16) : h.Length > 0 ? "detached" : null;
+                    }
+                    break;
+                }
+            }
+            catch (Exception) { /* unreadable: keep what we found */ }
+            _gitDirCache[cwd] = (now, git, branch);
+            return (git, branch);
+        }
+
+        /// <summary>True when the repo of a folder keeps its data on a share, through a .git or commondir file. Git would connect to it.</summary>
+        static bool GitDirOnNetwork(string cwd)
+        {
+            try
+            {
+                for (var d = new DirectoryInfo(cwd); d != null; d = d.Parent)
+                {
+                    var g = Path.Combine(d.FullName, ".git");
+                    if (File.Exists(g))
+                    {
+                        var line = File.ReadAllText(g).Trim();
+                        if (!line.StartsWith("gitdir:")) return false;
+                        g = Path.GetFullPath(Path.Combine(d.FullName, line.Substring(7).Trim()));
+                        if (IsNetworkPath(g)) return true;
+                    }
+                    else if (!Directory.Exists(g)) continue;
+                    var common = Path.Combine(g, "commondir");
+                    return File.Exists(common) && IsNetworkPath(Path.GetFullPath(Path.Combine(g, File.ReadAllText(common).Trim())));
+                }
+                return false;
+            }
+            catch (Exception) { return true; } // unreadable: do not let git try
+        }
+
+        /// <summary>
+        /// Branch to show: none outside a repo (Claude Code logs "HEAD" there too). Inside a repo the branch read
+        /// from HEAD wins, because the transcript's gitBranch belongs to the folder the session started in.
+        /// </summary>
+        string BranchLabel(string cwd, string logged)
+        {
+            var gi = GitInfo(cwd);
+            if (!gi.git) return null;
+            if (!string.IsNullOrEmpty(gi.branch)) return gi.branch;
+            if (string.IsNullOrEmpty(logged)) return null;
+            return logged == "HEAD" ? "detached" : logged;
+        }
+
+        // ---------- /api/feed ----------
+
+        // Every pattern has a match timeout: Redact runs on transcript text, partly under the server lock.
+        static readonly TimeSpan RxTimeout = TimeSpan.FromMilliseconds(250);
+        static Regex Rx(string pattern) => new Regex(pattern, RegexOptions.Compiled | RegexOptions.CultureInvariant, RxTimeout);
+
+        static readonly Regex[] SecretPatterns =
+        {
+            Rx(@"sk-ant-[A-Za-z0-9_\-]{8,}"),
+            Rx(@"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"),
+            Rx(@"github_pat_[A-Za-z0-9_]{20,}"),
+            Rx(@"\bAKIA[0-9A-Z]{16}\b"),
+            Rx(@"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
+            Rx(@"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
+            Rx(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"),
+            Rx(@"\bsk-(?:proj-|live_|test_)?[A-Za-z0-9_\-]{20,}"),
+            Rx(@"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
+            Rx(@"\bAIza[0-9A-Za-z_\-]{30,}"),
+            Rx(@"\bglpat-[A-Za-z0-9_\-]{16,}"),
+            Rx(@"\bnpm_[A-Za-z0-9]{30,}"),
+        };
+        // key = value / key: value / "key": "value" (JSON, also escaped inside a JSON string) / key=value;
+        // The key is one identifier (atomic, max 64 chars, starts only at an identifier boundary), so the match
+        // is linear. KeyIsSecret then decides on the words of the key: PGPASSWORD, adminPassword, DB_PASSWORD,
+        // accessToken, AWS_SECRET_ACCESS_KEY and api-key match; max_tokens and tokenizer do not.
+        static readonly Regex AssignSecret = Rx(
+            @"(?<![A-Za-z0-9_.\-])(\\?[""']?)((?>[A-Za-z$][A-Za-z0-9_.\-]{0,63}))(?![A-Za-z0-9_.\-])(\\?[""']?\s*[:=]\s*)" +
+            @"(\\""(?:[^""\\]|\\(?!""))*\\""|""(?:[^""\\]|\\.)*""|'[^']*'|[^\s;,""'\\]+)");
+        static readonly Regex KeyWords = Rx(@"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+");
+        static readonly string[] SecretWordEnds = { "password", "passwd", "pwd", "secret", "token", "apikey", "accesskey", "accountkey", "sharedaccesskey", "privatekey" };
+        static readonly string[] SecretPairs = { "api key", "access key", "account key", "private key", "client secret", "shared access" };
+
+        static bool KeyIsSecret(string key)
+        {
+            var words = KeyWords.Matches(key).Cast<Match>().Select(m => m.Value.ToLowerInvariant()).ToList();
+            for (int i = 0; i < words.Count; i++)
+            {
+                foreach (var e in SecretWordEnds) if (words[i].EndsWith(e, StringComparison.Ordinal)) return true;
+                if (i + 1 < words.Count && Array.IndexOf(SecretPairs, words[i] + " " + words[i + 1]) >= 0) return true;
+            }
+            return false;
+        }
+
+        static readonly Regex BearerToken = Rx(@"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{12,}=*");
+        // Basic auth only for a base64 blob, so prose like "basic configuration" stays.
+        static readonly Regex BasicAuth = Rx(@"(?i)\b(basic)\s+[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])");
+        static readonly Regex UrlCreds = Rx(@"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@");
+        static readonly Regex FlagSecret = Rx(@"(?i)(--?(?:password|passwd|pwd|token|secret|api-key|apikey|client-secret)(?:=|\s+))(""[^""]*""|'[^']*'|\S+)");
+        // curl -u user:pw / --user user:pw, and sshpass -p pw gitleaks:allow (redaction pattern description)
+        static readonly Regex UserPass = Rx(@"(?i)((?:\s|^)(?:-u|--user)(?:=|\s+)[""']?[^\s:""']+:)(""[^""]*""|'[^']*'|[^\s""']+)");
+        static readonly Regex SshPass = Rx(@"(?i)(\bsshpass\s+-p\s*)(""[^""]*""|'[^']*'|\S+)");
+        // mysql/mysqldump/mysqladmin -pSECRET (no space: with a space, -p only prompts)
+        static readonly Regex MysqlPass = Rx(@"(?i)(\bmysql(?:dump|admin)?\b[^\r\n|;&]{0,200}?\s-p)(?=[^\s-])(""[^""]*""|'[^']*'|\S+)");
+        static readonly Regex PlainSecureString = Rx(@"(?i)(\bConvertTo-SecureString\s+(?:-String\s+)?)(""[^""]*""|'[^']*')");
+
+        /// <summary>Best-effort masking of common secret formats in text shown in the UI.</summary>
+        public static string Redact(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            try
+            {
+                foreach (var r in SecretPatterns) s = r.Replace(s, "[redacted]");
+                s = BearerToken.Replace(s, "$1 [redacted]");
+                s = BasicAuth.Replace(s, "$1 [redacted]");
+                s = UrlCreds.Replace(s, "$1:[redacted]@");
+                s = FlagSecret.Replace(s, "$1[redacted]");
+                s = UserPass.Replace(s, "$1[redacted]");
+                s = SshPass.Replace(s, "$1[redacted]");
+                s = MysqlPass.Replace(s, "$1[redacted]");
+                s = PlainSecureString.Replace(s, "$1[redacted]");
+                return AssignSecret.Replace(s, m => KeyIsSecret(m.Groups[2].Value)
+                    ? m.Groups[1].Value + m.Groups[2].Value + m.Groups[3].Value + "[redacted]"
+                    : m.Value);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Fail closed: do not show text we could not check.
+                return "[hidden: text too large to check for secrets]";
+            }
+        }
+
+        static string Trunc(string s, int n)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            s = Regex.Replace(s, @"\s+", " ").Trim();
+            return s.Length <= n ? s : s.Substring(0, n - 1) + "…";
+        }
+
+        static string ToolDetail(JsonElement input)
+        {
+            if (input.ValueKind != JsonValueKind.Object) return null;
+            foreach (var k in new[] { "file_path", "notebook_path", "path" })
+            {
+                var v = J.Str(input, k);
+                if (!string.IsNullOrEmpty(v)) return Path.GetFileName(v.TrimEnd('\\', '/')) is var n && n.Length > 0 ? n : v;
+            }
+            var cmd = J.Str(input, "command");
+            if (!string.IsNullOrEmpty(cmd)) return cmd;
+            var url = J.Str(input, "url");
+            if (!string.IsNullOrEmpty(url) && Uri.TryCreate(url, UriKind.Absolute, out var u)) return u.Host;
+            foreach (var k in new[] { "description", "pattern", "query", "skill", "title", "recap" })
+            {
+                var v = J.Str(input, k);
+                if (!string.IsNullOrEmpty(v)) return v;
+            }
+            return null;
+        }
+
+        public const int FeedWindowMinutes = 120;
+
+        public object Feed(int max = 80)
+        {
+            long now = Now();
+            long since = now - FeedWindowMinutes * 60_000L;
+            var live = ReadLiveSessions().GroupBy(l => l.Sid).ToDictionary(g => g.Key, g => g.First());
+            var sids = new HashSet<string>(live.Keys);
+            foreach (var m in S.Sessions.Values) if (m.Last >= now - 30 * 60_000 && m.File != null) sids.Add(m.Sid);
+
+            var items = new List<(long ts, object item)>();
+            foreach (var sid in sids)
+            {
+                if (!S.Sessions.TryGetValue(sid, out var m) || m.File == null || !File.Exists(m.File)) continue;
+                var root = S.RootOf(sid);
+                var name = live.TryGetValue(sid, out var l) && !string.IsNullOrEmpty(l.Name) ? l.Name : (m.Name ?? Store.ProjectName(m.Cwd));
+                // A transcript deleted or locked (cleanup, AV, backup) between the check and the read skips only this session.
+                List<string> tail;
+                try { tail = TailLines(m.File, 512 * 1024).ToList(); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { continue; }
+                foreach (var line in tail)
+                {
+                    if (!(line.Contains("\"type\":\"assistant\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary"))) continue;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(line);
+                        var r = doc.RootElement;
+                        if (J.Bool(r, "isSidechain")) continue;
+                        long ts = J.ParseTs(J.Str(r, "timestamp"));
+                        if (ts < since) continue;
+                        var type = J.Str(r, "type");
+                        if (type == "user" && J.Obj(r, "message", out var um) && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary"))
+                        {
+                            var t = Store.PromptText(um);
+                            if (t != null) items.Add((ts, new { ts, sid, root, session = name, kind = "prompt", text = C.FeedShowText ? Trunc(Redact(t), 400) : null }));
+                        }
+                        else if (type == "assistant" && J.Obj(r, "message", out var am) && J.Arr(am, "content", out var content))
+                        {
+                            foreach (var b in content.EnumerateArray())
+                            {
+                                var bt = J.Str(b, "type");
+                                if (bt == "text")
+                                {
+                                    var txt = J.Str(b, "text");
+                                    if (!string.IsNullOrWhiteSpace(txt))
+                                        items.Add((ts, new { ts, sid, root, session = name, kind = "text", text = C.FeedShowText ? Trunc(Redact(txt), 400) : null }));
+                                }
+                                else if (bt == "tool_use")
+                                {
+                                    var tool = Store.ShortTool(J.Str(b, "name"));
+                                    string detail = null;
+                                    if (b.TryGetProperty("input", out var inp)) detail = ToolDetail(inp);
+                                    items.Add((ts, new { ts, sid, root, session = name, kind = "tool", tool, text = C.FeedShowText ? Trunc(Redact(detail), 160) : null }));
+                                }
+                            }
+                        }
+                        else if (type == "system" && J.Str(r, "subtype") == "compact_boundary")
+                        {
+                            items.Add((ts, new { ts, sid, root, session = name, kind = "compact", text = "Context compacted" }));
+                        }
+                    }
+                    catch (JsonException) { }
+                }
+            }
+            return new { now, windowMinutes = FeedWindowMinutes, items = items.OrderBy(x => x.ts).Skip(Math.Max(0, items.Count - max)).Select(x => x.item).ToList() };
+        }
+
+        static IEnumerable<string> TailLines(string path, int bytes)
+        {
+            byte[] buf;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                long start = Math.Max(0, fs.Length - bytes);
+                fs.Seek(start, SeekOrigin.Begin);
+                buf = new byte[fs.Length - start];
+                int read = 0;
+                while (read < buf.Length) { int n = fs.Read(buf, read, buf.Length - read); if (n <= 0) break; read += n; }
+                if (start > 0)
+                {
+                    int nl = Array.IndexOf(buf, (byte)'\n');
+                    if (nl < 0) yield break;
+                    buf = buf.Skip(nl + 1).ToArray();
+                }
+            }
+            var text = Encoding.UTF8.GetString(buf);
+            foreach (var l in text.Split('\n')) if (l.Length > 2) yield return l;
+        }
+
+        // ---------- /api/diff ----------
+
+        /// <summary>Kept for callers that pass a session id; resolves the cwd and diffs it.</summary>
+        public object Diff(string sid) => DiffForCwd(SessionCwd(sid));
+
+        /// <summary>Working directory for a session id (live session file first, then the store). Call under the store lock.</summary>
+        public string SessionCwd(string sid)
+        {
+            if (string.IsNullOrEmpty(sid)) return null;
+            var live = ReadLiveSessions().FirstOrDefault(l => l.Sid == sid);
+            if (live != null && !string.IsNullOrEmpty(live.Cwd)) return live.Cwd;
+            return S.Sessions.TryGetValue(sid, out var m) ? m.Cwd : null;
+        }
+
+        readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long at, object result)> _diffCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, (long, object)>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>git diff for a working directory. Safe to call outside the store lock; cached for 4 s per directory.</summary>
+        public object DiffForCwd(string cwd)
+        {
+            if (!C.DiffEnabled) return new { repo = false, cwd, reason = "Diff is turned off (diffEnabled: false)" };
+            if (string.IsNullOrEmpty(cwd)) return new { repo = false, cwd, reason = "No working directory" };
+            // No git on network paths: slow, and the repo config there is not ours.
+            if (IsNetworkPath(cwd)) return new { repo = false, cwd, reason = "Network path: diff skipped" };
+            if (!Directory.Exists(cwd)) return new { repo = false, cwd, reason = "No working directory" };
+            if (GitDirOnNetwork(cwd)) return new { repo = false, cwd, reason = "Network path: diff skipped" };
+            long now = Now();
+            if (_diffCache.TryGetValue(cwd, out var c) && now - c.at < 4000) return c.result;
+            var r = DiffUncached(cwd);
+            _diffCache[cwd] = (now, r);
+            return r;
+        }
+
+        object DiffUncached(string cwd)
+        {
+            var inside = Git(cwd, "rev-parse", "--is-inside-work-tree");
+            if (inside.code == -2) return new { repo = false, cwd, reason = "git timed out" };
+            if (inside.code != 0 || inside.output.Trim() != "true") return new { repo = false, cwd, reason = "Not a git repository" };
+            var branch = Git(cwd, "rev-parse", "--abbrev-ref", "HEAD").output.Trim();
+            bool hasHead = Git(cwd, "rev-parse", "--verify", "--quiet", "HEAD").code == 0;
+            var baseArgs = FilterOverrides(cwd);
+            if (baseArgs == null) return new { repo = true, cwd, branch, reason = "Diff skipped: the filters in this repository's Git config cannot be turned off safely", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            // A submodule has a config of its own, with filters that are not in the list: never look at its files.
+            baseArgs.AddRange(new[] { "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short" });
+            var stat = Git(cwd, baseArgs.Concat(new[] { "--stat" }).Concat(hasHead ? new[] { "HEAD" } : new string[0]).ToArray());
+            var diff = Git(cwd, baseArgs.Concat(new[] { "-U1" }).Concat(hasHead ? new[] { "HEAD" } : new string[0]).ToArray());
+            if (diff.code > 0) return new { repo = true, cwd, branch, reason = "git diff failed (exit " + diff.code + ")", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            if (stat.code == -2 || diff.code == -2) return new { repo = true, cwd, branch, reason = "git diff timed out (large repository?)", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            var untrackedAll = Git(cwd, "ls-files", "--others", "--exclude-standard").output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
+            var redacted = Redact(diff.output);
+            var lines = redacted.Length == 0 ? new string[0] : redacted.TrimEnd('\n').Split('\n');
+            int total = lines.Length;
+            bool cut = diff.code == GitTruncated;
+            return new
+            {
+                repo = true, cwd, branch,
+                reason = cut ? "The diff is larger than 2 MB: only the start is shown" : hasHead ? null : "No commits yet: showing changes against the index",
+                stat = Redact(stat.output),
+                lines = lines.Take(400).ToList(),
+                truncated = total > 400 || cut, totalLines = total,
+                untracked = untrackedAll.Take(50).ToList(), untrackedTotal = untrackedAll.Length
+            };
+        }
+
+        /// <summary>
+        /// git diff against the worktree runs clean/process filters from repo config and .gitattributes, and the
+        /// other hardening flags do not stop that. Reading the config runs nothing, so list every filter driver
+        /// and blank its commands for this call (an empty command makes git skip the filter). Null when that is not
+        /// possible: git splits "-c name=value" at the first "=", so a name with "=" would keep its command. The same goes for a name that is not UTF-8.
+        /// </summary>
+        static List<string> FilterOverrides(string cwd)
+        {
+            var list = new List<string>();
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            // -z: each entry is "key\nvalue\0", so spaces in a name and line breaks in a value cannot hide a driver.
+            var cfg = Git(cwd, "config", "-z", "--get-regexp", @"^filter\..+\.(clean|smudge|process|required)$");
+            if (cfg.code != 0 && cfg.code != 1) return null; // 1 = no filters; anything else = the list is not complete
+            foreach (var item in cfg.output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var key = item.Split('\n', 2)[0];
+                int last = key.LastIndexOf('.');
+                if (!key.StartsWith("filter.") || last <= 7) continue;
+                // U+FFFD: the name has bytes that are not UTF-8, so it cannot be passed on as it is.
+                if (key.Contains('=') || key.Contains('\uFFFD')) return null;
+                names.Add(key.Substring(7, last - 7));
+            }
+            foreach (var n in names)
+                foreach (var kv in new[] { "clean=", "smudge=", "process=", "required=false" })
+                { list.Add("-c"); list.Add("filter." + n + "." + kv); }
+            return list;
+        }
+
+        static string _gitPath;
+
+        /// <summary>Full path of git.exe from PATH only (never the current directory).</summary>
+        static string GitPath()
+        {
+            if (!string.IsNullOrEmpty(_gitPath)) return _gitPath;
+            foreach (var raw in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                try
+                {
+                    var dir = raw.Trim().Trim('"');
+                    if (!Path.IsPathFullyQualified(dir) || dir.StartsWith(@"\\")) continue;
+                    var cand = Path.Combine(dir, OperatingSystem.IsWindows() ? "git.exe" : "git");
+                    if (File.Exists(cand)) return _gitPath = cand;
+                }
+                catch (Exception) { }
+            }
+            return ""; // not cached: git may be installed later
+        }
+
+        const int GitTimeoutMs = 4000;
+        const int GitMaxOutput = 2 * 1024 * 1024;
+
+        const int GitTruncated = -3;
+
+        /// <summary>Runs a read-only git command. code -2 = timeout, -1 = could not run, -3 = output cut at the cap.</summary>
+        static (int code, string output) Git(string cwd, params string[] args)
+        {
+            var git = GitPath();
+            if (git.Length == 0) return (-1, "");
+            try
+            {
+                var psi = new ProcessStartInfo(git)
+                {
+                    RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = cwd
+                };
+                // Repo-local config must not be able to run programs: no fsmonitor, no external diff, no textconv.
+                // No hooks, no remote transports (no lazy fetch in partial clones).
+                foreach (var a in new[] { "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+                                          "-c", "core.hooksPath=" + (OperatingSystem.IsWindows() ? "NUL" : "/dev/null"),
+                                          "-c", "protocol.allow=never", "--no-pager" }) psi.ArgumentList.Add(a);
+                foreach (var a in args) psi.ArgumentList.Add(a);
+                psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
+                psi.Environment["GIT_OPTIONAL_LOCKS"] = "0";
+                psi.Environment["GIT_NO_LAZY_FETCH"] = "1";
+                psi.Environment["GIT_ASKPASS"] = "";
+                psi.Environment["SSH_ASKPASS"] = "";
+                using var p = Process.Start(psi);
+                // Drain stderr without keeping it (unbounded otherwise; the pipe must not fill up and block git).
+                var errTask = Task.Run(() => { var eb = new char[4096]; try { while (p.StandardError.Read(eb, 0, eb.Length) > 0) { } } catch { } });
+                // Stream stdout with a cap: a huge diff must not fill memory.
+                var sb = new StringBuilder();
+                bool overflow = false;
+                var outTask = Task.Run(() =>
+                {
+                    var buf = new char[16384];
+                    int n;
+                    while ((n = p.StandardOutput.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        int take = Math.Min(n, GitMaxOutput - sb.Length);
+                        if (take > 0) sb.Append(buf, 0, take);
+                        if (sb.Length >= GitMaxOutput) { overflow = true; try { p.Kill(true); } catch { } break; }
+                    }
+                });
+                var sw = Stopwatch.StartNew();
+                if (!p.WaitForExit(GitTimeoutMs)) { try { p.Kill(true); } catch { } return (-2, ""); }
+                int left = Math.Max(100, GitTimeoutMs - (int)sw.ElapsedMilliseconds);
+                if (!outTask.Wait(left)) return (-2, ""); // a grandchild kept stdout open
+                return (overflow ? GitTruncated : p.ExitCode, sb.ToString());
+            }
+            catch (Exception) { return (-1, ""); }
+        }
+
+        // ---------- /api/projects and /api/report ----------
+
+        public object Projects(long from, long to)
+        {
+            var roots = S.RootMap();
+            var rows = S.StepList.Where(s => s.Ts >= from && s.Ts < to)
+                .GroupBy(s => Store.ProjectKey(S.ProjCwd(s.Sid, s.Cwd)))
+                .Select(g => new { project = S.ProjectLabel(S.ProjCwd(g.First().Sid, g.First().Cwd)), projectKey = g.Key, steps = g.Count(), raw = g.Sum(x => x.Raw), valueUsd = Math.Round(g.Sum(x => S.Value(x)), 4), sessions = g.Select(x => roots.TryGetValue(x.Sid, out var r) ? r : x.Sid).Distinct().Count(), last = g.Max(x => x.Ts) })
+                .OrderByDescending(x => x.valueUsd).ToList();
+            return new { from, to, projects = rows };
+        }
+
+        sealed class Period
+        {
+            public string Label;
+            public long From, To;
+            public long Raw, Cr, Cw, In, Out, Steps, AgentSteps, ActiveMs, Compactions, Prompts, ToolCalls, LinesAdd, LinesDel, ColdStarts;
+            public double Recache;
+            public double Weighted, WCr, WCw, WIn, WOut, Value, VCr, VCw, VIn, VOut, AgentValue;
+            public HashSet<string> Sids = new HashSet<string>();
+            public Dictionary<string, (long steps, long raw, double value)> Models = new Dictionary<string, (long, long, double)>();
+            public Dictionary<string, (long steps, long raw, double value, HashSet<string> sids)> Projects = new Dictionary<string, (long, long, double, HashSet<string>)>();
+            public SortedDictionary<string, double[]> Daily = new SortedDictionary<string, double[]>(StringComparer.Ordinal);
+            public Dictionary<string, int> Tools = new Dictionary<string, int>();
+        }
+
+        public object Report(long from, long to, long split, HashSet<string> projects, string scope)
+        {
+            long now = Now();
+            if (to <= 0 || to > now) to = now;
+            if (from <= 0 || from >= to) from = to - 7 * 24 * 3600_000L;
+            var periods = new List<Period>();
+            if (split > from && split < to)
+            {
+                periods.Add(new Period { Label = "Before", From = from, To = split });
+                periods.Add(new Period { Label = "After", From = split, To = to });
+            }
+            else periods.Add(new Period { Label = "Period", From = from, To = to });
+
+            // The filter accepts project keys (full path) or labels.
+            var projSet = projects == null ? null : new HashSet<string>(projects, StringComparer.OrdinalIgnoreCase);
+            bool ProjOk(string cwd) => projSet == null || projSet.Count == 0 || projSet.Contains(Store.ProjectKey(cwd)) || projSet.Contains(S.ProjectLabel(cwd));
+            var allProjects = new Dictionary<string, (string label, long steps, long raw, double value, HashSet<string> sids)>();
+            var allTools = new Dictionary<string, int[]>();
+            bool ScopeOk(bool agent) => scope == "main" ? !agent : scope == "sub" ? agent : true;
+            Period Find(long ts) => periods.FirstOrDefault(p => ts >= p.From && ts < p.To);
+
+            long gapMs = Math.Max(1, C.ActiveGapMinutes) * 60_000L;
+            var lastTsBySidPeriod = new Dictionary<(string, int), long>();
+            var sidsAny = new HashSet<string>();
+            var unknownModels = new HashSet<string>();
+            // Forks and continued chats count as one session with their main session.
+            var roots = S.RootMap();
+
+            foreach (var s in S.StepList)
+            {
+                if (s.Ts < from || s.Ts >= to || !ProjOk(S.ProjCwd(s.Sid, s.Cwd)) || !ScopeOk(s.Agent)) continue;
+                var p = Find(s.Ts);
+                if (p == null) continue;
+                int pi = periods.IndexOf(p);
+                var vp = S.ValueParts(s);
+                double v = vp.Sum();
+                S.Pricing.Get(s.Model, out var known);
+                if (!known) unknownModels.Add(s.Model);
+
+                p.Raw += s.Raw; p.Cr += s.Cr; p.Cw += s.Cw; p.In += s.In; p.Out += s.Out; p.Steps++;
+                p.WCr += s.Cr * 0.1; p.WCw += s.Cw5 * 1.25 + s.Cw1h * 2.0; p.WIn += s.In; p.WOut += s.Out * 5.0;
+                p.Weighted += Store.Weighted(s);
+                p.VCr += vp[0]; p.VCw += vp[1]; p.VIn += vp[2]; p.VOut += vp[3]; p.Value += v;
+                if (s.Agent) { p.AgentSteps++; p.AgentValue += v; }
+                var root = roots.TryGetValue(s.Sid, out var rr) ? rr : s.Sid;
+                p.Sids.Add(root); sidsAny.Add(root);
+
+                var mk = string.IsNullOrEmpty(s.Model) ? "(unknown)" : s.Model;
+                p.Models.TryGetValue(mk, out var mv); p.Models[mk] = (mv.steps + 1, mv.raw + s.Raw, mv.value + v);
+
+                var pcwd = S.ProjCwd(s.Sid, s.Cwd);
+                var pk = Store.ProjectKey(pcwd);
+                if (!p.Projects.TryGetValue(pk, out var pv)) pv = (0, 0, 0, new HashSet<string>());
+                pv.sids.Add(root);
+                p.Projects[pk] = (pv.steps + 1, pv.raw + s.Raw, pv.value + v, pv.sids);
+                if (!allProjects.TryGetValue(pk, out var ap)) ap = (S.ProjectLabel(pcwd), 0, 0, 0, new HashSet<string>());
+                ap.sids.Add(root);
+                allProjects[pk] = (ap.label, ap.steps + 1, ap.raw + s.Raw, ap.value + v, ap.sids);
+
+                var day = DateTimeOffset.FromUnixTimeMilliseconds(s.Ts).ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                if (!p.Daily.TryGetValue(day, out var d)) { d = new double[9]; p.Daily[day] = d; }
+                d[0] += vp[0]; d[1] += vp[1]; d[2] += vp[2]; d[3] += vp[3]; d[4] += s.Raw;
+                d[5] += s.Cr; d[6] += s.Cw; d[7] += s.In; d[8] += s.Out;
+
+                var key = (s.Sid, pi);
+                if (lastTsBySidPeriod.TryGetValue(key, out var last) && s.Ts - last <= gapMs) p.ActiveMs += s.Ts - last;
+                lastTsBySidPeriod[key] = s.Ts;
+            }
+
+            // Cold starts: a main-thread step after the cache TTL ran out that wrote cache again (see CacheState).
+            foreach (var kv in MainStepsBySid(s => s.Ts >= from && s.Ts < to && ProjOk(S.ProjCwd(s.Sid, s.Cwd))))
+            {
+                if (scope == "sub") break;
+                long ttl = Ttl5m; Step prev = null;
+                foreach (var s in kv.Value)
+                {
+                    if (prev != null && s.Ts - prev.Ts > ttl && s.Cw > 0) { var cp = Find(s.Ts); if (cp != null) { cp.ColdStarts++; cp.Recache += S.ValueParts(s)[1]; } }
+                    if (s.Cw1h > 0) ttl = Ttl1h; else if (s.Cw5 > 0) ttl = Ttl5m;
+                    prev = s;
+                }
+            }
+
+            foreach (var e in S.EventList)
+            {
+                if (e.Ts < from || e.Ts >= to || !ScopeOk(e.Agent)) continue;
+                S.Sessions.TryGetValue(e.Sid, out var m);
+                if (!ProjOk(S.ProjCwd(e.Sid, m?.Cwd))) continue;
+                var p = Find(e.Ts);
+                if (p == null) continue;
+                switch (e.K)
+                {
+                    case 'p': p.Prompts++; break;
+                    case 't':
+                        p.ToolCalls++;
+                        var tn = e.File ?? "tool";
+                        p.Tools.TryGetValue(tn, out var tc); p.Tools[tn] = tc + 1;
+                        if (!allTools.TryGetValue(tn, out var at)) { at = new int[periods.Count]; allTools[tn] = at; }
+                        at[periods.IndexOf(p)]++;
+                        break;
+                    case 'c': p.Compactions++; break;
+                    case 'e': p.LinesAdd += e.Add; p.LinesDel += e.Del; break;
+                }
+            }
+
+            object Out(Period p)
+            {
+                double calH = Math.Max(1e-9, (p.To - p.From) / 3600_000.0);
+                double actH = p.ActiveMs / 3600_000.0;
+                return new
+                {
+                    label = p.Label, from = p.From, to = p.To, calendarHours = Math.Round(calH, 2), activeHours = Math.Round(actH, 2),
+                    raw = p.Raw, cacheRead = p.Cr, cacheWrite = p.Cw, uncachedInput = p.In, output = p.Out,
+                    weighted = Math.Round(p.Weighted), wCacheRead = Math.Round(p.WCr), wCacheWrite = Math.Round(p.WCw), wUncachedInput = Math.Round(p.WIn), wOutput = Math.Round(p.WOut),
+                    valueUsd = Math.Round(p.Value, 4), vCacheRead = Math.Round(p.VCr, 4), vCacheWrite = Math.Round(p.VCw, 4), vUncachedInput = Math.Round(p.VIn, 4), vOutput = Math.Round(p.VOut, 4),
+                    sessions = p.Sids.Count, steps = p.Steps, agentSteps = p.AgentSteps, agentValueUsd = Math.Round(p.AgentValue, 4),
+                    compactions = p.Compactions, prompts = p.Prompts, toolCalls = p.ToolCalls, linesAdded = p.LinesAdd, linesRemoved = p.LinesDel,
+                    // Rates are null (not 0) when their denominator is 0.
+                    rawPerStep = p.Steps > 0 ? Math.Round((double)p.Raw / p.Steps) : (double?)null,
+                    rawPerActiveHour = actH > 0 ? Math.Round(p.Raw / actH) : (double?)null,
+                    weightedPerActiveHour = actH > 0 ? Math.Round(p.Weighted / actH) : (double?)null,
+                    weightedPerCalendarHour = Math.Round(p.Weighted / calH),
+                    valuePerActiveHour = actH > 0 ? Math.Round(p.Value / actH, 4) : (double?)null,
+                    valuePerCalendarHour = Math.Round(p.Value / calH, 4),
+                    valuePerPrompt = p.Prompts > 0 ? Math.Round(p.Value / p.Prompts, 4) : (double?)null,
+                    cacheHitRate = p.Cr + p.Cw + p.In > 0 ? Math.Round((double)p.Cr / (p.Cr + p.Cw + p.In), 4) : (double?)null,
+                    coldStarts = p.ColdStarts, recacheUsd = Math.Round(p.Recache, 4),
+                    models = p.Models.OrderByDescending(x => x.Value.value).Select(x => new { model = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4) }).ToList(),
+                    projects = p.Projects.OrderByDescending(x => x.Value.value).Select(x => new { project = allProjects.TryGetValue(x.Key, out var ap2) ? ap2.label : x.Key, projectKey = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4), sessions = x.Value.sids.Count }).ToList(),
+                    daily = p.Daily.Select(x => new { day = x.Key, vCacheRead = Math.Round(x.Value[0], 4), vCacheWrite = Math.Round(x.Value[1], 4), vUncachedInput = Math.Round(x.Value[2], 4), vOutput = Math.Round(x.Value[3], 4), raw = (long)x.Value[4], cacheRead = (long)x.Value[5], cacheWrite = (long)x.Value[6], uncachedInput = (long)x.Value[7], output = (long)x.Value[8] }).ToList(),
+                    tools = p.Tools.OrderByDescending(x => x.Value).Take(15).Select(x => new { tool = x.Key, calls = x.Value }).ToList()
+                };
+            }
+
+            return new
+            {
+                generatedAt = now, from, to, split = periods.Count > 1 ? split : 0, scope = scope ?? "all",
+                projectsFilter = projects?.ToList() ?? new List<string>(),
+                sessionsTotal = sidsAny.Count,
+                // Whole-range rollups, so the UI does not have to merge per-period top lists.
+                projectsAll = allProjects.OrderByDescending(x => x.Value.value).Select(x => new { project = x.Value.label, projectKey = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4), sessions = x.Value.sids.Count }).ToList(),
+                toolsAll = allTools.OrderByDescending(x => x.Value.Sum()).Take(40).Select(x => new { tool = x.Key, calls = x.Value.Sum(), perPeriod = x.Value }).ToList(),
+                unknownModels = unknownModels.ToList(),
+                pricingNote = "Value is an estimate at API list prices from pricing.json, not what a subscription costs.",
+                weightNote = "Weighted units use list-price ratios: uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.",
+                periods = periods.Select(Out).ToList(),
+                sessionsAll = SessionRollup(from, to, periods.Select(p => (p.From, p.To)).ToList(), s => ProjOk(S.ProjCwd(s.Sid, s.Cwd)) && ScopeOk(s.Agent))
+            };
+        }
+
+        // ---------- prompt cache ----------
+
+        public const long Ttl5m = 5 * 60_000L, Ttl1h = 3600_000L;
+
+        /// <summary>Estimated prompt-cache state of one session from its main-thread steps (ordered by time).</summary>
+        public sealed class CacheInfo
+        {
+            public string State = "none";         // hot | cooling | cold | none
+            public long TtlMs, LastRequestTs, ExpiresAt, RemainingMs, Context;
+            public string Model;
+            public double WarmNextUsd, ColdNextUsd, RecacheUsd;
+            public int ColdStarts;
+            public object ToJson() => new
+            {
+                state = State, ttlMs = TtlMs, lastRequestTs = LastRequestTs, expiresAt = ExpiresAt, remainingMs = Math.Max(0, RemainingMs),
+                context = Context, model = Model, warmNextUsd = Math.Round(WarmNextUsd, 4), coldNextUsd = Math.Round(ColdNextUsd, 4),
+                coldStarts = ColdStarts, recacheUsd = Math.Round(RecacheUsd, 4)
+            };
+        }
+
+        /// <summary>
+        /// The cache lives TTL after the last request, and every request resets it. TTL is 1 h after a step that wrote
+        /// 1-hour entries, 5 min after one that wrote 5-minute entries, otherwise unchanged. A cold start is a step that
+        /// came after the TTL ran out and wrote cache again; its cache-write value is the re-cache cost.
+        /// </summary>
+        public CacheInfo CacheState(IReadOnlyList<Step> main, long now)
+        {
+            var ci = new CacheInfo();
+            if (main == null || main.Count == 0) return ci;
+            long ttl = Ttl5m;
+            Step prev = null;
+            foreach (var s in main)
+            {
+                if (prev != null && s.Ts - prev.Ts > ttl && s.Cw > 0) { ci.ColdStarts++; ci.RecacheUsd += S.ValueParts(s)[1]; }
+                if (s.Cw1h > 0) ttl = Ttl1h; else if (s.Cw5 > 0) ttl = Ttl5m;
+                prev = s;
+            }
+            var last = main[main.Count - 1];
+            ci.TtlMs = ttl;
+            ci.LastRequestTs = last.Ts;
+            ci.ExpiresAt = last.Ts + ttl;
+            ci.RemainingMs = ci.ExpiresAt - now;
+            long coolMs = ttl == Ttl1h ? 600_000L : 120_000L;
+            ci.State = ci.RemainingMs <= 0 ? "cold" : ci.RemainingMs <= coolMs ? "cooling" : "hot";
+            ci.Context = last.Context;
+            ci.Model = last.Model;
+            var p = S.Pricing.Get(last.Model, out _);
+            ci.WarmNextUsd = ci.Context * p.Cr / 1e6;
+            ci.ColdNextUsd = ci.Context * (ttl == Ttl1h ? p.Cw1h : p.Cw5) / 1e6;
+            return ci;
+        }
+
+        Dictionary<string, List<Step>> MainStepsBySid(Func<Step, bool> keep = null)
+        {
+            var d = new Dictionary<string, List<Step>>();
+            foreach (var s in S.StepList)
+            {
+                if (s.Agent || (keep != null && !keep(s))) continue;
+                if (!d.TryGetValue(s.Sid, out var l)) { l = new List<Step>(); d[s.Sid] = l; }
+                l.Add(s);
+            }
+            return d;
+        }
+
+        /// <summary>The session this one came from, and the forks and continued chats that came from it.</summary>
+        object Links(string sid)
+        {
+            string Name(string id) => S.Sessions.TryGetValue(id, out var m) ? m.Name ?? Store.ProjectName(m.Cwd) : null;
+            var p = S.ParentOf(sid);
+            var children = new List<object>();
+            foreach (var other in S.Sessions.Keys)
+            {
+                if (other == sid) continue;
+                var cp = S.ParentOf(other);
+                if (cp.Item1 != sid) continue;
+                double v = 0; foreach (var s in S.StepList) if (s.Sid == other) v += S.Value(s);
+                children.Add(new { sid = other, name = Name(other), kind = cp.Item2, valueUsd = Math.Round(v, 4) });
+            }
+            return new { parent = p.Item1 == null ? null : new { sid = p.Item1, name = Name(p.Item1), kind = p.Item2 }, children };
+        }
+
+        // ---------- /api/session ----------
+
+        static object TokenSplit(long cr, long cw5, long cw1h, long inp, long outp) =>
+            new { cacheRead = cr, cacheWrite5m = cw5, cacheWrite1h = cw1h, input = inp, output = outp };
+
+        /// <summary>Everything about one session: token and value split, cache, models, context growth, tools. Null if unknown.</summary>
+        public object Session(string sid)
+        {
+            if (string.IsNullOrEmpty(sid)) return null;
+            long now = Now();
+            var steps = S.StepList.Where(s => s.Sid == sid).ToList();
+            S.Sessions.TryGetValue(sid, out var m);
+            if (steps.Count == 0 && m == null) return null;
+            var live = ReadLiveSessions().Where(l => l.Sid == sid).OrderByDescending(l => l.UpdatedAt).FirstOrDefault();
+
+            long cr = 0, cw5 = 0, cw1h = 0, inp = 0, outp = 0, raw = 0, last5 = 0;
+            double vCr = 0, vCw5 = 0, vCw1h = 0, vIn = 0, vOut = 0, weighted = 0;
+            long mainSteps = 0, subSteps = 0, mainRaw = 0, subRaw = 0; double mainV = 0, subV = 0;
+            var models = new Dictionary<string, (long steps, long raw, double value)>();
+            long gapMs = Math.Max(1, C.ActiveGapMinutes) * 60_000L, activeMs = 0, prevTs = 0;
+            foreach (var s in steps)
+            {
+                var p = S.Pricing.Get(s.Model, out _);
+                double mult = s.Fast ? p.FastMult : 1;
+                cr += s.Cr; cw5 += s.Cw5; cw1h += s.Cw1h; inp += s.In; outp += s.Out; raw += s.Raw;
+                vCr += s.Cr * p.Cr * mult / 1e6; vCw5 += s.Cw5 * p.Cw5 * mult / 1e6; vCw1h += s.Cw1h * p.Cw1h * mult / 1e6;
+                vIn += s.In * p.In * mult / 1e6; vOut += s.Out * p.Out * mult / 1e6;
+                weighted += Store.Weighted(s);
+                double v = S.Value(s);
+                if (s.Agent) { subSteps++; subRaw += s.Raw; subV += v; } else { mainSteps++; mainRaw += s.Raw; mainV += v; }
+                var mk = string.IsNullOrEmpty(s.Model) ? "(unknown)" : s.Model;
+                models.TryGetValue(mk, out var mv); models[mk] = (mv.steps + 1, mv.raw + s.Raw, mv.value + v);
+                if (prevTs > 0 && s.Ts - prevTs <= gapMs) activeMs += s.Ts - prevTs;
+                prevTs = s.Ts;
+                if (s.Ts >= now - 5 * 60_000L) last5 += s.Out;
+            }
+            double value = vCr + vCw5 + vCw1h + vIn + vOut;
+
+            var main = steps.Where(s => !s.Agent).ToList();
+            var cache = CacheState(main, now);
+            // Context per main step, thinned to at most 300 points (keep the last one).
+            int stride = Math.Max(1, (int)Math.Ceiling(main.Count / 300.0));
+            var series = main.Where((s, i) => i % stride == 0 || i == main.Count - 1).Select(s => new[] { s.Ts, s.Context }).ToList();
+
+            var evs = S.EventList.Where(e => e.Sid == sid).ToList();
+            var tools = evs.Where(e => e.K == 't').GroupBy(e => e.File ?? "tool").Select(g => new { tool = g.Key, calls = g.Count() })
+                .OrderByDescending(x => x.calls).Take(10).ToList();
+            int prompts = evs.Count(e => e.K == 'p');
+            var edits = evs.Where(e => e.K == 'e').ToList();
+            long first = steps.Count > 0 ? steps[0].Ts : (m?.First ?? 0);
+            long lastTs = steps.Count > 0 ? steps[steps.Count - 1].Ts : (m?.Last ?? 0);
+            long denom = cr + cw5 + cw1h + inp;
+            var cwd = live?.Cwd ?? m?.Cwd;
+
+            return new
+            {
+                sid, root = S.RootOf(sid), live = live != null, pid = live?.Pid ?? 0, links = Links(sid),
+                name = live?.Name ?? m?.Name ?? Store.ProjectName(cwd),
+                cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,
+                status = live?.Status ?? "ended", group = live != null ? StatusGroup(live.Status) : "ended",
+                startedAt = live?.StartedAt > 0 ? live.StartedAt : first, firstStep = first, lastActivity = Math.Max(lastTs, live?.UpdatedAt ?? 0),
+                activeMs, steps = steps.Count, raw, weighted = Math.Round(weighted), valueUsd = Math.Round(value, 4),
+                tokens = TokenSplit(cr, cw5, cw1h, inp, outp),
+                value = new { cacheRead = Math.Round(vCr, 4), cacheWrite5m = Math.Round(vCw5, 4), cacheWrite1h = Math.Round(vCw1h, 4), input = Math.Round(vIn, 4), output = Math.Round(vOut, 4) },
+                cacheHitRate = denom > 0 ? Math.Round((double)cr / denom, 4) : (double?)null,
+                prompts, valuePerPrompt = prompts > 0 ? Math.Round(value / prompts, 4) : (double?)null,
+                toolCalls = evs.Count(e => e.K == 't'),
+                linesAdded = edits.Sum(e => e.Add), linesRemoved = edits.Sum(e => e.Del),
+                filesEdited = edits.Select(e => e.File).Where(f => f != null).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
+                compactions = evs.Where(e => e.K == 'c').Select(e => e.Ts).ToList(),
+                outPerMin = Math.Round(last5 / 5.0),
+                main = new { steps = mainSteps, raw = mainRaw, valueUsd = Math.Round(mainV, 4) },
+                sub = new { steps = subSteps, raw = subRaw, valueUsd = Math.Round(subV, 4) },
+                models = models.OrderByDescending(x => x.Value.value).Select(x => new { model = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4) }).ToList(),
+                tools,
+                contextSeries = series,
+                cache = cache.ToJson()
+            };
+        }
+
+        // ---------- per-session rollup for the report ----------
+
+        object SessionRollup(long from, long to, List<(long from, long to)> periods, Func<Step, bool> keep)
+        {
+            // One row per chain: a fork or continued chat rolls up under its main session.
+            var roots = S.RootMap();
+            string Root(string sid) => roots.TryGetValue(sid, out var r) ? r : sid;
+            var parts = new Dictionary<string, HashSet<string>>();
+            var bySid = new Dictionary<string, (long steps, long raw, double value, long cr, long denom, double[] per, long first, long last)>();
+            foreach (var s in S.StepList)
+            {
+                if (s.Ts < from || s.Ts >= to || !keep(s)) continue;
+                var root = Root(s.Sid);
+                if (!parts.TryGetValue(root, out var ps)) { ps = new HashSet<string>(); parts[root] = ps; }
+                ps.Add(s.Sid);
+                bySid.TryGetValue(root, out var a);
+                if (a.per == null) { a.per = new double[periods.Count]; a.first = s.Ts; }
+                double v = S.Value(s);
+                a.steps++; a.raw += s.Raw; a.value += v; a.cr += s.Cr; a.denom += s.Cr + s.Cw + s.In; a.last = s.Ts;
+                for (int i = 0; i < periods.Count; i++) if (s.Ts >= periods[i].from && s.Ts < periods[i].to) { a.per[i] += v; break; }
+                bySid[root] = a;
+            }
+            var prompts = S.EventList.Where(e => e.K == 'p' && e.Ts >= from && e.Ts < to).GroupBy(e => Root(e.Sid)).ToDictionary(g => g.Key, g => g.Count());
+            var mainBySid = MainStepsBySid(s => s.Ts >= from && s.Ts < to);
+            long now = Now();
+            // Cold starts per transcript (each has its own cache), summed per chain.
+            var cold = new Dictionary<string, (int n, double usd)>();
+            foreach (var kv in mainBySid)
+            {
+                var ci0 = CacheState(kv.Value, now);
+                var root = Root(kv.Key);
+                cold.TryGetValue(root, out var c0); cold[root] = (c0.n + ci0.ColdStarts, c0.usd + ci0.RecacheUsd);
+            }
+            return bySid.OrderByDescending(x => x.Value.value).Take(50).Select(x =>
+            {
+                S.Sessions.TryGetValue(x.Key, out var m);
+                cold.TryGetValue(x.Key, out var ci);
+                var a = x.Value;
+                return (object)new
+                {
+                    sid = x.Key, name = m?.Name ?? Store.ProjectName(m?.Cwd), project = S.ProjectLabel(S.ProjCwd(x.Key, m?.Cwd)),
+                    first = a.first, last = a.last, steps = a.steps, raw = a.raw, valueUsd = Math.Round(a.value, 4),
+                    cacheHitRate = a.denom > 0 ? Math.Round((double)a.cr / a.denom, 4) : (double?)null,
+                    prompts = prompts.TryGetValue(x.Key, out var pc) ? pc : 0,
+                    coldStarts = ci.n, recacheUsd = Math.Round(ci.usd, 4),
+                    perPeriod = a.per.Select(v => Math.Round(v, 4)).ToArray(),
+                    parts = parts.TryGetValue(x.Key, out var pp) ? pp.Count : 1
+                };
+            }).ToList();
+        }
+    }
+}

@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Coding Buddy Dashboard</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body class="view-live">
+<header class="topbar">
+  <div class="brand">
+    <img src="/favicon.svg" alt="" class="brand-mark" width="18" height="18">
+    <span class="brand-name">Coding Buddy</span>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="View">
+    <button type="button" class="tab" role="tab" data-view="live" id="tab-live">Live</button>
+    <button type="button" class="tab" role="tab" data-view="report" id="tab-report">Report</button>
+  </nav>
+  <div class="live-only topbar-live">
+    <div class="gauge" id="gauge-five" aria-live="off">
+      <div class="g-top"><span class="g-label">5-hour</span><span class="skel w3"></span></div>
+      <div class="g-bar"><span class="skel full"></span></div>
+      <div class="g-foot"><span class="skel w5"></span></div>
+    </div>
+    <div class="gauge" id="gauge-week" aria-live="off">
+      <div class="g-top"><span class="g-label">Weekly</span><span class="skel w3"></span></div>
+      <div class="g-bar"><span class="skel full"></span></div>
+      <div class="g-foot"><span class="skel w5"></span></div>
+    </div>
+    <div class="gauge-models" id="gauge-models"></div>
+    <div class="plan-reset" id="plan-reset" hidden>
+      <div class="g-foot g-alert" id="plan-drop" hidden>
+        <span id="plan-drop-text"></span>
+        <button type="button" class="text-btn" id="plan-reset-btn">Record reset…</button>
+        <button type="button" class="text-btn" id="plan-drop-dismiss">Not a reset</button>
+      </div>
+      <span class="g-foot" id="plan-reset-list"></span>
+    </div>
+    <div class="cache-top" id="cache-top">
+      <div class="g-top"><span class="g-label">Prompt cache</span></div>
+      <div class="ct-counts" id="ct-counts"><span class="skel w6"></span></div>
+      <div class="g-foot" id="ct-next"></div>
+    </div>
+  </div>
+  <span class="status" id="status" role="status">Connecting…</span>
+</header>
+<div class="auth-banner" id="auth" role="alert" hidden><strong>Not signed in.</strong> Run <code>tools\Open-Dashboard.ps1</code> in the dashboard folder.</div>
+
+<main id="view-live" class="view live-view">
+  <section class="region sessions-panel" aria-labelledby="h-sessions">
+    <div class="region-head"><h2 id="h-sessions">Sessions</h2><span class="meta" id="sessions-meta"></span></div>
+    <div class="sessions-scroll">
+      <div id="sessions-live" class="session-list">
+        <div class="s-skel"><span class="skel w8"></span><span class="skel w12"></span><span class="skel full thin"></span></div>
+        <div class="s-skel"><span class="skel w8"></span><span class="skel w12"></span><span class="skel full thin"></span></div>
+      </div>
+      <h3 class="subhead" id="recent-head" hidden>Ended in the last 7 days</h3>
+      <div id="sessions-recent" class="session-list recent"></div>
+      <details id="excluded" class="excluded" hidden>
+        <summary class="subhead" title="Sessions listed in the excludedSessionsPath file. They are not in the plan gauges, but in all other totals and reports."><span id="excluded-head"></span></summary>
+        <div id="sessions-excluded" class="session-list recent"></div>
+      </details>
+    </div>
+  </section>
+
+  <div class="right-col">
+    <section class="region diff-panel" aria-labelledby="h-diff">
+      <div class="region-head">
+        <h2 id="h-diff">Changes</h2>
+        <span class="meta diff-meta" id="diff-meta"></span>
+        <button type="button" class="text-btn" id="diff-follow" hidden title="Stop showing the session you picked and show the active session again">Follow active</button>
+      </div>
+      <div class="diff-body" id="diff-body" tabindex="0" aria-label="Git diff"><div class="reason">Waiting for a session…</div></div>
+    </section>
+
+    <div class="split split-row" id="split-row" role="separator" aria-orientation="horizontal" aria-label="Resize Changes and Activity" tabindex="0" title="Drag to resize, double-click to reset"></div>
+
+    <section class="region feed-panel" aria-labelledby="h-feed">
+      <div class="region-head"><h2 id="h-feed">Activity</h2><span class="meta" id="feed-meta"></span></div>
+      <div class="feed" id="feed" tabindex="0" aria-label="Activity feed"></div>
+      <button type="button" class="feed-jump" id="feed-jump" hidden>Jump to newest</button>
+    </section>
+  </div>
+  <div class="split split-col" id="split-col" role="separator" aria-orientation="vertical" aria-label="Resize Sessions and the right column" tabindex="0" title="Drag to resize, double-click to reset"></div>
+
+  <aside class="detail" id="detail" hidden aria-labelledby="d-name" tabindex="-1"></aside>
+
+  <div class="split split-bottom" id="split-bottom" role="separator" aria-orientation="horizontal" aria-label="Resize the bottom row" tabindex="0" title="Drag to resize, double-click to reset"></div>
+  <section class="bottom-row">
+    <div class="region heat-panel">
+      <div class="region-head"><h2>Output rate</h2><span class="meta">tokens per minute</span></div>
+      <div class="heat-top">
+        <span class="heat-num" id="heat-num"><span class="skel w4"></span></span>
+        <span class="heat-label" id="heat-label"></span>
+      </div>
+      <div class="heat-scale" id="heat-scale"><i class="z0"></i><i class="z1"></i><i class="z2"></i><i class="z3"></i><b class="heat-marker" id="heat-marker"></b></div>
+      <div class="heat-stats"><span id="heat-peak"></span><span id="heat-cr"></span></div>
+      <div id="heat-spark" class="spark"></div>
+    </div>
+    <div class="region files-panel">
+      <div class="region-head"><h2>Files edited today</h2><span class="meta" id="files-meta"></span></div>
+      <div class="files" id="files"><span class="skel w12"></span></div>
+    </div>
+    <div class="region today-panel">
+      <div class="region-head"><h2>Today</h2></div>
+      <dl class="kv" id="today">
+        <dt>Value</dt><dd><span class="skel w4"></span></dd>
+        <dt>Steps</dt><dd><span class="skel w3"></span></dd>
+        <dt>Prompts</dt><dd><span class="skel w3"></span></dd>
+      </dl>
+    </div>
+    <div class="region cache-panel">
+      <div class="region-head"><h2>Prompt cache</h2><span class="meta" id="cache-meta"></span></div>
+      <div class="cache-list" id="cache-list"><span class="skel w12"></span></div>
+    </div>
+  </section>
+</main>
+
+<main id="view-report" class="view report-view" hidden>
+  <section class="report-controls">
+    <div class="presets" id="presets" role="group" aria-label="Range">
+      <button type="button" class="seg" data-preset="7d">Last 7 days</button>
+      <button type="button" class="seg" data-preset="wow">This week vs last week</button>
+      <button type="button" class="seg" data-preset="30d">Last 30 days</button>
+      <button type="button" class="seg" data-preset="custom">Custom</button>
+    </div>
+    <div class="custom-range" id="custom-range">
+      <label>From <input type="datetime-local" id="r-from"></label>
+      <label>To <input type="datetime-local" id="r-to"></label>
+      <label>Split at <input type="datetime-local" id="r-split"></label>
+    </div>
+    <div class="ctl-row">
+      <div class="dropdown" id="proj-dd">
+        <button type="button" class="dd-btn" id="proj-btn" aria-haspopup="true">All projects</button>
+        <div class="dd-menu" id="proj-menu" hidden></div>
+      </div>
+      <label>Scope
+        <select id="r-scope">
+          <option value="all">All</option>
+          <option value="main">Main threads</option>
+          <option value="sub">Subagents</option>
+        </select>
+      </label>
+      <button type="button" class="btn primary" id="r-run">Run</button>
+      <button type="button" class="btn" id="r-export">Export HTML</button>
+      <button type="button" class="btn" id="r-print">Print</button>
+      <span class="meta" id="r-status"></span>
+    </div>
+  </section>
+  <article class="report" id="report">
+    <p class="empty-note">Choose a range and press Run.</p>
+  </article>
+</main>
+</body>
+</html>
