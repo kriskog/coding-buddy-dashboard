@@ -15,6 +15,8 @@
     - Firewall: a Windows Firewall rule that blocks the dashboard's port for other computers (administrator rights).
     - PlanReading: a scheduled task that reads your plan percentages once an hour with Claude Code's /usage command.
       It sends no prompt to a model and uses no plan quota.
+    - Https: a certificate for the name localhost, bound to the dashboard's port, so no other account on this computer
+      can pose as the dashboard (administrator rights, once).
 .PARAMETER StartAtLogon
     Registers the logon task and starts the dashboard.
 .PARAMETER StatusLine
@@ -40,6 +42,11 @@
 .PARAMETER Firewall
     Adds a Windows Firewall rule that closes the dashboard's port to other computers. Needs administrator rights: it
     asks for them, or prints the command when it cannot ask.
+.PARAMETER Https
+    Serves the dashboard on https://localhost:<port>/ only. Makes a certificate for the name localhost in the computer's
+    certificate store and trusted roots, binds it to the port, and reserves the address for your account. Needs
+    administrator rights once: it asks for them, or prints the command when it cannot ask. The access token is
+    replaced, so sign in again with tools\Open-Dashboard.ps1. -Uninstall removes it all.
 .EXAMPLE
     pwsh -File .\Setup.ps1
 .EXAMPLE
@@ -58,6 +65,7 @@ param(
     [switch]$Check,
     [switch]$Uninstall,
     [switch]$Firewall,
+    [switch]$Https,
     [string]$TaskName
 )
 $ErrorActionPreference = 'Stop'
@@ -67,6 +75,7 @@ $planScript = Join-Path $root 'tools\Update-PlanReading.ps1'
 $statusScript = Join-Path $root 'tools\statusline.ps1'
 . (Join-Path $root 'tools\Instance.ps1')
 . (Join-Path $root 'tools\Folder-Access.ps1')
+. (Join-Path $root 'tools\Https.ps1')
 $planTaskName = if ($TaskName) { "$TaskName - plan reading" } else { Get-DashboardTaskName $planScript ' - plan reading' }
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $startScript }
 $ruleName = 'Coding Buddy Dashboard - block inbound'
@@ -88,7 +97,13 @@ foreach ($name in 'config.json', 'config.local.json') {
 }
 $savedPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
 $activePort = $savedPort   # -Port replaces it, in the setup part only
-$url = "http://localhost:$activePort/"
+# HTTPS (-Https): on only with true, and with the thumbprint of the certificate that setup made.
+$httpsOn = $cfg.https -eq $true
+$savedThumb = if ("$($cfg.httpsThumbprint)" -match '\A[0-9A-Fa-f]{40}\z') { "$($cfg.httpsThumbprint)".ToUpperInvariant() } else { '' }
+$mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$localPath = Join-Path $root 'config.local.json'
+function Get-Url { "$(if ($httpsOn) { 'https' } else { 'http' })://localhost:$activePort/" }
+$url = Get-Url
 $dataDir = if ($cfg.dataDir) { [IO.Path]::GetFullPath($cfg.dataDir, $root) } else { Join-Path $root 'data' }
 # The same order as Start-Dashboard.ps1.
 $claudeDir = if ($cfg.claudeDir) { $cfg.claudeDir } elseif ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
@@ -222,6 +237,22 @@ function Get-FirewallState {
     catch { 'unknown' }
 }
 
+function Test-Admin { [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+# Runs a command text of tools\Https.ps1 as administrator: here when this process has the rights, else in one elevated
+# PowerShell that Windows asks the user for. The text goes inline, so the elevated part runs no file of this folder.
+# When it cannot ask, it does nothing. The caller checks the result itself.
+function Invoke-Elevated([string]$Text) {
+    if (Test-Admin) { try { & ([scriptblock]::Create($Text)) | Out-Null } catch { Write-Warning $_.Exception.Message }; return }
+    if ([Console]::IsInputRedirected) { return }
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Text))
+    try { Start-Process (Join-Path $PSHOME 'pwsh.exe') -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded }
+    catch { Write-Warning "No administrator rights: $($_.Exception.Message)" }
+}
+function Write-ElevatedCommand([string]$Text) {
+    Write-Host 'Run this in a PowerShell window that you opened as administrator (all lines):'
+    Write-Host ''; Write-Host $Text; Write-Host ''
+}
+
 # ---------- check ----------
 
 if ($Check) {
@@ -284,6 +315,12 @@ if ($Check) {
         'none' { Write-State 'OPTION' "No firewall rule closes port $activePort to other computers (-Firewall). Windows blocks most of this already; README, Close the port to the network" }
         'port' { Write-State 'OPTION' "The firewall rule '$ruleName' does not block port ${activePort}: it is for another port, or turned off (-Firewall corrects it)" }
     }
+    if ($httpsOn) {
+        $httpsState = Get-HttpsState $activePort $savedThumb
+        $line = Get-HttpsCheckLine $httpsState.State $activePort $httpsState.NotAfter
+        Write-State $line.Level $line.Text
+    }
+    else { Write-State 'OPTION' 'The dashboard uses plain HTTP: while it does not run, another account on this computer can pose as it (-Https; README, HTTPS)' }
     $reading = Join-Path $dataDir 'ratelimits.json'
     if (Test-Path -LiteralPath $reading) { Write-State 'OK' "Last plan reading: $((Get-Item -LiteralPath $reading).LastWriteTime.ToString('yyyy-MM-dd HH:mm'))" }
     else { Write-State 'OPTION' 'No plan reading yet: it comes with the first run of the plan reading task, or with the first reply in a terminal session of Claude Code' }
@@ -308,6 +345,24 @@ if ($Uninstall) {
         Write-Host 'Removed the status line entry.'
     }
     if (Test-InstanceRunning $dataDir) { Write-Warning 'A dashboard that was started by hand still runs. Press Ctrl+C in its window.' }
+    if ($httpsOn -or $savedThumb) {
+        try {
+            $command = Get-HttpsElevatedCommand -Port $savedPort -Sid $mySid -OldThumbprint $savedThumb -Remove
+            if (-not (Test-HttpsRemoved $savedPort $savedThumb)) { Invoke-Elevated $command }
+            if (Test-HttpsRemoved $savedPort $savedThumb) {
+                # Back to plain HTTP, as before -Https.
+                $local = Read-Settings $localPath
+                if ($null -ne $local) { [void]$local.Remove('https'); [void]$local.Remove('httpsThumbprint'); Write-Json $localPath $local }
+                Write-Host "Removed the HTTPS certificate, its binding to port $savedPort and the reservation of https://localhost:$savedPort/. The dashboard uses plain HTTP again."
+            }
+            else {
+                Write-Warning "The HTTPS parts are still on this computer: the certificate '$script:HttpsSubject' (in the computer's personal store and trusted roots), its binding to port $savedPort, or the reservation of https://localhost:$savedPort/. Removing them needs administrator rights."
+                Write-ElevatedCommand $command
+                Write-Host 'Then run Setup.ps1 -Uninstall again. Until then the dashboard stays on HTTPS, and does not start without these parts.'
+            }
+        }
+        catch { Write-Warning "The HTTPS parts were not removed: $($_.Exception.Message)" }
+    }
     $backupText = Get-OldBackupText
     if ($backupText) { Write-Warning $backupText }
     Write-Host "Done. The folder and its data are still there: $root. See README, Uninstall, for what is left."
@@ -323,14 +378,14 @@ if (-not $cfg.claudeDir -and $env:CLAUDE_CONFIG_DIR -and -not ([Environment]::Ge
 }
 
 if ($Port) {
-    $activePort = $Port; $url = "http://localhost:$activePort/"
+    $activePort = $Port; $url = Get-Url
     # A saved port alone does nothing until a restart, so renew the logon task that runs it.
     if ((Get-TaskState $TaskName $startScript) -eq 'ours') { $StartAtLogon = $true }
 }
 $open = Test-OthersCanWrite
 $asked = $false
-if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or $Firewall -or $Port)) {
-    if ([Console]::IsInputRedirected) { throw 'Nothing chosen. Use one or more of -StartAtLogon, -StatusLine, -PlanReading, -ProtectFolder, -Firewall and -Port, or -Check.' }
+if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or $Firewall -or $Https -or $Port)) {
+    if ([Console]::IsInputRedirected) { throw 'Nothing chosen. Use one or more of -StartAtLogon, -StatusLine, -PlanReading, -ProtectFolder, -Firewall, -Https and -Port, or -Check.' }
     function Read-YesNo([string]$Question) { (Read-Host "$Question [y/N]").Trim() -in 'y', 'yes' }
     if ($open) {
         Write-Host $othersText
@@ -347,7 +402,7 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
         if ($n -ne $savedPort -and (Test-PortInUse)) { Write-Host "Another program uses port $n. Port $(Get-FreePort ($n + 1)) is free."; continue }
         break
     }
-    $url = "http://localhost:$activePort/"
+    $url = Get-Url
     if ((Get-TaskState $TaskName $startScript) -eq 'ours') {
         Write-Host 'The dashboard starts at every logon already.'
         $StartAtLogon = $activePort -ne $savedPort   # as with -Port: restart it on the new port
@@ -356,7 +411,13 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
     $StatusLine = Read-YesNo "Record your plan percentages with a Claude Code status line? (changes only the `"statusLine`" entry in $settingsPath)"
     $PlanReading = Read-YesNo 'Read your plan percentages every hour in the background? (runs the /usage command of Claude Code; uses no plan quota)'
     if ((Get-FirewallState) -in 'none', 'port') { $Firewall = Read-YesNo "Close port $activePort to other computers with a Windows Firewall rule? (asks for administrator rights)" }
+    if ($httpsOn -and $activePort -eq $savedPort -and (Get-HttpsState $activePort $savedThumb).State -eq 'ok') { Write-Host 'The dashboard uses HTTPS already.' }
+    else { $Https = Read-YesNo 'Serve the dashboard over HTTPS, so no other account on this computer can pose as it? (asks for administrator rights once)' }
 }
+# With HTTPS on, the certificate binding and the reservation move with the port.
+if ($httpsOn -and $activePort -ne $savedPort) { $Https = $true }
+# The switch to HTTPS needs a restart, as a new port does.
+if ($Https -and -not $httpsOn -and (Get-TaskState $TaskName $startScript) -eq 'ours') { $StartAtLogon = $true }
 
 # Everything that can refuse comes first, so a refusal leaves nothing half done.
 if ($StartAtLogon) {
@@ -368,8 +429,7 @@ $portChanged = $activePort -ne $savedPort
 if (($StartAtLogon -or $portChanged) -and (Test-PortInUse) -and ($portChanged -or -not (Test-Answering))) {
     throw "Another program uses port $activePort. Choose another one, for example -Port $(Get-FreePort ($activePort + 1))."
 }
-$localPath = Join-Path $root 'config.local.json'
-$local = if ($portChanged) { Read-Settings $localPath } else { $null }
+$local = if ($portChanged -or $Https) { Read-Settings $localPath } else { $null }
 if ($PlanReading) {
     if ((Get-TaskState $planTaskName $planScript) -eq 'other') { throw "The task '$planTaskName' belongs to a dashboard in another folder. Run that folder's Setup.ps1 -Uninstall first." }
     if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { throw 'The plan reading task needs the claude command on PATH.' }
@@ -403,12 +463,52 @@ if ($Firewall) {
     else { Write-Warning "The firewall rule was not made. Run this in a PowerShell window that you opened as administrator: $make" }
 }
 
-if ($portChanged) {
+$newThumb = ''
+$httpsSwitched = $false
+if ($Https) {
+    $state = if ($httpsOn -and -not $portChanged) { (Get-HttpsState $activePort $savedThumb).State } else { '' }
+    if ($state -eq 'ok') { Write-Host "HTTPS is set up already for port $activePort." }
+    else {
+        # After the command was run by hand (see below), all parts are there already: the binding names the certificate.
+        $found = Get-HttpsBoundThumbprint $activePort
+        $command = ''
+        if (-not $found -or (Get-HttpsState $activePort $found).State -ne 'ok') {
+            $command = Get-HttpsElevatedCommand -Port $activePort -Sid $mySid -OldPort $(if ($portChanged -and $httpsOn) { $savedPort } else { 0 }) -OldThumbprint $savedThumb
+            Invoke-Elevated $command
+            $found = Get-HttpsBoundThumbprint $activePort
+        }
+        if ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') { $newThumb = $found }
+        else {
+            Write-ElevatedCommand $command
+            $again = if ($portChanged) { "-Port $activePort" } else { '-Https' }
+            # Without the certificate on the new port the dashboard would not start there.
+            if ($portChanged -and $httpsOn) { throw "HTTPS is not ready for port $activePort, so the port was not changed. Run the command above as administrator, then run Setup.ps1 $again again." }
+            Write-Warning "HTTPS was not set up, and the dashboard stays on plain HTTP. Run the command above as administrator, then run Setup.ps1 $again again."
+        }
+    }
+}
+
+if ($portChanged -or $newThumb) {
     if ($null -eq $local) { $local = [Text.Json.Nodes.JsonObject]::new() }
-    $local['port'] = [Text.Json.Nodes.JsonValue]::Create($activePort)
+    if ($portChanged) { $local['port'] = [Text.Json.Nodes.JsonValue]::Create($activePort) }
+    if ($newThumb) {
+        $local['https'] = [Text.Json.Nodes.JsonValue]::Create($true)
+        $local['httpsThumbprint'] = [Text.Json.Nodes.JsonValue]::Create($newThumb)
+    }
     Write-Json $localPath $local
-    Write-Host "Saved port $activePort in config.local.json."
-    if (-not $StartAtLogon -and (Test-InstanceRunning $dataDir)) { Write-Host 'The dashboard still runs on the old port. Press Ctrl+C in its window and start it again.' }
+    if ($portChanged) { Write-Host "Saved port $activePort in config.local.json." }
+    if ($newThumb -and -not $httpsOn) {
+        # A new access token: the old one is in the browser's storage for the http:// address, which another program
+        # could still serve. The dashboard makes the new one at its next start.
+        $tokenPath = Join-Path $dataDir 'token'
+        if (Test-Path -LiteralPath $tokenPath) { Remove-Item -LiteralPath $tokenPath -Force }
+        $httpsOn = $true; $httpsSwitched = $true; $url = Get-Url
+        Write-Host "HTTPS is on: the dashboard's address is $url now, and http:// bookmarks to it do not work any more. To undo it: Setup.ps1 -Uninstall"
+    }
+    elseif ($newThumb) { Write-Host "Port $activePort has a new HTTPS certificate." }
+    if (-not $StartAtLogon -and (Test-InstanceRunning $dataDir) -and ($portChanged -or $httpsSwitched)) {
+        Write-Host "The dashboard still runs on the old $(if ($portChanged) { 'port' } else { 'address' }). Press Ctrl+C in its window and start it again."
+    }
 }
 
 if ($StatusLine) {
@@ -444,6 +544,9 @@ if ($StartAtLogon) {
     if (-not $NoBrowser) { & (Join-Path $root 'tools\Open-Dashboard.ps1') }
 }
 elseif (-not (Test-InstanceRunning $dataDir)) { Write-Host "Start the dashboard by hand with: pwsh -File `"$startScript`"" }
+if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {
+    Write-Host "The switch to HTTPS made a new access token. When the dashboard runs, sign in once with: pwsh -File `"$(Join-Path $root 'tools\Open-Dashboard.ps1')`""
+}
 
 if ($PlanReading) {
     & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -TaskName $planTaskName

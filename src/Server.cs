@@ -1,4 +1,4 @@
-// Server: loopback HTTP server for the dashboard UI and JSON API.
+// Server: loopback HTTP server for the dashboard UI and JSON API. With "https" in the config it serves HTTPS only.
 // - Accepts only loopback clients with a localhost Host header (DNS-rebinding defence).
 // - /api/* needs a per-install secret token (X-Dash-Token header), so other local users
 //   and processes on a shared machine cannot read transcript data.
@@ -53,8 +53,10 @@ namespace CcDash
         }
 
         /// <summary>The URL to open: carries the token in the fragment, which never goes to a server.</summary>
-        public string Url => $"http://localhost:{_cfg.Port}/#t={_token}";
-        public string BaseUrl => $"http://localhost:{_cfg.Port}/";
+        public string Url => $"{Origin}/#t={_token}";
+        public string BaseUrl => $"{Origin}/";
+        /// <summary>The page's origin. With HTTPS the dashboard serves no plain HTTP at all.</summary>
+        public string Origin => $"{(_cfg.Https ? "https" : "http")}://localhost:{_cfg.Port}";
 
         static string LoadOrCreateToken(string path)
         {
@@ -156,6 +158,10 @@ namespace CcDash
             return host == $"localhost:{port}";
         }
 
+        /// <summary>A request that names an origin must name the page's own: scheme, host and port. Browsers send none with a plain page load.</summary>
+        public static bool OriginOk(string origin, string own) =>
+            string.IsNullOrEmpty(origin) || string.Equals(origin, own, StringComparison.OrdinalIgnoreCase);
+
         /// <summary>The token comes in a header, not a cookie: browsers send cookies to every localhost port.</summary>
         bool TokenOk(HttpListenerRequest req)
         {
@@ -169,7 +175,8 @@ namespace CcDash
         void Handle(HttpListenerContext ctx)
         {
             var req = ctx.Request;
-            if (!IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !HostOk(req, _cfg.Port)) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
+            if (!IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !HostOk(req, _cfg.Port) || !OriginOk(req.Headers["Origin"], Origin) ||
+                (_cfg.Https && !req.IsSecureConnection)) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
             var path = req.Url.AbsolutePath;
             // Read-only, except the one route that records a plan limit reset: POST only, so a link or an image cannot do it.
             bool write = path == ResetPath;
