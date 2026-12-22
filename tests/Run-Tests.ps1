@@ -2617,6 +2617,156 @@ Test-Case 'diff: git repo returns repo=true and the changed lines (redacted)' {
     $r2 = ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e2)).Diff('LIVE-D'))
     Assert-Equal $r2.repo $true 'repo via live session'
 }
+Test-Case 'incognito: report rows and feed items name their project, the folder of the session and the file of a tool' {
+    $e = New-TestEnv
+    $t = (Get-NowMs) - 5 * $MS_MIN
+    Add-Lines (Get-TranscriptPath $e 'IA') @((New-UserLine -Sid IA -Uuid iau -Ts $t), (New-StdStepLine -Sid IA -Ts ($t + 1000) -MsgId iam))
+    # Started in alpha, now in a folder of beta. The transcript is still in the folder of alpha.
+    Add-Lines (Get-TranscriptPath $e 'IM') @((New-StdStepLine -Sid IM -Ts ($t + 2000) -MsgId im1), (New-StdStepLine -Sid IM -Ts ($t + 3000) -MsgId im2 -Cwd 'C:\work\Beta\sub'),
+        (New-AssistantLine -Sid IM -Ts ($t + 4000) -MsgId im3 -Cwd 'C:\work\Beta\sub' -Content @((New-ToolUse 'it1' 'Edit' @{ file_path = 'C:/work/Gamma/x.txt' }), (New-ToolUse 'it2' 'Grep' @{ path = 'C:\work\Gamma'; pattern = 'x' }),
+                (New-ToolUse 'it3' 'Read' @{ file_path = '..\y.txt' }), (New-ToolUse 'it4' 'Read' @{ file_path = '/c/z.txt' }), (New-ToolUse 'it5' 'Bash' @{ command = 'ls' }))))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $rows = @((ConvertTo-Plain ($an.Report($t - $MS_HOUR, $t + $MS_HOUR, 0, $null, 'all'))).sessionsAll)
+    Assert-Equal $rows.Count 2 'rows'
+    $feed = @((ConvertTo-Plain ($an.Feed(80))).items)
+    foreach ($list in $rows, $feed) {
+        foreach ($x in $list) { Assert-Equal $x.projectKey 'c:\work\alpha' 'project'; Assert-Equal $x.cwdKey $(if ($x.sid -eq 'IM') { 'c:\work\beta\sub' } else { 'c:\work\alpha' }) 'folder' }
+    }
+    $tools = @($feed | Where-Object kind -EQ 'tool')
+    Assert-Equal (($tools | ForEach-Object { "$($_.hasPath) $($_.pathKey)" }) -join '|') 'True c:\work\gamma\x.txt|True c:\work\gamma|True c:\work\beta\y.txt|True |False ' 'files and folders of the tools'
+}
+Test-Case 'incognito: a Git diff names its folder and the top folder of its repository' {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
+    $e = New-TestEnv
+    $repo = Join-Path (New-TempDir) 'Repo'
+    $sub = Join-Path $repo 'Sub\deep'
+    [void][IO.Directory]::CreateDirectory($sub)
+    Invoke-Git $repo @('init', '-q')
+    [IO.File]::WriteAllText((Join-Path $sub 'a.txt'), 'x', $Utf8)
+    $e.Cfg.GitDiffFolders.Add($repo)
+    Add-Lines (Get-TranscriptPath $e 'GT') @((New-AssistantLine -Sid GT -Ts $T0 -MsgId g1 -Cwd $repo))
+    Add-Lines (Get-TranscriptPath $e 'GS') @((New-AssistantLine -Sid GS -Ts $T0 -MsgId g2 -Cwd $sub))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $top = ConvertTo-Plain ($an.Diff('GT')); $deep = ConvertTo-Plain ($an.Diff('GS'))
+    $key = [CcDash.Store]::ProjectKey($repo)
+    Assert-Equal $top.repo $true 'a repository'
+    Assert-Equal $top.folder $key 'folder'; Assert-Equal $top.repoFolder $key 'top folder'
+    Assert-Equal $deep.folder ([CcDash.Store]::ProjectKey($sub)) 'folder below'; Assert-Equal $deep.repoFolder $key 'top folder from below'
+}
+Test-Case 'incognito: the page shows nothing of a hidden project, also for its other sessions' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    # Everything of the hidden project has "hushed" in it. HA is the incognito session, HB and HC (in a subfolder) are not.
+    # OK works next door, and also on a file of the hidden project.
+    $e = New-TestEnv
+    $t = [Math]::Max((Get-NowMs) - 2 * $MS_MIN, [DateTimeOffset]::new([DateTime]::Today).ToUnixTimeMilliseconds())
+    $i = 0
+    foreach ($x in @('HA', 'C:\work\hushed'), @('HB', 'C:\work\hushed'), @('HC', 'C:\work\hushed\hushed-sub'), @('OK', 'C:\work\hush')) {
+        $sid, $cwd = $x; $i++
+        $word = if ($sid -eq 'OK') { 'plain' } else { 'hushed' }
+        $files = @("$cwd\$word-$sid.txt"); if ($sid -eq 'OK') { $files += 'C:\work\hushed\hushed-other.txt' }
+        $dir = $cwd -replace '[^A-Za-z0-9]', '-'
+        $n = 0
+        Add-Lines (Get-TranscriptPath $e $sid $dir) @((New-TitleLine $sid "$word title $sid"), (New-UserLine -Sid $sid -Uuid "u$sid" -Ts ($t + $i) -Cwd $cwd -Content "$word prompt $sid"),
+            (New-StdStepLine -Sid $sid -Ts ($t + 10 + $i) -MsgId "m$sid" -Cwd $cwd -Tools @((New-TextBlock "$word reply $sid"); foreach ($f in $files) { New-ToolUse "t$sid$($f.Length)" 'Edit' @{ file_path = $f } }))
+            foreach ($f in $files) { $n++; New-EditResultLine -Sid $sid -Uuid "e$sid$n" -Ts ($t + 20 + $i) -Cwd $cwd -Result @{ filePath = $f; structuredPatch = @((New-Patch @('+x'))) } })
+    }
+    Write-LiveSession $e "$PID.json" $PID 'HB' 'busy' 'hushed live name' 'C:\work\hushed'
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $from = $t - $MS_HOUR; $to = $t + $MS_HOUR
+    $answers = [ordered]@{
+        '/api/live' = $an.Live(); '/api/feed' = $an.Feed(80); '/api/projects?from=1' = $an.Projects($from, $to)
+        '/api/report?from=1' = $an.Report($from, $to, $t + 12, (New-ProjectSet @('c:\work\hushed', 'c:\work\hushed\hushed-sub', 'c:\work\hush')), 'all')
+        '/api/session?sid=HB' = $an.Session('HB'); '/api/session?sid=HC' = $an.Session('HC'); '/api/session?sid=OK' = $an.Session('OK')
+    }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $mask = [regex]::Match($js, '(?s)  function privacyEntry\(root, sid\).*?(?=  /\*\* Shows a change at once)').Value
+    $hiddenDiff = [regex]::Match($js, '(?s)  function hiddenDiff\(sid\).*?(?=  function sessionWho\()').Value
+    Assert-True ($mask -like '*function applyPrivacy(url, d)*' -and $hiddenDiff) 'the page code was found'
+    Assert-True ($js -match 'return applyPrivacy\(url, d\);') 'every answer goes through it'
+    Assert-True ($js -match "var copy = \`$\('report'\)\.cloneNode\(true\);") 'the export takes what the masked page shows'
+    $dir = New-TempDir
+    [IO.File]::WriteAllText((Join-Path $dir 'answers.json'), ('{' + (($answers.Keys | ForEach-Object { (ConvertTo-Json $_) + ':' + [CcDash.J]::ToJson($answers[$_]) }) -join ',') + '}'), $Utf8)
+    $script = Join-Path $dir 'mask.js'
+    [IO.File]::WriteAllText($script, @"
+var assert = require('assert');
+var text = require('fs').readFileSync(require('path').join(__dirname, 'answers.json'), 'utf8');
+function num(v) { return typeof v === 'number' && isFinite(v) ? v : 0; }
+function savePrivacy() { }
+var HIDDEN = '-', privacy = {}, cards = [], message = '';
+function findSession(sid) { return cards.filter(function (x) { return x.sid === sid; })[0] || null; }
+function renderDiffMsg(m) { message = m; }
+$mask
+$hiddenDiff
+function answers(entry, times) {
+  privacy = entry ? { HA: entry } : {};
+  var all = JSON.parse(text);
+  Object.keys(all).forEach(function (url) { for (var i = 0; i < times; i++) applyPrivacy(url, all[url]); });
+  return all;
+}
+// The keys stay in the data of the page, but nothing shows them.
+function shown(d) { return JSON.stringify(d, function (k, v) { return k === 'projectKey' || k === 'cwdKey' ? undefined : v; }); }
+function sids(list) { return list.map(function (x) { return x.sid; }).filter(function (x, i, a) { return a.indexOf(x) === i; }).sort().join(); }
+var on = { on: true, hideProject: true, projectKey: 'c:\\work\\hushed' };
+
+[1, 2].forEach(function (times) {
+  var all = answers(on, times);
+  Object.keys(all).forEach(function (url) { assert.ok(shown(all[url]).indexOf('hushed') < 0, url + ' names the hidden project'); });
+  var report = all['/api/report?from=1'], live = all['/api/live'];
+  assert.strictEqual(sids(report.sessionsAll), 'HA,OK');
+  assert.strictEqual(report.projectsAll.length, 1);
+  assert.strictEqual(report.sessionsTotal, 4);
+  assert.strictEqual(all['/api/projects?from=1'].projects.length, 1);
+  assert.strictEqual(sids(all['/api/feed'].items), 'OK');
+  assert.strictEqual(all['/api/feed'].items.filter(function (x) { return x.kind === 'tool'; }).length, 1);
+  assert.strictEqual(live.touched.map(function (f) { return f.name; }).join(), 'plain-OK.txt');
+  assert.strictEqual(sids(live.sessions), 'HA,HB,HC,OK');
+  assert.strictEqual(live.cacheSummary.nextExpiry.name, 'Private session');
+  assert.strictEqual(all['/api/session?sid=OK'].name, 'plain title OK');
+  cards = live.sessions;
+  assert.ok(hiddenDiff('HA') && message === 'Hidden: this session is incognito.');
+  assert.ok(hiddenDiff('HB') && message === 'Hidden: an incognito session uses this project.');
+  assert.ok(hiddenDiff('HC'), 'the session in a subfolder');
+  assert.ok(!hiddenDiff('OK'), 'the project next door');
+});
+
+// Off, or without the project: the other sessions stay as they are.
+assert.strictEqual(shown(answers({ on: false, hideProject: true, projectKey: on.projectKey }, 1)), shown(JSON.parse(text)));
+var own = answers({ on: true, hideProject: false, projectKey: on.projectKey }, 1);
+assert.strictEqual(sids(own['/api/report?from=1'].sessionsAll), 'HA,HB,HC,OK');
+assert.strictEqual(sids(own['/api/feed'].items), 'HB,HC,OK');
+
+// A row with no project is hidden while a project is.
+privacy = { HA: on };
+var odd = function () { return [{ sid: 'odd', project: '(unknown)', projectKey: '' }]; };
+assert.strictEqual(applyPrivacy('/api/report', { sessionsAll: odd(), projectsAll: odd() }).sessionsAll.length, 0);
+assert.strictEqual(applyPrivacy('/api/projects', { projects: odd() }).projects.length, 0);
+assert.strictEqual(applyPrivacy('/api/feed', { items: odd() }).items.length, 0);
+assert.strictEqual(applyPrivacy('/api/live', { sessions: odd() }).sessions[0].project, 'Private');
+var kin = { sid: 'k', projectKey: 'c:\\work\\hushed', name: 'hushed' };
+assert.strictEqual(applyPrivacy('/api/live', { sessions: [{ sid: 'f', projectKey: 'c:\\work\\hush', forkOf: kin }] }).sessions[0].forkOf, null);
+var links = applyPrivacy('/api/session', { sid: 'f', projectKey: 'c:\\work\\hush', links: { parent: kin, children: [kin] } }).links;
+assert.ok(links.parent === null && links.children.length === 0);
+
+// Git: the whole repository counts.
+function git(folder, repoFolder) {
+  var d = applyPrivacy('/api/diff', { source: 'git', repo: true, folder: folder, repoFolder: repoFolder, branch: 'b', stat: 's', lines: ['+x'], untracked: ['u'] });
+  return d.repo ? d.lines.length === 1 : !(d.lines.length || d.untracked.length || d.stat || d.branch) && 'hidden';
+}
+assert.strictEqual(git('c:\\work\\hushed', 'c:\\work\\hushed'), 'hidden');
+assert.strictEqual(git('c:\\work\\hushed\\sub', 'c:\\work\\hushed\\sub'), 'hidden');
+assert.strictEqual(git('c:\\work\\hush', 'c:\\work'), 'hidden');
+assert.strictEqual(git('c:\\work\\hush', null), 'hidden');
+assert.strictEqual(git('c:\\work\\hush', 'c:\\work\\hush'), true);
+privacy = {};
+assert.strictEqual(git('c:\\work\\hushed', null), true);
+console.log('ok');
+"@, $Utf8)
+    $out = @(node $script 2>&1)
+    Assert-Equal "$($out[-1])" 'ok' "node: $($out -join ' ')"
+}
 Test-Case 'diff: non-repo, unknown session and missing directory return repo=false' {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
     $e = New-TestEnv

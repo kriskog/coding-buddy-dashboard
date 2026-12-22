@@ -734,7 +734,7 @@ namespace CcDash
                 if (!parents.TryGetValue(sid, out var p) || p.kind != "fork") return null;
                 S.Sessions.TryGetValue(p.sid, out var pm);
                 var name = liveBySid.TryGetValue(p.sid, out var pl) && !string.IsNullOrEmpty(pl.Name) ? pl.Name : pm?.Name ?? Store.ProjectName(pm?.Cwd);
-                return new { sid = p.sid, name };
+                return new { sid = p.sid, name, projectKey = Store.ProjectKey(S.ProjCwd(p.sid, pm?.Cwd)), cwdKey = Store.ProjectKey(pm?.Cwd) };
             }
             // The transcript that shows a chat: the newest one that continues it, unless the older one is running.
             string NewestOf(string sid)
@@ -911,7 +911,7 @@ namespace CcDash
             return new
             {
                 sid, live, pid, name = string.IsNullOrEmpty(name) ? "(untitled)" : name, cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)),
-                projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), status, group, kind, entry, git, branch = BranchLabel(cwd, branch), startedAt = started, lastActivity = last, lastPrompt,
+                projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd), status, group, kind, entry, git, branch = BranchLabel(cwd, branch), startedAt = started, lastActivity = last, lastPrompt,
                 raw = a.raw, valueUsd = Math.Round(a.value, 4), steps = a.steps, outPerMin = Math.Round(a.outLast5 / 5.0), model = a.model, context = a.ctx,
                 mix = new { cacheRead = mix[0], cacheWrite = mix[1], input = mix[2], output = mix[3] },
                 cache = cache.ToJson(),
@@ -1213,14 +1213,23 @@ namespace CcDash
             return s.Length <= n ? s : s.Substring(0, n - 1) + "…";
         }
 
-        static string ToolDetail(JsonElement input)
+        /// <summary>The file or folder that a tool call names, or null.</summary>
+        static string ToolPath(JsonElement input)
         {
             if (input.ValueKind != JsonValueKind.Object) return null;
             foreach (var k in new[] { "file_path", "notebook_path", "path" })
             {
                 var v = J.Str(input, k);
-                if (!string.IsNullOrEmpty(v)) return Path.GetFileName(v.TrimEnd('\\', '/')) is var n && n.Length > 0 ? n : v;
+                if (!string.IsNullOrEmpty(v)) return v;
             }
+            return null;
+        }
+
+        static string ToolDetail(JsonElement input)
+        {
+            if (input.ValueKind != JsonValueKind.Object) return null;
+            var path = ToolPath(input);
+            if (path != null) return Path.GetFileName(path.TrimEnd('\\', '/')) is var n && n.Length > 0 ? n : path;
             var cmd = J.Str(input, "command");
             if (!string.IsNullOrEmpty(cmd)) return cmd;
             var url = J.Str(input, "url");
@@ -1248,6 +1257,8 @@ namespace CcDash
             {
                 if (!S.Sessions.TryGetValue(sid, out var m) || m.File == null || !File.Exists(m.File)) continue;
                 var root = S.RootOf(sid);
+                // So the page can leave out a hidden project: the session's project, and the folder it is in now.
+                string projectKey = Store.ProjectKey(S.ProjCwd(sid, m.Cwd)), cwdKey = Store.ProjectKey(m.Cwd);
                 var name = live.TryGetValue(sid, out var l) && !string.IsNullOrEmpty(l.Name) ? l.Name : (m.Name ?? Store.ProjectName(m.Cwd));
                 // A transcript deleted or locked (cleanup, AV, backup) between the check and the read skips only this session.
                 List<string> tail;
@@ -1267,7 +1278,7 @@ namespace CcDash
                         if (type == "user" && J.Obj(r, "message", out var um) && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary"))
                         {
                             var t = Store.PromptText(um);
-                            if (t != null) items.Add((ts, new { ts, sid, root, session = name, kind = "prompt", text = C.FeedShowText ? Trunc(Redact(t), 400) : null }));
+                            if (t != null) items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "prompt", text = C.FeedShowText ? Trunc(Redact(t), 400) : null }));
                         }
                         else if (type == "assistant" && J.Obj(r, "message", out var am) && J.Arr(am, "content", out var content))
                         {
@@ -1278,20 +1289,23 @@ namespace CcDash
                                 {
                                     var txt = J.Str(b, "text");
                                     if (!string.IsNullOrWhiteSpace(txt))
-                                        items.Add((ts, new { ts, sid, root, session = name, kind = "text", text = C.FeedShowText ? Trunc(Redact(txt), 400) : null }));
+                                        items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "text", text = C.FeedShowText ? Trunc(Redact(txt), 400) : null }));
                                 }
                                 else if (bt == "tool_use")
                                 {
                                     var tool = Store.ShortTool(J.Str(b, "name"));
-                                    string detail = null;
-                                    if (b.TryGetProperty("input", out var inp)) detail = ToolDetail(inp);
-                                    items.Add((ts, new { ts, sid, root, session = name, kind = "tool", tool, text = C.FeedShowText ? Trunc(Redact(detail), 160) : null }));
+                                    string detail = null, path = null;
+                                    if (b.TryGetProperty("input", out var inp)) { detail = ToolDetail(inp); path = C.FeedShowText ? ToolPath(inp) : null; }
+                                    // The file or folder the tool worked on can be in another project than the session. It is named as a
+                                    // project key, so it goes in as the folder of something in it.
+                                    var pathKey = path == null ? null : FolderKey(path + "\\_", J.Str(r, "cwd") ?? m.Cwd);
+                                    items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "tool", tool, hasPath = path != null, pathKey, text = C.FeedShowText ? Trunc(Redact(detail), 160) : null }));
                                 }
                             }
                         }
                         else if (type == "system" && J.Str(r, "subtype") == "compact_boundary")
                         {
-                            items.Add((ts, new { ts, sid, root, session = name, kind = "compact", text = "Context compacted" }));
+                            items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "compact", text = "Context compacted" }));
                         }
                     }
                     catch (JsonException) { }
@@ -1617,6 +1631,20 @@ namespace CcDash
             return r;
         }
 
+        /// <summary>
+        /// The top folder of the repository as a project key: the session's folder without its path inside the repository, so it is
+        /// spelled like the other keys. Null when the two do not match (for example a junction): the page then hides the diff while a project is hidden.
+        /// </summary>
+        static string RepoFolderKey(string cwd, string folder)
+        {
+            var r = Git(cwd, "rev-parse", "--show-prefix");
+            if (r.code != 0) return null;
+            var inside = Store.ProjectKey(r.output.TrimEnd('\r', '\n'));
+            if (inside.Length == 0) return folder;
+            var tail = Path.DirectorySeparatorChar + inside;
+            return folder.EndsWith(tail, StringComparison.Ordinal) ? Store.ProjectKey(folder.Substring(0, folder.Length - tail.Length)) : null;
+        }
+
         object DiffUncached(string cwd)
         {
             var inside = Git(cwd, "rev-parse", "--is-inside-work-tree");
@@ -1624,14 +1652,17 @@ namespace CcDash
             if (inside.code != 0 || inside.output.Trim() != "true") return NoGitDiff(cwd, "Not a git repository");
             var branch = Git(cwd, "rev-parse", "--abbrev-ref", "HEAD").output.Trim();
             bool hasHead = Git(cwd, "rev-parse", "--verify", "--quiet", "HEAD").code == 0;
+            // A diff covers the whole repository, so the page must know which folders are in it.
+            var folder = Store.ProjectKey(Path.GetFullPath(cwd));
+            var repoFolder = RepoFolderKey(cwd, folder);
             var baseArgs = FilterOverrides(cwd);
-            if (baseArgs == null) return new { source = "git", repo = true, cwd, branch, reason = "Diff skipped: the filters in this repository's Git config cannot be turned off safely", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            if (baseArgs == null) return new { source = "git", repo = true, cwd, folder, repoFolder, branch, reason = "Diff skipped: the filters in this repository's Git config cannot be turned off safely", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             // A submodule has a config of its own, with filters that are not in the list: never look at its files.
             baseArgs.AddRange(new[] { "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short" });
             var stat = Git(cwd, baseArgs.Concat(new[] { "--stat" }).Concat(hasHead ? new[] { "HEAD" } : new string[0]).ToArray());
             var diff = Git(cwd, baseArgs.Concat(new[] { "-U1" }).Concat(hasHead ? new[] { "HEAD" } : new string[0]).ToArray());
-            if (diff.code > 0) return new { source = "git", repo = true, cwd, branch, reason = "git diff failed (exit " + diff.code + ")", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
-            if (stat.code == -2 || diff.code == -2) return new { source = "git", repo = true, cwd, branch, reason = "git diff timed out (large repository?)", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            if (diff.code > 0) return new { source = "git", repo = true, cwd, folder, repoFolder, branch, reason = "git diff failed (exit " + diff.code + ")", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            if (stat.code == -2 || diff.code == -2) return new { source = "git", repo = true, cwd, folder, repoFolder, branch, reason = "git diff timed out (large repository?)", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             var untrackedAll = Git(cwd, "ls-files", "--others", "--exclude-standard").output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
             // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
             var redacted = Redact(diff.output);
@@ -1640,7 +1671,7 @@ namespace CcDash
             bool cut = diff.code == GitTruncated;
             return new
             {
-                source = "git", repo = true, cwd, branch,
+                source = "git", repo = true, cwd, folder, repoFolder, branch,
                 reason = cut ? "The diff is larger than 2 MB: only the start is shown" : hasHead ? null : "No commits yet: showing changes against the index",
                 stat = Redact(stat.output),
                 lines = lines.Take(400).ToList(),
@@ -2001,6 +2032,8 @@ namespace CcDash
         object Links(string sid)
         {
             string Name(string id) => S.Sessions.TryGetValue(id, out var m) ? m.Name ?? Store.ProjectName(m.Cwd) : null;
+            string Cwd(string id) => S.Sessions.TryGetValue(id, out var m) ? m.Cwd : null;
+            string Proj(string id) => Store.ProjectKey(S.ProjCwd(id, Cwd(id)));
             var p = S.ParentOf(sid);
             var children = new List<object>();
             foreach (var other in S.Sessions.Keys)
@@ -2009,9 +2042,9 @@ namespace CcDash
                 var cp = S.ParentOf(other);
                 if (cp.Item1 != sid) continue;
                 double v = 0; foreach (var s in S.StepList) if (s.Sid == other) v += S.Value(s);
-                children.Add(new { sid = other, name = Name(other), kind = cp.Item2, valueUsd = Math.Round(v, 4) });
+                children.Add(new { sid = other, name = Name(other), projectKey = Proj(other), cwdKey = Store.ProjectKey(Cwd(other)), kind = cp.Item2, valueUsd = Math.Round(v, 4) });
             }
-            return new { parent = p.Item1 == null ? null : new { sid = p.Item1, name = Name(p.Item1), kind = p.Item2 }, children };
+            return new { parent = p.Item1 == null ? null : new { sid = p.Item1, name = Name(p.Item1), projectKey = Proj(p.Item1), cwdKey = Store.ProjectKey(Cwd(p.Item1)), kind = p.Item2 }, children };
         }
 
         // ---------- /api/session ----------
@@ -2072,7 +2105,7 @@ namespace CcDash
             {
                 sid, root = S.RootOf(sid), live = live != null, pid = live?.Pid ?? 0, links = Links(sid),
                 name = live?.Name ?? m?.Name ?? Store.ProjectName(cwd),
-                cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,
+                cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,
                 status = live?.Status ?? "ended", group = live != null ? StatusGroup(live.Status) : "ended",
                 startedAt = live?.StartedAt > 0 ? live.StartedAt : first, firstStep = first, lastActivity = Math.Max(lastTs, live?.UpdatedAt ?? 0),
                 activeMs, steps = steps.Count, raw, weighted = Math.Round(weighted), valueUsd = Math.Round(value, 4),
@@ -2135,6 +2168,7 @@ namespace CcDash
                 return (object)new
                 {
                     sid = x.Key, name = m?.Name ?? Store.ProjectName(m?.Cwd), project = S.ProjectLabel(S.ProjCwd(x.Key, m?.Cwd)),
+                    projectKey = Store.ProjectKey(S.ProjCwd(x.Key, m?.Cwd)), cwdKey = Store.ProjectKey(m?.Cwd),
                     first = a.first, last = a.last, steps = a.steps, raw = a.raw, valueUsd = Math.Round(a.value, 4),
                     cacheHitRate = a.denom > 0 ? Math.Round((double)a.cr / a.denom, 4) : (double?)null,
                     prompts = prompts.TryGetValue(x.Key, out var pc) ? pc : 0,
