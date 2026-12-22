@@ -4,7 +4,8 @@
     Sets up the dashboard for the current user, checks the setup, or removes it.
 .DESCRIPTION
     With no switches it asks about each optional part. With switches it asks nothing, so a script or an AI agent
-    can run it. No admin rights are needed. It can be run again: parts that are set up already stay or are renewed.
+    can run it. Only -Firewall and -Https need administrator rights; all other parts need none. It can be run again:
+    parts that are set up already stay or are renewed.
 
     It changes only what you choose:
     - StartAtLogon: a scheduled task that starts the dashboard hidden at logon (and starts it now).
@@ -97,8 +98,13 @@ foreach ($name in 'config.json', 'config.local.json') {
 }
 $savedPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
 $activePort = $savedPort   # -Port replaces it, in the setup part only
-# HTTPS (-Https): on only with true, and with the thumbprint of the certificate that setup made.
-$httpsOn = $cfg.https -eq $true
+# HTTPS (-Https): on only with true, and with the thumbprint of the certificate that setup made. A value that is not
+# true or false is refused, as the dashboard refuses it. The check and the removal go on, and look as if it is on.
+$httpsOn = try { Get-HttpsSetting $cfg } catch {
+    if (-not ($Check -or $Uninstall)) { throw }
+    Write-Warning $_.Exception.Message
+    $true
+}
 $savedThumb = if ("$($cfg.httpsThumbprint)" -match '\A[0-9A-Fa-f]{40}\z') { "$($cfg.httpsThumbprint)".ToUpperInvariant() } else { '' }
 $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $localPath = Join-Path $root 'config.local.json'
@@ -249,9 +255,17 @@ function Invoke-Elevated([string]$Text) {
     catch { Write-Warning "No administrator rights: $($_.Exception.Message)" }
 }
 function Write-ElevatedCommand([string]$Text) {
-    Write-Host 'Run this in a PowerShell window that you opened as administrator (all lines):'
+    Write-Host 'Read this, then run it in a PowerShell window that you opened as administrator (all lines):'
     Write-Host ''; Write-Host $Text; Write-Host ''
 }
+# The text of the elevated command comes from tools\Https.ps1 in this folder. When another account can change the files
+# here, or put another folder in this place, it could change what runs as administrator. Text, or nothing.
+function Get-FolderRisk {
+    if (Test-OthersCanWrite) { return "$othersText Run Setup.ps1 -ProtectFolder first." }
+    $p = Get-ParentText
+    if ($p) { "$p Move the dashboard folder first." }
+}
+$riskNote = 'That does not undo a change that someone already made to the files: read the command that setup prints before you run it as administrator.'
 
 # ---------- check ----------
 
@@ -317,10 +331,14 @@ if ($Check) {
     }
     if ($httpsOn) {
         $httpsState = Get-HttpsState $activePort $savedThumb
-        $line = Get-HttpsCheckLine $httpsState.State $activePort $httpsState.NotAfter
+        $line = Get-HttpsCheckLine $httpsState.State $activePort $httpsState.NotAfter $httpsState.Detail
         Write-State $line.Level $line.Text
     }
+    # Not in the config, but on the computer: a setup that was not finished.
+    elseif (Get-HttpsBoundThumbprint $activePort) { Write-State 'OPTION' "Port $activePort has the dashboard's HTTPS certificate, but HTTPS is not on in the config, so the dashboard uses plain HTTP. -Https turns it on. -Uninstall removes the certificate, its binding and the reservation." }
     else { Write-State 'OPTION' 'The dashboard uses plain HTTP: while it does not run, another account on this computer can pose as it (-Https; README, HTTPS)' }
+    $stray = @(Get-HttpsStrayCert)
+    if ($stray.Count) { Write-State 'OPTION' "$($stray.Count) certificate(s) '$script:HttpsSubject' that no port uses are in the computer's certificate stores. -Uninstall removes them (administrator rights)." }
     $reading = Join-Path $dataDir 'ratelimits.json'
     if (Test-Path -LiteralPath $reading) { Write-State 'OK' "Last plan reading: $((Get-Item -LiteralPath $reading).LastWriteTime.ToString('yyyy-MM-dd HH:mm'))" }
     else { Write-State 'OPTION' 'No plan reading yet: it comes with the first run of the plan reading task, or with the first reply in a terminal session of Claude Code' }
@@ -345,20 +363,28 @@ if ($Uninstall) {
         Write-Host 'Removed the status line entry.'
     }
     if (Test-InstanceRunning $dataDir) { Write-Warning 'A dashboard that was started by hand still runs. Press Ctrl+C in its window.' }
-    if ($httpsOn -or $savedThumb) {
+    # Also when the config names no HTTPS: a setup that was not finished can have left parts on the saved port, and
+    # certificates that no port uses.
+    $inConfig = $httpsOn -or $savedThumb -or $cfg.ContainsKey('https')
+    if ($inConfig -or (Get-HttpsBoundThumbprint $savedPort) -or @(Get-HttpsStrayCert).Count) {
         try {
-            $command = Get-HttpsElevatedCommand -Port $savedPort -Sid $mySid -OldThumbprint $savedThumb -Remove
-            if (-not (Test-HttpsRemoved $savedPort $savedThumb)) { Invoke-Elevated $command }
-            if (Test-HttpsRemoved $savedPort $savedThumb) {
+            $remove = @{ Port = $savedPort; Sid = $mySid; OldThumbprint = $savedThumb; Remove = $true }
+            $risk = Get-FolderRisk
+            if (-not (Test-HttpsRemoved $savedPort $savedThumb) -or @(Get-HttpsStrayCert).Count) {
+                if ($risk) { Write-Warning "The HTTPS parts are not removed by setup itself: $risk $riskNote" }
+                else { Invoke-Elevated (Get-HttpsElevatedCommand @remove -Compact) }
+            }
+            $done = Test-HttpsRemoved $savedPort $savedThumb
+            if ($done) {
                 # Back to plain HTTP, as before -Https.
                 $local = Read-Settings $localPath
-                if ($null -ne $local) { [void]$local.Remove('https'); [void]$local.Remove('httpsThumbprint'); Write-Json $localPath $local }
+                if ($null -ne $local -and ($local.ContainsKey('https') -or $local.ContainsKey('httpsThumbprint'))) { [void]$local.Remove('https'); [void]$local.Remove('httpsThumbprint'); Write-Json $localPath $local }
                 Write-Host "Removed the HTTPS certificate, its binding to port $savedPort and the reservation of https://localhost:$savedPort/. The dashboard uses plain HTTP again."
             }
-            else {
-                Write-Warning "The HTTPS parts are still on this computer: the certificate '$script:HttpsSubject' (in the computer's personal store and trusted roots), its binding to port $savedPort, or the reservation of https://localhost:$savedPort/. Removing them needs administrator rights."
-                Write-ElevatedCommand $command
-                Write-Host 'Then run Setup.ps1 -Uninstall again. Until then the dashboard stays on HTTPS, and does not start without these parts.'
+            if (-not $done -or @(Get-HttpsStrayCert).Count) {
+                Write-Warning "HTTPS parts are still on this computer: a certificate '$script:HttpsSubject' (in the computer's personal store and trusted roots), its binding to port $savedPort, or the reservation of https://localhost:$savedPort/. Removing them needs administrator rights."
+                Write-ElevatedCommand (Get-HttpsElevatedCommand @remove)
+                Write-Host "Then run Setup.ps1 -Uninstall again.$(if (-not $done) { ' Until then the dashboard stays on HTTPS, and does not start without these parts.' })"
             }
         }
         catch { Write-Warning "The HTTPS parts were not removed: $($_.Exception.Message)" }
@@ -414,18 +440,35 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
     if ($httpsOn -and $activePort -eq $savedPort -and (Get-HttpsState $activePort $savedThumb).State -eq 'ok') { Write-Host 'The dashboard uses HTTPS already.' }
     else { $Https = Read-YesNo 'Serve the dashboard over HTTPS, so no other account on this computer can pose as it? (asks for administrator rights once)' }
 }
+$portChanged = $activePort -ne $savedPort
 # With HTTPS on, the certificate binding and the reservation move with the port.
-if ($httpsOn -and $activePort -ne $savedPort) { $Https = $true }
-# The switch to HTTPS needs a restart, as a new port does.
-if ($Https -and -not $httpsOn -and (Get-TaskState $TaskName $startScript) -eq 'ours') { $StartAtLogon = $true }
+if ($httpsOn -and $portChanged) { $Https = $true }
+# What -Https has to do: nothing ('ok'), take over parts that are complete already ('adopt': the printed command was
+# run by hand), or the step as administrator ('make').
+$httpsTodo = ''; $found = $null
+if ($Https) {
+    if ($httpsOn -and -not $portChanged -and (Get-HttpsState $activePort $savedThumb).State -eq 'ok') { $httpsTodo = 'ok' }
+    else {
+        $found = Get-HttpsBoundThumbprint $activePort
+        $httpsTodo = if ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') { 'adopt' } else { 'make' }
+    }
+}
+$taskOurs = (Get-TaskState $TaskName $startScript) -eq 'ours'
+# A new certificate or address needs a restart, as a new port does.
+if ($httpsTodo -in 'adopt', 'make' -and $taskOurs) { $StartAtLogon = $true }
 
 # Everything that can refuse comes first, so a refusal leaves nothing half done.
 if ($StartAtLogon) {
     if ((Get-TaskState $TaskName $startScript) -eq 'other') { throw "The task '$TaskName' belongs to a dashboard in another folder. Run that folder's Setup.ps1 -Uninstall first." }
     if ((Test-InstanceRunning $dataDir) -and -not (Test-Stoppable)) { throw 'The dashboard runs already, started by hand. Press Ctrl+C in its window, then run this again.' }
 }
+# The step as administrator binds the certificate only while nothing listens on the port: a program that is there
+# already could be another account's. So the dashboard is stopped first, and that must be possible.
+if ($httpsTodo -eq 'make') {
+    if ((Test-InstanceRunning $dataDir) -and -not ($taskOurs -and (Test-Stoppable))) { throw 'The dashboard runs, started by hand. -Https needs its port free: press Ctrl+C in its window, then run this again.' }
+    if ((Test-PortInUse) -and -not (Test-InstanceRunning $dataDir $activePort)) { throw "Another program uses port $activePort, so HTTPS cannot be set up there. Stop it, or choose another port, for example -Port $(Get-FreePort ($activePort + 1))." }
+}
 # A new port must be free. The saved one may be in use by this dashboard itself.
-$portChanged = $activePort -ne $savedPort
 if (($StartAtLogon -or $portChanged) -and (Test-PortInUse) -and ($portChanged -or -not (Test-Answering))) {
     throw "Another program uses port $activePort. Choose another one, for example -Port $(Get-FreePort ($activePort + 1))."
 }
@@ -449,6 +492,10 @@ if ($ProtectFolder) {
 elseif ($open) { Write-Warning "$othersText Setup.ps1 -ProtectFolder removes their access." }
 $parentText = Get-ParentText
 if ($parentText) { Write-Warning $parentText }
+if ($httpsTodo -eq 'make') {
+    $risk = Get-FolderRisk
+    if ($risk) { throw "-Https was not started. The command that runs as administrator is made from tools\Https.ps1 in this folder. $risk $riskNote" }
+}
 
 if ($Firewall) {
     $make = "Remove-NetFirewallRule -DisplayName '$ruleName' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Protocol TCP -LocalPort $activePort -Action Block | Out-Null"
@@ -464,31 +511,44 @@ if ($Firewall) {
 }
 
 $newThumb = ''
-$httpsSwitched = $false
-if ($Https) {
-    $state = if ($httpsOn -and -not $portChanged) { (Get-HttpsState $activePort $savedThumb).State } else { '' }
-    if ($state -eq 'ok') { Write-Host "HTTPS is set up already for port $activePort." }
-    else {
-        # After the command was run by hand (see below), all parts are there already: the binding names the certificate.
+$httpsSwitched = $false   # true when a new access token is needed
+if ($httpsTodo -eq 'ok') { Write-Host "HTTPS is set up already for port $activePort." }
+elseif ($httpsTodo) {
+    $command = ''; $stopped = $false
+    if ($httpsTodo -eq 'make') {
+        $install = @{ Port = $activePort; Sid = $mySid; OldPort = $(if ($portChanged -and $httpsOn) { $savedPort } else { 0 }); OldThumbprint = $savedThumb }
+        $command = Get-HttpsElevatedCommand @install
+        if (Test-InstanceRunning $dataDir) {
+            & (Join-Path $root 'tools\Register-StartupTask.ps1') -Stop -TaskName $TaskName
+            $stopped = $true
+            if (Test-InstanceRunning $dataDir) { throw 'The dashboard could not be stopped, so -Https was not started. Stop it, then run this again.' }
+        }
+        Invoke-Elevated (Get-HttpsElevatedCommand @install -Compact)
         $found = Get-HttpsBoundThumbprint $activePort
-        $command = ''
-        if (-not $found -or (Get-HttpsState $activePort $found).State -ne 'ok') {
-            $command = Get-HttpsElevatedCommand -Port $activePort -Sid $mySid -OldPort $(if ($portChanged -and $httpsOn) { $savedPort } else { 0 }) -OldThumbprint $savedThumb
-            Invoke-Elevated $command
-            $found = Get-HttpsBoundThumbprint $activePort
+    }
+    if ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') { $newThumb = $found }
+    else {
+        Write-ElevatedCommand $command
+        $again = "Setup.ps1 -Https$(if ($portChanged) { " -Port $activePort" })"
+        if ($httpsOn) {
+            # The config stays as it is, with HTTPS on. The parts of the saved port were not removed: start it again.
+            if ($stopped) { try { & (Join-Path $root 'tools\Register-StartupTask.ps1') -Restart -TaskName $TaskName } catch { Write-Warning $_.Exception.Message } }
+            if ($portChanged) { throw "HTTPS is not ready for port $activePort, so the port was not changed. Run the command above as administrator, then run $again again." }
+            throw "HTTPS was not repaired. It is still on in the config, so the dashboard does not start while a part is missing (Setup.ps1 -Check names it). Run the command above as administrator, then run $again again."
         }
-        if ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') { $newThumb = $found }
-        else {
-            Write-ElevatedCommand $command
-            $again = if ($portChanged) { "-Port $activePort" } else { '-Https' }
-            # Without the certificate on the new port the dashboard would not start there.
-            if ($portChanged -and $httpsOn) { throw "HTTPS is not ready for port $activePort, so the port was not changed. Run the command above as administrator, then run Setup.ps1 $again again." }
-            Write-Warning "HTTPS was not set up, and the dashboard stays on plain HTTP. Run the command above as administrator, then run Setup.ps1 $again again."
-        }
+        Write-Warning "HTTPS was not set up, and the dashboard stays on plain HTTP. Run the command above as administrator, then run $again again."
     }
 }
 
 if ($portChanged -or $newThumb) {
+    if ($newThumb -and ($newThumb -ne $savedThumb -or -not $httpsOn)) {
+        # A new access token with every new certificate, and at the switch from http://: the old token is in the
+        # browser's storage for an address that another program could serve, or could have served during the change.
+        # Before the config is saved: when this fails, the next run sees an unfinished setup and comes here again.
+        $tokenPath = Join-Path $dataDir 'token'
+        if (Test-Path -LiteralPath $tokenPath) { Remove-Item -LiteralPath $tokenPath -Force }
+        $httpsSwitched = $true
+    }
     if ($null -eq $local) { $local = [Text.Json.Nodes.JsonObject]::new() }
     if ($portChanged) { $local['port'] = [Text.Json.Nodes.JsonValue]::Create($activePort) }
     if ($newThumb) {
@@ -498,14 +558,10 @@ if ($portChanged -or $newThumb) {
     Write-Json $localPath $local
     if ($portChanged) { Write-Host "Saved port $activePort in config.local.json." }
     if ($newThumb -and -not $httpsOn) {
-        # A new access token: the old one is in the browser's storage for the http:// address, which another program
-        # could still serve. The dashboard makes the new one at its next start.
-        $tokenPath = Join-Path $dataDir 'token'
-        if (Test-Path -LiteralPath $tokenPath) { Remove-Item -LiteralPath $tokenPath -Force }
-        $httpsOn = $true; $httpsSwitched = $true; $url = Get-Url
+        $httpsOn = $true; $url = Get-Url
         Write-Host "HTTPS is on: the dashboard's address is $url now, and http:// bookmarks to it do not work any more. To undo it: Setup.ps1 -Uninstall"
     }
-    elseif ($newThumb) { Write-Host "Port $activePort has a new HTTPS certificate." }
+    elseif ($httpsSwitched) { Write-Host "Port $activePort has a new HTTPS certificate." }
     if (-not $StartAtLogon -and (Test-InstanceRunning $dataDir) -and ($portChanged -or $httpsSwitched)) {
         Write-Host "The dashboard still runs on the old $(if ($portChanged) { 'port' } else { 'address' }). Press Ctrl+C in its window and start it again."
     }
@@ -545,7 +601,7 @@ if ($StartAtLogon) {
 }
 elseif (-not (Test-InstanceRunning $dataDir)) { Write-Host "Start the dashboard by hand with: pwsh -File `"$startScript`"" }
 if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {
-    Write-Host "The switch to HTTPS made a new access token. When the dashboard runs, sign in once with: pwsh -File `"$(Join-Path $root 'tools\Open-Dashboard.ps1')`""
+    Write-Host "The new HTTPS certificate comes with a new access token. When the dashboard runs, sign in once with: pwsh -File `"$(Join-Path $root 'tools\Open-Dashboard.ps1')`""
 }
 
 if ($PlanReading) {

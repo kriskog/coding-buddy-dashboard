@@ -54,6 +54,7 @@ pwsh -NoProfile -File .\tools\Lint.ps1
 ```
 
 - The tests need no extra tools. They work on throwaway copies in your temp folder and do not change your own setup. The full run takes a few minutes; `-Filter 'setup:*'` runs one group.
+- One test is the exception, and it does not run unless you ask for it: the HTTPS end-to-end test. It runs only in an elevated PowerShell with the environment variable `CBD_TEST_HTTPS` set to `1`. It makes a certificate for `localhost` in the computer's personal store and trusted roots, binds it to a free port, reserves that address, moves all of it to a second port, and removes it again. If the run is stopped half way, these parts stay on the computer. To remove them, run `pwsh -File .\Setup.ps1 -Uninstall` in a copy of the dashboard (it also removes certificates of this feature that no port uses), or delete them by hand: `netsh http show sslcert`, `netsh http show urlacl`, and the certificates with the subject `CN=Coding Buddy Dashboard localhost`. GitHub runs this test on its throwaway runner. To run it yourself: `$env:CBD_TEST_HTTPS = '1'; pwsh -NoProfile -File .\tests\Run-Tests.ps1 -Filter 'https:*'`
 - The linters are PSScriptAnalyzer and ESLint. `tools\Lint.ps1` says how to install them.
 - Add a test for what you change. The tests are in `tests\Run-Tests.ps1`, one `Test-Case` per behaviour.
 - Fix what the linters report in the code you changed. Do not reformat code you did not change.

@@ -3537,7 +3537,23 @@ Test-Case 'https: the elevated command is exactly the checked values plus fixed 
     Assert-True (-not $fixed.Contains($RepoRoot) -and $fixed -notmatch '(?i)PSScriptRoot|-File\b|Import-Module|Invoke-Expression|Export-|SkipCertificate|ServerCertificateValidation') 'runs nothing from a folder, and weakens no check'
     Assert-True ($fixed -match "-DnsName 'localhost' " -and $fixed -match 'KeyExportPolicy NonExportable' -and $fixed.Contains('Cert:\LocalMachine\My')) 'the certificate'
     Assert-True ($fixed.Contains('2.5.29.37={text}1.3.6.1.5.5.7.3.1') -and $fixed.Contains('2.5.29.19={critical}{hex}3000')) 'for servers only, and not a certificate authority'
-    Assert-True ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text)).Length -lt 30000) 'fits in one command line'
+    # The order closes the gap in which another account could take the address: reserve (a reservation of ours stays),
+    # make sure nothing listens, bind the certificate, and remove the parts of an old port last.
+    $at = { param([string]$s) $i = $fixed.IndexOf($s); Assert-True ($i -ge 0) "the text has: $s"; $i }
+    $reserve = & $at 'http add urlacl "url=$url"'; $listen = & $at 'GetActiveTcpListeners()'; $hold = & $at '$probe.Start()'
+    $key = & $at '$cert = New-SelfSignedCertificate'; $bind = & $at '"certhash=$($cert.Thumbprint)"'
+    Assert-True ($reserve -lt $listen -and $listen -lt $hold -and $hold -lt $key -and $key -lt $bind) 'reserve, check, hold the address, make the key, bind'
+    Assert-True ($fixed.LastIndexOf('if ($oldPort) { Remove-DashHttps $oldPort $oldThumb }') -gt $bind) 'the old port keeps its parts until the new one works'
+    Assert-True ((& $at 'if ($reserved -ne ''ours'') {') -lt $reserve) 'a reservation of ours is kept, not made again'
+    Assert-True ((& $at 'Get-DashOtherReservation $port') -lt $reserve) 'other reservations for the port are refused first'
+    # For one command line: the same commands without comments and indentation.
+    $compact = Get-HttpsElevatedCommand -Port 8790 -Sid $sid -OldPort 8787 -OldThumbprint $thumb -Compact
+    [void][Management.Automation.Language.Parser]::ParseInput($compact, [ref]$null, [ref]$errors)
+    Assert-Equal @($errors).Count 0 "compact parse errors: $(@($errors) -join '; ')"
+    Assert-True ($compact.StartsWith("`$port = 8790`n`$sid = '$sid'`n") -and $compact -notmatch '(?m)^\s*#' -and $compact -notmatch '(?m)^\s+\S') 'compact: values first, no comment lines, no indentation'
+    $strip = { param([string]$t) (($t -split "`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' }) -join "`n" }
+    Assert-Equal $compact (& $strip $text) 'compact is the full text, line for line'
+    Assert-True ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($compact)).Length -lt 31000) 'fits in one command line (Windows allows 32767 characters)'
     $refused = { param([hashtable]$a) try { [void](Get-HttpsElevatedCommand @a); $false } catch { $true } }
     foreach ($bad in '80', '70000', 'abc', '8787.5', ' 8787', "8787`n", '8787; calc', '-8787', '08787x') {
         Assert-True (& $refused @{ Port = $bad; Sid = $sid }) "port refused: $bad"
@@ -3605,6 +3621,55 @@ URL Reservations:
     Assert-Equal (Find-DashReservation $reservations 8789 $sid) 'other' 'this account and a group'
     Assert-True ($null -eq (Find-DashReservation $reservations 8790 $sid)) 'no reservation'
     Assert-True ($null -eq (Find-DashReservation $reservations 878 $sid)) 'a port that only starts the same'
+    # Every other reservation for the port lets the account that it names listen behind the certificate.
+    Assert-Equal @(Find-DashOtherReservation $reservations 8787).Count 0 'only our own address: nothing else'
+    $wide = @"
+
+URL Reservations:
+-----------------
+
+    Reserved URL            : http://+:80/Temporary_Listen_Addresses/
+        User: \Everyone
+            SDDL: D:(A;;GX;;;WD)
+
+    Reserved URL            : https://+:8787/
+        User: BUILTIN\Users
+            SDDL: D:(A;;GX;;;BU)
+
+    Reserved URL            : https://*:8787/
+            SDDL: D:(A;;GX;;;BU)
+
+    Reserved URL            : http://localhost:8787/
+            SDDL: D:(A;;GX;;;WD)
+
+    Reserved URL            : HTTPS://LOCALHOST:8787/sub/
+            SDDL: D:(A;;GX;;;WD)
+
+    Reserved URL            : https://localhost:8787/
+            SDDL: D:(A;;GX;;;$sid)
+
+    Reserved URL            : https://[::1]:8788/
+            SDDL: D:(A;;GX;;;WD)
+
+    Reserved URL            : https://+:18787/
+            SDDL: D:(A;;GX;;;WD)
+
+"@
+    Assert-SetEqual @(Find-DashOtherReservation $wide 8787) @('https://+:8787/', 'https://*:8787/', 'http://localhost:8787/', 'HTTPS://LOCALHOST:8787/sub/') 'wildcard hosts, plain http and a subpath'
+    Assert-SetEqual @(Find-DashOtherReservation $wide 8788) @('https://[::1]:8788/') 'an IPv6 host'
+    Assert-Equal @(Find-DashOtherReservation $wide 8789).Count 0 'a port with none'
+    Assert-SetEqual @(Find-DashOtherReservation "`nURL Reservations:`n-----------------`n" 8787) @('?') 'a list with no address at all was not read'
+    Assert-SetEqual @(Find-DashBoundHash $bindings) @($thumb, ('CD' * 20)) 'all bound certificates'
+    # Certificates of this feature that no port uses.
+    $c1 = New-TestCert; $c2 = New-TestCert; $c3 = New-TestCert -Subject 'CN=localhost'
+    Assert-SetEqual @(Select-HttpsStray @($c1.Thumbprint) @($c1, $c2, $c3) @($c2)) @($c2.Thumbprint) 'bound ones and those of other programs do not count'
+    Assert-Equal @(Select-HttpsStray @() @() @()).Count 0 'empty stores'
+    # The setting: only a JSON true or false.
+    Assert-Equal (Get-HttpsSetting @{}) $false 'absent is off'; Assert-Equal (Get-HttpsSetting @{ https = $true }) $true 'on'; Assert-Equal (Get-HttpsSetting @{ https = $false }) $false 'off'
+    foreach ($bad in 'true', 'false', 1, 0) {
+        $msg = ''; try { [void](Get-HttpsSetting @{ https = $bad }) } catch { $msg = $_.Exception.Message }
+        Assert-True ($msg -like '*must be true or false*') "refused: $bad"
+    }
 
     $good = New-TestCert
     Assert-True ($null -eq (Get-HttpsCertProblem $good)) "a certificate as setup makes it: $(Get-HttpsCertProblem $good)"
@@ -3625,6 +3690,9 @@ URL Reservations:
     Assert-Equal (& $state @{ Trusted = $false }) 'not-trusted' 'not in the trusted roots'
     Assert-Equal (& $state @{ Reserved = $null }) 'no-reservation' 'no reservation'
     Assert-Equal (& $state @{ Reserved = 'other' }) 'no-reservation' 'reserved for others too'
+    Assert-Equal (& $state @{ Others = @('https://+:8787/') }) 'other-reservation' 'a wildcard reservation for the port'
+    Assert-Equal (& $state @{ Others = @('?') }) 'other-reservation' 'the reservations could not be read'
+    Assert-Equal (& $state @{ Others = @() }) 'ok' 'no other reservation'
     Assert-Equal (& $state @{ Cert = (New-TestCert -Days 20) }) 'expiring' '30 days ahead'
     Assert-Equal (& $state @{ Cert = (New-TestCert -Days 40) }) 'ok' 'more than 30 days left'
     Assert-Equal (& $state @{ Now = [datetime]::Now.AddYears(6) }) 'expired' 'too old'
@@ -3638,14 +3706,24 @@ URL Reservations:
         $line = Get-HttpsCheckLine $s 8787 $null
         Assert-True ($line.Level -eq 'MISSING' -and $line.Text -like 'HTTPS is on, but *The dashboard does not start. -Https repairs it.' -and $line.Text -notlike '*not known*') "$s : $($line.Text)"
     }
+    $line = Get-HttpsCheckLine 'other-reservation' 8787 $day 'https://+:8787/'
+    Assert-True ($line.Level -eq 'MISSING' -and $line.Text -like '*another address reservation (https://+:8787/)*netsh http show urlacl*does not start*' -and $line.Text -notlike '*-Https repairs*') $line.Text
+    Assert-True ((Get-HttpsCheckLine 'other-reservation' 8787 $day '?').Text -like '*could not be read*') 'a list that was not read'
     # The real questions to Windows need no rights. A port that nothing uses has no binding of the dashboard.
     $free = Get-FreePort
+    Assert-True (@(Get-DashOtherReservation $free) -notcontains '?') 'the list of reservations can be read'
+    Assert-Equal @(Get-DashOtherReservation $free).Count 0 'and has nothing for a free port'
     Assert-Equal (Get-HttpsState $free $thumb).State 'no-binding' 'a free port'
     Assert-True (Test-HttpsRemoved $free $thumb) 'nothing of this feature is there'
 }
 Test-Case 'https: the address, the origin check and the config follow the setting' {
     Assert-Equal ([CcDash.Config]::FromJson('{"https": true}').Https) $true 'on'
-    foreach ($off in '{}', '{"https": false}', '{"https": "true"}', '{"https": 1}', '{"https": null}') { Assert-Equal ([CcDash.Config]::FromJson($off).Https) $false "off: $off" }
+    foreach ($off in '{}', '{"https": false}') { Assert-Equal ([CcDash.Config]::FromJson($off).Https) $false "off: $off" }
+    # Not a boolean: refused, as the scripts refuse it. Else a script could check HTTPS and the server give plain HTTP.
+    foreach ($bad in '{"https": "true"}', '{"https": "false"}', '{"https": 1}', '{"https": null}') {
+        $msg = ''; try { [void][CcDash.Config]::FromJson($bad) } catch { $msg = $_.Exception.Message }
+        Assert-True ($msg -like '*https must be true or false*') "refused: $bad ($msg)"
+    }
     $e = New-TestEnv; $e.Cfg.Port = 8790
     $s = New-Store $e; $s.Load(); [void]$s.Scan()
     $srv = [CcDash.Server]::new($s, [CcDash.Analytics]::new($s))
@@ -3660,6 +3738,7 @@ Test-Case 'https: the address, the origin check and the config follow the settin
     # The scripts build the same address.
     $open = Get-Content -Raw (Join-Path $RepoRoot 'tools\Open-Dashboard.ps1')
     Assert-True ($open -match '\$\{scheme\}://localhost:\$port/#t=\$token' -and $open -notmatch '"http://localhost') 'Open-Dashboard.ps1 follows the setting'
+    Assert-True ($open -match '\$cfg\.https -is \[bool\]' -and $open -notmatch '\$cfg\.https -eq') 'and takes only a JSON true: "true" -eq $true is true in PowerShell'
     Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'tools\Start-Demo.ps1')) -notmatch '(?i)https') 'the demo stays on plain HTTP'
 }
 Test-Case 'https: the dashboard does not start without the certificate binding, and names the repair command' {
@@ -3673,6 +3752,18 @@ Test-Case 'https: the dashboard does not start without the certificate binding, 
     Assert-True ($text -like "*HTTPS is on in config.local.json, but port $port has no certificate binding*does not start*Setup.ps1*-Https*") $text
     Assert-True ($text -notlike '*Dashboard on*') 'it never listened'
     Assert-True (-not (Test-Path (Join-Path $app 'data\token'))) 'no access token was made'
+    # Another port than the saved one, and a setting that is not a boolean.
+    $run = { param([string[]]$More)
+        $q = Start-AppScript $app $dir (@('.\Start-Dashboard.ps1', '-NoBrowser') + $More)
+        $o = $q.StandardOutput.ReadToEndAsync(); $e = $q.StandardError.ReadToEndAsync()
+        if (-not $q.WaitForExit(90000)) { Stop-Tree $q.Id; Fail 'the dashboard started' }
+        @{ code = $q.ExitCode; text = ($o.Result + $e.Result) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' ' } }
+    $port2 = Get-FreePort
+    $r = & $run @('-Port', "$port2")
+    Assert-True ($r.code -ne 0 -and $r.text -like "*port $port2 has no certificate binding*Setup.ps1*-Https -Port $port2*") "the repair command names the port: $($r.text)"
+    [IO.File]::WriteAllText((Join-Path $app 'config.local.json'), "{ `"port`": $port, `"https`": `"true`" }", $Utf8)
+    $r = & $run @()
+    Assert-True ($r.code -ne 0 -and $r.text -like '*"https" in the config must be true or false*' -and $r.text -notlike '*Dashboard on*') "a string is refused: $($r.text)"
 }
 Test-Case 'https: without administrator rights setup prints the command and changes nothing, and uninstall cleans the config' {
     if (Test-Elevated) { Skip-Test 'this process has administrator rights: the end-to-end test covers setup' }
@@ -3692,17 +3783,53 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     # A new port needs the certificate there first.
     $port2 = Get-FreePort
     $r = Invoke-Setup $app $dir @('-Port', "$port2"); Assert-Equal $r.code 1 $r.text
-    Assert-True ($r.text -like "*`$port = $port2 *`$oldPort = $port *so the port was not changed*Setup.ps1 -Port $port2 again*") $r.text
+    Assert-True ($r.text -like "*`$port = $port2 *`$oldPort = $port *so the port was not changed*Setup.ps1 -Https -Port $port2 again*") $r.text
     Assert-Equal ([IO.File]::ReadAllText($f)) $on 'the port is not saved'
+    # A repair that fails does not say "stays on plain HTTP": the config still has HTTPS on.
+    $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*HTTPS was not repaired*still on in the config*does not start*Setup.ps1 -Https again*' -and $r.text -notlike '*stays on plain HTTP*') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($f)) $on 'the config is unchanged'
+    Assert-True (Test-Path $token) 'no new certificate, so the access token stays'
     $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 0 $r.text
     Assert-True ($r.text -like '*Removed the HTTPS certificate*plain HTTP again*') $r.text
     $c = Get-Content -Raw $f | ConvertFrom-Json
     Assert-SetEqual $c.PSObject.Properties.Name @('port', 'weeklyBudgetUsd') 'only the HTTPS keys are gone'
+    # -Https with a new port, from plain HTTP: the port is saved, and the hint keeps -Https.
+    $port3 = Get-FreePort
+    $r = Invoke-Setup $app $dir @('-Https', '-Port', "$port3"); Assert-Equal $r.code 0 $r.text
+    Assert-True ($r.text -like "*`$port = $port3 *`$oldPort = 0 *HTTPS was not set up*stays on plain HTTP*Setup.ps1 -Https -Port $port3 again*") $r.text
+    $c = Get-Content -Raw $f | ConvertFrom-Json
+    Assert-Equal $c.port $port3 'the port is saved'; Assert-True ($c.PSObject.Properties.Name -notcontains 'https') 'HTTPS is not on'
+    # A value that is not true or false is refused; the check goes on and says so.
+    [IO.File]::WriteAllText($f, "{ `"port`": $port3, `"https`": `"true`" }", $Utf8)
+    $r = Invoke-Setup $app $dir @('-Https'); Assert-True ($r.code -eq 1 -and $r.text -like '*"https" in the config must be true or false*') $r.text
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*WARNING: "https" in the config must be true or false*MISSING HTTPS is on, but*') $r.text
+    [IO.File]::WriteAllText($f, "{ `"port`": $port3 }", $Utf8)
+    # The text that runs as administrator comes from a file in this folder: not while another account can change it.
+    Add-Access $app 'S-1-5-11' 'Modify'
+    $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*-Https was not started*tools\Https.ps1*-ProtectFolder first*does not undo a change*read the command*' -and $r.text -notlike '*New-SelfSignedCertificate*') $r.text
+    $r = Invoke-Setup $app $dir @('-Https', '-ProtectFolder'); Assert-Equal $r.code 0 $r.text
+    Assert-True ($r.text -like '*Only you, SYSTEM*New-SelfSignedCertificate*HTTPS was not set up*') "with the folder closed first, setup goes on: $($r.text)"
+}
+Test-Case 'https: the folder check also holds when the test process has administrator rights' {
+    # Refused before anything is asked of Windows, so this changes nothing on any computer.
+    $dir = New-TempDir; $app = New-AppCopy @{ port = (Get-FreePort) }; $f = Join-Path $app 'config.local.json'
+    $before = [IO.File]::ReadAllText($f)
+    Add-Access $app 'S-1-5-11' 'Modify'
+    $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*-Https was not started*-ProtectFolder first*') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
 }
 Test-Case 'https: end to end with administrator rights: setup, the dashboard over HTTPS, and uninstall' {
+    # The one test that changes the computer: a trusted root certificate, a certificate binding and an address
+    # reservation, which a killed run leaves behind. So it runs only when it is asked for (CONTRIBUTING.md).
+    if ($env:CBD_TEST_HTTPS -ne '1') { Skip-Test 'changes the computer: set CBD_TEST_HTTPS=1 in an elevated PowerShell to run it' }
     if (-not (Test-Elevated)) { Skip-Test 'needs administrator rights' }
     . (Join-Path $RepoRoot 'tools\Https.ps1')
-    $dir = New-TempDir; $port = Get-FreePort; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
+    $dir = New-TempDir; $port = Get-FreePort; $port2 = Get-FreePort; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
+    if ($port2 -eq $port) { $port2 = Get-FreePort }
+    $port1 = $port
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $index = [IO.File]::ReadAllText((Join-Path $app 'www\index.html'))
     $token = Join-Path $app 'data\token'; [void][IO.Directory]::CreateDirectory((Split-Path $token)); [IO.File]::WriteAllText($token, 'made-up', $Utf8)
@@ -3719,6 +3846,18 @@ Test-Case 'https: end to end with administrator rights: setup, the dashboard ove
         Assert-True ($cert.NotAfter -gt [datetime]::Now.AddYears(4) -and $cert.NotAfter -lt [datetime]::Now.AddYears(6)) "about five years: $($cert.NotAfter)"
         $r = Invoke-Setup $app $dir @('-Https'); Assert-True ($r.code -eq 0 -and $r.text -like '*HTTPS is set up already*') $r.text
         Assert-Equal "$((Get-Content -Raw $f | ConvertFrom-Json).httpsThumbprint)" $thumb 'a second run keeps the certificate'
+
+        # A new port: the parts move, with a new certificate and so a new access token.
+        $first = $thumb; $old = $port
+        [IO.File]::WriteAllText($token, 'made-up', $Utf8)
+        $r = Invoke-Setup $app $dir @('-Port', "$port2"); Assert-Equal $r.code 0 $r.text
+        $c = Get-Content -Raw $f | ConvertFrom-Json
+        Assert-Equal $c.port $port2 'the new port is saved'; $thumb = "$($c.httpsThumbprint)"; $port = $port2
+        Assert-True ($thumb -match '\A[0-9A-F]{40}\z' -and $thumb -ne $first) 'a new certificate'
+        Assert-Equal (Get-HttpsState $port $thumb).State 'ok' 'all parts on the new port'
+        Assert-True (Test-HttpsRemoved $old $first) 'nothing is left on the old port'
+        Assert-True (-not (Test-Path $token)) 'a new certificate removes the old access token'
+        Assert-Equal @(Get-HttpsStrayCert | Where-Object { $_ -in $first, $thumb }).Count 0 'no certificate without a port'
 
         $p = Start-AppScript $app $dir @('.\Start-Dashboard.ps1', '-NoBrowser'); $out = $p.StandardOutput.ReadToEndAsync()
         for ($n = 0; $n -lt 30; $n++) { $r = Invoke-Setup $app $dir @('-Check'); if ($r.text -like '*OK The dashboard runs: https*') { break } }
@@ -3738,12 +3877,15 @@ Test-Case 'https: end to end with administrator rights: setup, the dashboard ove
     }
     finally {
         if ($p) { Stop-Tree $p.Id }
-        # Also when an assertion failed half way: remove what is there, found by the port and the saved or bound certificate.
-        try {
-            if (-not $thumb) { $thumb = "$(Get-HttpsBoundThumbprint $port)" }
-            & ([scriptblock]::Create((Get-HttpsElevatedCommand -Port $port -Sid $sid -OldThumbprint $thumb -Remove)))
+        # Also when an assertion failed half way: remove what is there on both ports, found by the port and the saved
+        # or bound certificate.
+        foreach ($x in $port1, $port2) {
+            try {
+                $t = if ($thumb) { $thumb } else { "$(Get-HttpsBoundThumbprint $x)" }
+                & ([scriptblock]::Create((Get-HttpsElevatedCommand -Port $x -Sid $sid -OldThumbprint $t -Remove)))
+            }
+            catch { Write-Host "        cleanup: $($_.Exception.Message)" -ForegroundColor Yellow }
         }
-        catch { Write-Host "        cleanup: $($_.Exception.Message)" -ForegroundColor Yellow }
     }
 }
 Test-Case 'demo: a folder that is not a demo folder is refused and left alone' {
