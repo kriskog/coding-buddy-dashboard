@@ -213,9 +213,10 @@
 
   // ---------- incognito sessions ----------
   // Per chat (key: the root session id, shared with its forks and continued transcripts):
-  // { on, name, project, folder, desc, cost, real, reportCost, hideProject, projectKey }. real: the fields the user
-  // does not hide ({ name: true }); reportCost: the reports show the real amount. Kept per browser. getJson masks
-  // every response before anything renders it, so a panel never sees a hidden value.
+  // { on, name, project, folder, desc, cost, real, reportCost, hideProject, projectKey, below }. real: the fields the user
+  // does not hide ({ name: true }); reportCost: the reports show the real amount; below: hideProject covers the folders
+  // below projectKey too (an entry of an earlier version has no below). Kept per browser. getJson masks every response
+  // before anything renders it, so a panel never sees a hidden value.
   var PRIVACY_KEY = 'ccdash_incognito';
   var HIDDEN = '–';
   var privacy = loadPrivacy();
@@ -229,24 +230,39 @@
     return privacy[sid];
   }
   function incognito(root, sid) { var e = privacyEntry(root, sid); return e && e.on ? e : null; }
-  /** True for the folder of a hidden project and every folder below it. */
-  function projectHidden(key) { return !!key && hiddenKeys().some(function (k) { return isIn(key, k); }); }
-  function hiddenKeys() {
+  /** True for the folder of a hidden project and every folder below it. An entry without "below" covers only sessions and
+      projects in the folder itself, as it did when it was saved. */
+  function projectHidden(key) { return !!key && hidingEntries().some(function (e) { return covers(e, key); }); }
+  function covers(e, key) { return !!key && (e.below ? isIn(key, e.projectKey) : key === e.projectKey); }
+  function hidingEntries() {
     return Object.keys(privacy).map(function (k) { return privacy[k]; })
-      .filter(function (e) { return e && e.on && e.hideProject && e.projectKey; }).map(function (e) { return e.projectKey; });
+      .filter(function (e) { return e && e.on && e.hideProject && e.projectKey; });
   }
   function isIn(key, folder) { return (key + '\\').indexOf(folder.replace(/\\$/, '') + '\\') === 0; }
-  function anyProjectHidden() { return hiddenKeys().length > 0; }
+  function anyProjectHidden() { return hidingEntries().length > 0; }
   /** True for a session or project row of a hidden project, also when the session is in its folder now (cwdKey). A row with no
       project counts as hidden while any project is. */
   function rowHidden(x) { return x.projectKey ? projectHidden(x.projectKey) || projectHidden(x.cwdKey) : anyProjectHidden(); }
-  /** True for an edited file in a hidden project, whatever session edited it. A folder the server could not name counts as hidden. */
-  function fileHidden(f) { return f.folder ? projectHidden(f.folder) : anyProjectHidden(); }
-  /** A Git diff covers the whole repository: hidden when it is in a hidden project, or has one in it. */
+  /** True for an edited file in a hidden project, whatever session edited it. A folder the server could not name counts as hidden.
+      The files of a project are in the folders below it too, so this does not look at "below". */
+  function fileHidden(f) { return f.folder ? inHiddenFolder(f.folder) : anyProjectHidden(); }
+  function inHiddenFolder(folder) { return !!folder && hidingEntries().some(function (e) { return isIn(folder, e.projectKey); }); }
+  /** Why a Git diff is hidden, or null. It covers the whole repository: hidden when it is in a hidden project, or has one in it. */
   function gitHidden(d) {
-    if (!anyProjectHidden()) return false;
-    return !d.folder || !d.repoFolder || projectHidden(d.folder) || projectHidden(d.repoFolder) ||
-      hiddenKeys().some(function (k) { return isIn(k, d.repoFolder); });
+    if (!anyProjectHidden()) return null;
+    if (inHiddenFolder(d.folder) || inHiddenFolder(d.repoFolder) ||
+      (d.repoFolder && hidingEntries().some(function (e) { return isIn(e.projectKey, d.repoFolder); }))) return 'Hidden: this repository has files of a hidden project';
+    return d.folder && d.repoFolder ? null : 'Hidden while a project is hidden';
+  }
+  /** The entries that hide this session through their project choice. */
+  function hiddenBy(d) { return hidingEntries().filter(function (e) { return covers(e, d.projectKey) || covers(e, d.cwdKey); }); }
+  /** Turns the project choice off on each of them. Their own sessions stay incognito. */
+  function showProjectAgain(d) { hiddenBy(d).forEach(function (e) { e.hideProject = false; }); savePrivacy(); }
+  /** First state of the "hide the project" box. A drive root or the home folder holds nearly every project, so there it is on
+      only when the user saved it like that. */
+  function hidesProject(e, d) {
+    if (!(d.projectKey || e.projectKey) || e.hideProject === false) return false;
+    return !d.broadFolder || !!(e.hideProject && e.below);
   }
   /** Leaves out the files of hidden projects. The totals then count what is left. */
   function maskChanges(d) {
@@ -310,8 +326,9 @@
       });
     } else if (path === '/api/diff') {
       if (d.source === 'transcript' && d.files) maskChanges(d);
-      if (d.source === 'git' && d.repo && gitHidden(d)) {
-        d.repo = false; d.reason = 'Hidden: this repository has files of a hidden project';
+      var why = d.source === 'git' && d.repo ? gitHidden(d) : null;
+      if (why) {
+        d.repo = false; d.reason = why;
         d.branch = null; d.stat = ''; d.lines = []; d.untracked = [];
       }
     } else if (path === '/api/session') {
@@ -327,6 +344,11 @@
     } else if (path === '/api/report') {
       d.projectsAll = (d.projectsAll || []).filter(projOk);
       d.projectsFilter = (d.projectsFilter || []).filter(function (k) { return !projectHidden(k); });
+      // The server counts tools over all sessions, and a tool can be named after a project (an MCP tool): leave the table out.
+      if (anyProjectHidden()) {
+        d.toolsAll = []; d.toolsHidden = true;
+        (d.periods || []).forEach(function (p) { p.tools = []; });
+      }
       (d.periods || []).forEach(function (p) { p.projects = (p.projects || []).filter(projOk); });
       d.sessionsAll = (d.sessionsAll || []).filter(function (x) { return incognito(x.sid) || !rowHidden(x); });
       d.sessionsAll.forEach(function (x) {
@@ -1391,6 +1413,15 @@
     D.btnReport = h('button', { type: 'button', class: 'btn', title: 'Open the report for this session\'s time range and project' }, 'Open in report');
     D.btnInc = h('button', { type: 'button', class: 'btn', 'aria-expanded': 'false', title: 'Show this session under another name, folder and amount' }, 'Incognito');
     buildIncognitoForm();
+    D.again = h('button', { type: 'button', class: 'btn' }, 'Show this project again');
+    D.againText = h('span', { text: 'Hidden because the project of another session is hidden.' });
+    D.hid = h('div', { class: 'd-hid', hidden: true }, D.againText, D.again);
+    D.again.addEventListener('click', function () {
+      if (!detailData) return;
+      showProjectAgain(detailData);
+      D.btnInc.focus({ preventScroll: true });
+      privacyChanged();
+    });
     D.tiles = h('div', { class: 'tiles' });
     D.tTok = h('button', { type: 'button', 'aria-pressed': 'true' }, 'Tokens');
     D.tVal = h('button', { type: 'button', 'aria-pressed': 'false' }, 'Value');
@@ -1421,6 +1452,7 @@
 
     D.body = h('div', null,
       D.facts,
+      D.hid,
       h('div', { class: 'd-actions' }, D.btnDiff, D.btnReport, D.btnInc),
       D.inc,
       D.tiles,
@@ -1448,6 +1480,8 @@
   function buildIncognitoForm() {
     D.incIn = {}; D.incHide = {};
     D.incProj = h('input', { type: 'checkbox' });
+    D.incFolder = h('span', { class: 'mono' });
+    D.incNote = h('p', { class: 'd-note warn', hidden: true });
     D.incCost = h('input', { type: 'checkbox' });
     D.incSave = h('button', { type: 'submit', class: 'btn primary' });
     D.incOff = h('button', { type: 'button', class: 'btn' }, 'Turn off');
@@ -1461,7 +1495,9 @@
         return h('div', { class: 'd-inc-row' }, hide ? h('label', null, hide, h('span', { text: f[1] })) : h('span', { text: f[1] }), D.incIn[f[0]]);
       }),
       h('label', { class: 'd-inc-check' }, D.incCost, h('span', { text: 'Show the real amount in reports' })),
-      h('label', { class: 'd-inc-check' }, D.incProj, h('span', { text: 'Also hide the real project: its other sessions, reports, activity, edited files and diffs' })),
+      h('label', { class: 'd-inc-check' }, D.incProj, h('span', null, 'Also hide the real project ', D.incFolder,
+        ' and all folders below it: other sessions, reports, activity, edited files and diffs')),
+      D.incNote,
       h('p', { class: 'd-note', text: 'Covers this chat and its forks. They are also left out of the activity feed, diff and edited files. Totals still include it. Kept in this browser only.' }),
       h('div', { class: 'd-actions' }, D.incSave, D.incOff));
     D.btnInc.addEventListener('click', function () { showIncognitoForm(D.inc.hidden); });
@@ -1477,12 +1513,21 @@
     on = !!(on && detailData);
     D.inc.hidden = !on;
     D.btnInc.setAttribute('aria-expanded', on ? 'true' : 'false');
+    setText(D.incFolder, ''); // the real folder is on the page only while the form is open
     if (!on) return;
     var e = privacyEntry(detailData.root, detailData.sid) || {};
+    var folder = detailData.projectKey || e.projectKey || '';
     INC_FIELDS.forEach(function (f) { D.incIn[f[0]].value = e[f[0]] || ''; });
     Object.keys(D.incHide).forEach(function (k) { D.incHide[k].checked = !showsReal(e, k); });
     D.incCost.checked = !!e.reportCost;
-    D.incProj.checked = e.hideProject !== false;
+    setText(D.incFolder, folder);
+    D.incProj.checked = hidesProject(e, detailData);
+    D.incProj.disabled = !folder;
+    var note = !folder ? 'The project folder of this session is not known, so only this chat is hidden.'
+      : detailData.broadFolder ? 'This folder is a drive root or your home folder, or contains it. Ticked, the box hides every project below it.'
+        : e.on && e.hideProject && !e.below ? 'Saved by an earlier version: it hides only the other sessions in this folder itself. Save to include the folders below it.' : '';
+    setText(D.incNote, note);
+    D.incNote.hidden = !note;
     syncIncognitoForm();
     setText(D.incSave, e.on ? 'Save' : 'Turn on');
     D.incOff.hidden = !e.on;
@@ -1492,7 +1537,7 @@
     if (!detailData) return;
     var old = privacyEntry(detailData.root, detailData.sid) || {};
     // While this chat is incognito, the loaded data has no real project key: keep the stored one.
-    var e = { on: on, real: {}, reportCost: D.incCost.checked, hideProject: D.incProj.checked, projectKey: detailData.projectKey || old.projectKey };
+    var e = { on: on, real: {}, reportCost: D.incCost.checked, hideProject: D.incProj.checked, projectKey: detailData.projectKey || old.projectKey, below: true };
     INC_FIELDS.forEach(function (f) { e[f[0]] = D.incIn[f[0]].value.trim(); });
     Object.keys(D.incHide).forEach(function (k) { if (!D.incHide[k].checked) e.real[k] = true; });
     privacy[detailData.root || detailData.sid] = e;
@@ -1508,7 +1553,7 @@
     detailData = null;
     setText(D.name, name || 'Loading…');
     setText(D.sub, '');
-    D.msg.hidden = true; D.body.hidden = false;
+    D.msg.hidden = true; D.hid.hidden = true; D.body.hidden = false;
     replace(D.facts, h('dt', null, skel('w4')), h('dd', null, skel('w8')), h('dt', null, skel('w4')), h('dd', null, skel('w8')));
     replace(D.tiles, [0, 1, 2, 3].map(function () { return h('div', { class: 'tile' }, h('div', { class: 'v' }, skel('w4')), h('div', { class: 'l' }, skel('w5'))); }));
     replace(D.mix, h('div', { class: 'bigbar' }, h('span', { class: 'skel full', style: { height: '12px' } })));
@@ -1587,6 +1632,8 @@
     D.btnDiff.disabled = !findSession(d.sid) || !!d.incognito;
     D.btnReport.disabled = !!d.incognito;
     setText(D.btnInc, d.incognito && !d.incognito.byProject ? 'Incognito: on' : 'Incognito');
+    // Someone may see this view on a shared screen: no real name here.
+    D.hid.hidden = !(d.incognito && d.incognito.byProject && hiddenBy(d).length);
 
     dsec('facts', {
       p: d.project, b: d.branch, g: d.git, m: (d.models || []).map(function (x) { return shortModel(x.model); }), e: d.entry, st: d.startedAt, fs: d.firstStep,
@@ -2381,6 +2428,7 @@
   }
 
   function toolsTable(d, periods, hasSplit) {
+    if (d.toolsHidden) return h('p', { class: 'muted', text: 'Left out while a project is hidden: tool names can name it.' });
     var list = d.toolsAll || [];
     // Share of all tool calls in the range (periods count every call, toolsAll only the top 40).
     var total = periods.reduce(function (a, p) { return a + num(p.toolCalls); }, 0);

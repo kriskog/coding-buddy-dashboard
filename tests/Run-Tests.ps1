@@ -2655,6 +2655,20 @@ Test-Case 'incognito: a Git diff names its folder and the top folder of its repo
     Assert-Equal $top.folder $key 'folder'; Assert-Equal $top.repoFolder $key 'top folder'
     Assert-Equal $deep.folder ([CcDash.Store]::ProjectKey($sub)) 'folder below'; Assert-Equal $deep.repoFolder $key 'top folder from below'
 }
+Test-Case 'incognito: a session says when its project folder is a drive root or the home folder' {
+    foreach ($c in @('C:\', $true), @('c:/', $true), @('D:\', $true), @('\\server\share', $true), @('C:\Homes\ann', $true), @('c:/homes/ANN/', $true), @('C:\Homes', $true),
+        @('C:\Homes\ann\work', $false), @('C:\Homes\anna', $false), @('C:\Homes\an', $false), @('C:\work', $false), @('\\server\share\work', $false), @('', $false)) {
+        Assert-Equal ([CcDash.Store]::IsBroadFolder($c[0], 'C:\Homes\ann')) $c[1] "folder '$($c[0])'"
+    }
+    Assert-True (-not [CcDash.Store]::IsBroadFolder('C:\work', '')) 'no home folder known'
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'BR') @((New-StdStepLine -Sid BR -Ts $T0 -MsgId br1 -Cwd 'C:\'))
+    Add-Lines (Get-TranscriptPath $e 'BW') @((New-StdStepLine -Sid BW -Ts $T0 -MsgId bw1 -Cwd 'C:\work\alpha'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    Assert-Equal (ConvertTo-Plain ($an.Session('BR'))).broadFolder $true 'drive root'
+    Assert-Equal (ConvertTo-Plain ($an.Session('BW'))).broadFolder $false 'normal folder'
+}
 Test-Case 'incognito: the page shows nothing of a hidden project, also for its other sessions' {
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
     # Everything of the hidden project has "hushed" in it. HA is the incognito session, HB and HC (in a subfolder) are not.
@@ -2669,7 +2683,7 @@ Test-Case 'incognito: the page shows nothing of a hidden project, also for its o
         $dir = $cwd -replace '[^A-Za-z0-9]', '-'
         $n = 0
         Add-Lines (Get-TranscriptPath $e $sid $dir) @((New-TitleLine $sid "$word title $sid"), (New-UserLine -Sid $sid -Uuid "u$sid" -Ts ($t + $i) -Cwd $cwd -Content "$word prompt $sid"),
-            (New-StdStepLine -Sid $sid -Ts ($t + 10 + $i) -MsgId "m$sid" -Cwd $cwd -Tools @((New-TextBlock "$word reply $sid"); foreach ($f in $files) { New-ToolUse "t$sid$($f.Length)" 'Edit' @{ file_path = $f } }))
+            (New-StdStepLine -Sid $sid -Ts ($t + 10 + $i) -MsgId "m$sid" -Cwd $cwd -Tools @((New-TextBlock "$word reply $sid"); New-ToolUse "x$sid" "mcp__srv__${word}_look" @{ }; foreach ($f in $files) { New-ToolUse "t$sid$($f.Length)" 'Edit' @{ file_path = $f } }))
             foreach ($f in $files) { $n++; New-EditResultLine -Sid $sid -Uuid "e$sid$n" -Ts ($t + 20 + $i) -Cwd $cwd -Result @{ filePath = $f; structuredPatch = @((New-Patch @('+x'))) } })
     }
     Write-LiveSession $e "$PID.json" $PID 'HB' 'busy' 'hushed live name' 'C:\work\hushed'
@@ -2684,7 +2698,8 @@ Test-Case 'incognito: the page shows nothing of a hidden project, also for its o
     $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
     $mask = [regex]::Match($js, '(?s)  function privacyEntry\(root, sid\).*?(?=  /\*\* Shows a change at once)').Value
     $hiddenDiff = [regex]::Match($js, '(?s)  function hiddenDiff\(sid\).*?(?=  function sessionWho\()').Value
-    Assert-True ($mask -like '*function applyPrivacy(url, d)*' -and $hiddenDiff) 'the page code was found'
+    $toolsTable = [regex]::Match($js, '(?s)  function toolsTable\(.*?(?=  function footnotes\()').Value
+    Assert-True ($mask -like '*function applyPrivacy(url, d)*' -and $hiddenDiff -and $toolsTable) 'the page code was found'
     Assert-True ($js -match 'return applyPrivacy\(url, d\);') 'every answer goes through it'
     Assert-True ($js -match "var copy = \`$\('report'\)\.cloneNode\(true\);") 'the export takes what the masked page shows'
     $dir = New-TempDir
@@ -2700,6 +2715,12 @@ function findSession(sid) { return cards.filter(function (x) { return x.sid === 
 function renderDiffMsg(m) { message = m; }
 $mask
 $hiddenDiff
+var SHOW_ROWS = 10;
+function h(tag, props) { return { tag: tag, props: props, kids: Array.prototype.slice.call(arguments, 2) }; }
+function fmtInt(v) { return String(v); }
+function fmtPct(v) { return String(v); }
+function collapsible(x) { return x; }
+$toolsTable
 function answers(entry, times) {
   privacy = entry ? { HA: entry } : {};
   var all = JSON.parse(text);
@@ -2709,7 +2730,7 @@ function answers(entry, times) {
 // The keys stay in the data of the page, but nothing shows them.
 function shown(d) { return JSON.stringify(d, function (k, v) { return k === 'projectKey' || k === 'cwdKey' ? undefined : v; }); }
 function sids(list) { return list.map(function (x) { return x.sid; }).filter(function (x, i, a) { return a.indexOf(x) === i; }).sort().join(); }
-var on = { on: true, hideProject: true, projectKey: 'c:\\work\\hushed' };
+var on = { on: true, hideProject: true, projectKey: 'c:\\work\\hushed', below: true };
 
 [1, 2].forEach(function (times) {
   var all = answers(on, times);
@@ -2718,9 +2739,11 @@ var on = { on: true, hideProject: true, projectKey: 'c:\\work\\hushed' };
   assert.strictEqual(sids(report.sessionsAll), 'HA,OK');
   assert.strictEqual(report.projectsAll.length, 1);
   assert.strictEqual(report.sessionsTotal, 4);
+  assert.ok(report.toolsHidden && !report.toolsAll.length && report.periods.every(function (p) { return !p.tools.length; }));
+  assert.ok(/^Left out/.test(toolsTable(report, report.periods, true).props.text));
   assert.strictEqual(all['/api/projects?from=1'].projects.length, 1);
   assert.strictEqual(sids(all['/api/feed'].items), 'OK');
-  assert.strictEqual(all['/api/feed'].items.filter(function (x) { return x.kind === 'tool'; }).length, 1);
+  assert.strictEqual(all['/api/feed'].items.filter(function (x) { return x.kind === 'tool'; }).length, 2);
   assert.strictEqual(live.touched.map(function (f) { return f.name; }).join(), 'plain-OK.txt');
   assert.strictEqual(sids(live.sessions), 'HA,HB,HC,OK');
   assert.strictEqual(live.cacheSummary.nextExpiry.name, 'Private session');
@@ -2738,6 +2761,32 @@ var own = answers({ on: true, hideProject: false, projectKey: on.projectKey }, 1
 assert.strictEqual(sids(own['/api/report?from=1'].sessionsAll), 'HA,HB,HC,OK');
 assert.strictEqual(sids(own['/api/feed'].items), 'HB,HC,OK');
 
+assert.ok(JSON.stringify(toolsTable(own['/api/report?from=1'], [], false)).indexOf('hushed_look') > 0, 'the tools show when no project is hidden');
+
+// An entry of an earlier version covers only the folder itself. Its files are in the folders below too.
+var old = { on: true, hideProject: true, projectKey: on.projectKey }, before = answers(old, 2);
+assert.strictEqual(sids(before['/api/report?from=1'].sessionsAll), 'HA,HC,OK');
+assert.ok(before['/api/session?sid=HB'].incognito.byProject && !before['/api/session?sid=HC'].incognito);
+assert.ok(fileHidden({ folder: 'c:\\work\\hushed\\src' }) && !fileHidden({ folder: 'c:\\work\\hush' }));
+
+// The box: on by default, but not for a drive root or the home folder, and not without a folder.
+var usual = { projectKey: 'c:\\work\\hush', broadFolder: false }, broad = { projectKey: 'c:\\', broadFolder: true };
+assert.ok(hidesProject({}, usual) && hidesProject(old, usual) && !hidesProject({ hideProject: false }, usual));
+assert.ok(!hidesProject({}, broad) && !hidesProject(old, broad) && hidesProject({ hideProject: true, below: true }, broad));
+assert.ok(!hidesProject({}, { projectKey: '' }) && hidesProject(on, { projectKey: null }));
+
+// Undo from another session: every entry that covers it, and no other. The incognito sessions stay incognito.
+privacy = { a: { on: true, hideProject: true, projectKey: 'c:\\work\\hushed', below: true }, b: { on: true, hideProject: true, projectKey: 'c:\\work', below: true },
+  c: { on: true, hideProject: true, projectKey: 'c:\\work\\hushed\\hushed-sub' }, d: { on: true, hideProject: true, projectKey: 'c:\\work\\hushed' },
+  e: { on: true, hideProject: true, projectKey: 'd:\\far', below: true }, f: { on: true, hideProject: true, projectKey: 'c:\\other', below: true } };
+var hc = JSON.parse(text)['/api/session?sid=HC'];
+hc.cwdKey = 'd:\\far\\x';
+applyPrivacy('/api/session', hc);
+assert.ok(hc.incognito.byProject && hiddenBy(hc).length === 4);
+showProjectAgain(hc);
+assert.strictEqual(Object.keys(privacy).filter(function (k) { return privacy[k].hideProject; }).join(), 'd,f');
+assert.ok(Object.keys(privacy).every(function (k) { return privacy[k].on; }) && !rowHidden(hc) && !hiddenBy(hc).length);
+
 // A row with no project is hidden while a project is.
 privacy = { HA: on };
 var odd = function () { return [{ sid: 'odd', project: '(unknown)', projectKey: '' }]; };
@@ -2753,12 +2802,14 @@ assert.ok(links.parent === null && links.children.length === 0);
 // Git: the whole repository counts.
 function git(folder, repoFolder) {
   var d = applyPrivacy('/api/diff', { source: 'git', repo: true, folder: folder, repoFolder: repoFolder, branch: 'b', stat: 's', lines: ['+x'], untracked: ['u'] });
-  return d.repo ? d.lines.length === 1 : !(d.lines.length || d.untracked.length || d.stat || d.branch) && 'hidden';
+  return d.repo ? d.lines.length === 1 : !(d.lines.length || d.untracked.length || d.stat || d.branch) && (/hidden project$/.test(d.reason) ? 'hidden' : d.reason);
 }
 assert.strictEqual(git('c:\\work\\hushed', 'c:\\work\\hushed'), 'hidden');
 assert.strictEqual(git('c:\\work\\hushed\\sub', 'c:\\work\\hushed\\sub'), 'hidden');
 assert.strictEqual(git('c:\\work\\hush', 'c:\\work'), 'hidden');
-assert.strictEqual(git('c:\\work\\hush', null), 'hidden');
+assert.strictEqual(git('c:\\work\\hush', null), 'Hidden while a project is hidden');
+assert.strictEqual(git(null, null), 'Hidden while a project is hidden');
+assert.strictEqual(git('c:\\work\\hushed', null), 'hidden');
 assert.strictEqual(git('c:\\work\\hush', 'c:\\work\\hush'), true);
 privacy = {};
 assert.strictEqual(git('c:\\work\\hushed', null), true);
@@ -2881,6 +2932,106 @@ Test-Case 'redact: a long line with thousands of pairs is fast, and one with too
     Assert-True ($sw.ElapsedMilliseconds -lt 2000) "took $($sw.ElapsedMilliseconds) ms"
     $r = [CcDash.Analytics]::Redact(('a=' * ([CcDash.Analytics]::RedactMaxKeys + 1)) + "b $tok=$v")
     Assert-True ($r.StartsWith('[hidden: ') -and -not $r.Contains($v)) 'nothing is shown above the limit'
+}
+# Each case: the text, and what is left of it. The second list stays as it is.
+function Assert-Masked($Cases, $Same) {
+    foreach ($c in $Cases) { Assert-Equal ([CcDash.Analytics]::Redact($c[0])) $c[1] 'masked' }
+    foreach ($s in $Same) { Assert-Equal ([CcDash.Analytics]::Redact($s)) $s "unchanged: $s" }
+}
+Test-Case 'redact: a key can start with an underscore or a digit' {
+    $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'
+    Assert-Masked @(
+        @("//registry.example.com/:_auth$($tok.Replace('t', 'T'))=$v", "//registry.example.com/:_auth$($tok.Replace('t', 'T'))=[redacted]"),
+        @("_$pw=$v", "_$pw=[redacted]"),
+        @("__$tok = '$v'", "__$tok = [redacted]"),
+        @("2FA_SEC$('RET')=$v", "2FA_SEC$('RET')=[redacted]"),
+        @("{`"_$pw`":`"$v`"}", "{`"_$pw`":[redacted]}")
+    ) @('12:30:45', '_max_tokens=5', '__name__ = "main"', '_tokenizer: bpe', '3: three', 'C:\work\alpha\a.txt:12: x = 1', '@@ -1,2 +3,4 @@', '2024-01-02T10:20:30Z', '{"1":"one","_id":7}')
+}
+Test-Case 'redact: the value after a type is masked' {
+    $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $m = '[redacted]'
+    Assert-Masked @(
+        @("${pw}: str = `"$v`"", "${pw}: $m = $m"),
+        @("${pw}: str = $v", "${pw}: $m = $m"),
+        @("${pw}: str=`"$v x`"", "${pw}: $m$m"),
+        @("const ${tok}: string = '$v';", "const ${tok}: $m = $m;"),
+        @("let ${tok}: string | null = '$v';", "let ${tok}: $m | null = $m;"),
+        @("${tok}: Optional[str] = '$v'", "${tok}: $m = $m"),
+        @("${tok}: Dict[str, str] = '$v'", "${tok}: $m, str] = $m"),
+        @("const ${tok}: &'static str = `"$v`";", "const ${tok}: $m'static str = $m;"),
+        @("def f(${pw}: str = '$v', user: str = 'ann')", "def f(${pw}: $m = $m, user: str = 'ann')"),
+        @("def f(${pw}: str, user: str = 'ann')", "def f(${pw}: $m, user: str = 'ann')")
+    ) @('name: str = "ann"', 'const count: number = 5;', 'max_tokens: int = 4096', 'tokenizer: str = "bpe"')
+}
+Test-Case 'redact: comparisons and lambdas are not assignments' {
+    $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'
+    Assert-Masked @(
+        @("'$pw' => '$v'", "'$pw' => [redacted]"),
+        @(":$tok => `"$v`",", ":$tok => [redacted],"),
+        @("if ($tok === '$v')", "if ($tok === [redacted])"),
+        @("if ($tok === other) $pw = $v", "if ($tok === other) $pw = [redacted]")
+    ) @("if ($tok === expected) {", "if ($tok == expected) {", "if ($tok !== expected) {", "if ($pw != other) {", "list.map($tok => $tok.Length)", "$tok => { use(it); }",
+        'if (count == 3)', '$h = @{ Name = ''x''; Count = 3 }', "'name' => 'ann'")
+}
+Test-Case 'redact: a passphrase of several words and an open quote are masked to the end of the line' {
+    $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $phrase = 'pass' + 'phrase'; $words = 'correct', 'horse', 'battery' -join ' '
+    Assert-Masked @(
+        @("${phrase}: $words`nnext line", "${phrase}: [redacted]`nnext line"),
+        @("SSH_$($phrase.ToUpper())=$words", "SSH_$($phrase.ToUpper())=[redacted]"),
+        @("-${phrase}: $words", "-${phrase}: [redacted]"),
+        @("{`"$phrase`":`"$words`",`"x`":1}", "{`"$phrase`":[redacted],`"x`":1}"),
+        @("tool --$phrase=$v run", "tool --$phrase=[redacted] run"),
+        @("$pw = `"$v and more`nnext line", "$pw = [redacted]`nnext line"),
+        @("$tok='$v and more`nnext line", "$tok=[redacted]`nnext line"),
+        @("{\`"$tok\`": \`"$v and more", "{\`"$tok\`": [redacted]"),
+        @("tool --$pw `"$v and more", "tool --$pw [redacted]")
+    ) @("passphrases: one two three", 'title: "an open quote', "note = 'an open quote", 'The passphrase is stored elsewhere')
+}
+Test-Case 'redact: a cookie list with a quoted value and other Authorization headers are masked' {
+    $v = 'Zq9' * 3; $auth = 'Author' + 'ization'; $m = '[redacted]'
+    Assert-Masked @(
+        @("Cookie: a=`"$v`"; b=$v", "Cookie: $m"),
+        @("Cookie: a=1; b=`"$v`"; c=$v`nHost: example.com", "Cookie: $m`nHost: example.com"),
+        @("curl -H 'Cookie: a=`"$v`"; b=$v' https://example.com", "curl -H 'Cookie: $m' https://example.com"),
+        @("curl -H `"Cookie: a=\`"$v\`"; b=$v`" https://example.com", "curl -H `"Cookie: $m`" https://example.com"),
+        @("curl -H `"Cookie: a=$v`" -H `"X: y`" https://example.com", "curl -H `"Cookie: $m`" -H `"X: y`" https://example.com"),
+        @("${auth}: $v", "${auth}: $m"),
+        @("${auth}: $('abcde' * 5)", "${auth}: $m"),
+        @("curl -H '${auth}: $v' https://example.com", "curl -H '${auth}: $m' https://example.com"),
+        @("{`"$auth`":`"$v`",`"x`":1}", "{`"$auth`":`"$m`",`"x`":1}"),
+        @("${auth}: ApiKey $v", "${auth}: ApiKey $m"),
+        @("${auth}: Custom $v", "${auth}: Custom $m"),
+        @("${auth}: Digest username=`"ann`", realm=`"r`", response=`"$v`"", "${auth}: Digest $m"),
+        @("curl -H '${auth}: Digest username=`"ann`", response=`"$v`"' https://example.com", "curl -H '${auth}: Digest $m' https://example.com")
+    ) @("${auth}: see the docs", "${auth}: required", "${auth}: https://example.com/docs/page1", "$auth = getHeader(request1)", "${auth}: Digest is an old scheme",
+        "${auth}: string = null", 'Cookie settings: a="b"; c=d')
+}
+Test-Case 'redact: a flag with an underscore takes the next word' {
+    $v = 'Zq9' * 3; $pw = 'pass' + 'word'; $m = '[redacted]'
+    Assert-Masked @(
+        @("tool --db_$pw $v run", "tool --db_$pw $m run"),
+        @("tool --db_$pw '$v x' run", "tool --db_$pw $m run"),
+        @("tool --aws_secret_access_$('key') $v", "tool --aws_secret_access_$('key') $m"),
+        @("Set-It -Db$($pw.Replace('p', 'P')) $v -Force", "Set-It -Db$($pw.Replace('p', 'P')) $m -Force")
+    ) @('tool --max_tokens 5 run', 'tool --out_file a.txt', "tool --${pw}_file C:\work\a.txt", "tool --ask_$pw --verbose", 'git log --name_only x', 'tool --tokenizer_name bpe')
+}
+Test-Case 'redact: the host stays when the user of a URL is named like a secret' {
+    $v = 'Zq9' * 3; $user = 'x-access-' + 'token'
+    Assert-Masked @(
+        @("git clone https://${user}:$v@example.com/x.git", "git clone https://${user}:[redacted]@example.com/x.git"),
+        @("https://${user}:$v@example.com", "https://${user}:[redacted]@example.com"),
+        @("https://${user}:a@$v@example.com/x", "https://${user}:[redacted]"),
+        @("${user}: [redacted]@$v", "${user}: [redacted]")
+    ) @('https://example.com:8080/x', 'https://example.com/a?b=c', 'C:\work\alpha\a.txt')
+}
+Test-Case 'redact: long lines of quotes, flags and headers stay fast' {
+    $pw = 'pass' + 'word'; $auth = 'Author' + 'ization'
+    foreach ($part in "$pw='", "$pw=\`"", "$pw=`"\`"", 'Cookie: a="', 'Cookie: a="b";', "${auth}: ab ", "${auth}: a b=`"", ' --a_b c', '_', '1:', "${pw}: a | b", "${pw}: a, b") {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        [void][CcDash.Analytics]::Redact($part * 20000)
+        $sw.Stop()
+        Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$part took $($sw.ElapsedMilliseconds) ms"
+    }
 }
 Test-Case 'live: secrets in the names of edited files are masked' {
     $e = New-TestEnv

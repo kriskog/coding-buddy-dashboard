@@ -1277,6 +1277,18 @@ namespace CcDash
             return OperatingSystem.IsWindows() ? t.ToLowerInvariant() : t;
         }
 
+        /// <summary>
+        /// True for a drive root, the top of a network share, the home folder and the folders above it. Nearly every project is
+        /// below such a folder, so the page does not offer to hide it by default. Compares text only.
+        /// </summary>
+        public static bool IsBroadFolder(string folder, string home)
+        {
+            var key = ProjectKey(folder);
+            if (key.Length == 0) return false;
+            if (key == ProjectKey(Path.GetPathRoot(key))) return true;
+            return (ProjectKey(home) + Path.DirectorySeparatorChar).StartsWith(key + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
+
         Dictionary<string, string> _labels;
         int _labelsFor = -1;
 
