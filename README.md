@@ -48,14 +48,19 @@ Set up the dashboard from https://github.com/kriskog/coding-buddy-dashboard on t
 
 These steps do the same without `Setup.ps1`, and explain each part.
 
-1. Install PowerShell 7 and Git, if you do not have them:
+1. Install PowerShell 7, if you do not have it:
 
    ```powershell
    winget install --id Microsoft.PowerShell -e
+   ```
+
+   Install Git only if you clone the repository in step 2, or use [`gitDiffFolders`](#changes-panel):
+
+   ```powershell
    winget install --id Git.Git -e
    ```
 
-2. Clone the repository to a folder you keep, for example `$HOME\coding-buddy-dashboard` (other accounts on the computer can change files in a new folder on `C:\`, and the scripts run as you). The scheduled task and the status line point to this folder, so do not move it later. In another place, run `pwsh -File .\Setup.ps1 -ProtectFolder` to let only you, SYSTEM and Administrators use the folder. It does not cover a parent folder that others can rename; `Setup.ps1 -Check` tells you about that.
+2. Clone the repository to a folder you keep, or extract the zip of the latest release there (see [`SETUP.md`](SETUP.md)). An example is `$HOME\coding-buddy-dashboard` (other accounts on the computer can change files in a new folder on `C:\`, and the scripts run as you). The scheduled task and the status line point to this folder, so do not move it later. In another place, run `pwsh -File .\Setup.ps1 -ProtectFolder` to let only you, SYSTEM and Administrators use the folder. It does not cover a parent folder that others can rename; `Setup.ps1 -Check` tells you about that.
 
    ```powershell
    git clone https://github.com/kriskog/coding-buddy-dashboard "$HOME\coding-buddy-dashboard"
@@ -179,7 +184,7 @@ git -C "$HOME\coding-buddy-dashboard" pull
 pwsh -File "$HOME\coding-buddy-dashboard\tools\Register-StartupTask.ps1" -Restart
 ```
 
-The derived store in `data\` stays. If you start the dashboard by hand, press Ctrl+C and start it again instead of the second command. For an update from a zip, see [`SETUP.md`](SETUP.md#update).
+The derived store in `data\` stays. The first start after an update from version 1.0.1 or older reads all transcripts once more, to add notebook edits and some file edits that the old version did not count. Sessions whose transcript is gone keep the counts they had. If you start the dashboard by hand, press Ctrl+C and start it again instead of the second command. For an update from a zip, see [`SETUP.md`](SETUP.md#update).
 
 ### Uninstall
 
@@ -216,10 +221,10 @@ The first start reads all transcripts. On a large history (hundreds of MB) that 
 
 **Live**
 - 5-hour and weekly gauges. Each window's estimated value against your budget (see below).
-- Sessions. Live sessions come from `~/.claude/sessions/<pid>.json` (only running processes), and the 30 latest sessions that ended in the last 7 days are listed too. For each session: status, model, output tokens/min, total tokens, estimated value and context size. Not listed as live: the run of the plan reading task, and sessions in `plugins\data` of the Claude Code folder, where plugins start their own short background runs.
+- Sessions. Live sessions come from `~/.claude/sessions/<pid>.json` (only running processes), and the 30 latest sessions that ended in the last 7 days are listed too. For each session: status, model, output tokens/min, total tokens, estimated value and context size. Not listed, neither live nor ended: the run of the plan reading task, and sessions in `plugins\data` of the Claude Code folder, where plugins start their own short background runs. The totals and the reports do count those plugin sessions.
 - Resizable panels. Drag the gap between Sessions and the right column, between Changes and Activity, or above the bottom row (or focus the handle and use the arrow keys). A double-click resets it. Sizes are kept per browser; windows narrower than 1100 px have no handles.
 - Pinned sessions. "Pin" on a card keeps the session in the live list after it ends, with no time limit. If the chat goes on in a new transcript, the pin follows it. Pins are kept per browser.
-- Incognito sessions. Click a session, then "Incognito", to show it under your own name, project, folder, description and amount (an empty amount or folder is hidden). Untick a field to show its real value; "Show the real amount in reports" keeps the amount hidden only in the live view. It covers the chat and its forks on the cards, in the session panel, in the prompt cache list and in the reports. The Changes panel, activity feed and edited files leave them out completely. "Also hide the real project" removes the project's rows from the reports, and its files and diffs, also for other sessions in it. Totals still include the session. The real data stays in the store and in the API; the page masks it, per browser. It is for screen sharing, not access control: anyone with the access token gets the real data.
+- Incognito sessions. Click a session, then "Incognito", to show it under your own name, project, folder, description and amount (an empty amount or folder is hidden). Untick a field to show its real value; "Show the real amount in reports" keeps the amount hidden only in the live view. It covers the chat and its forks on the cards, in the session panel, in the prompt cache list and in the reports. The Changes panel, activity feed and edited files leave them out completely. "Also hide the real project" removes the project's rows from the reports, and its files and diffs, also for other sessions in it. When a session of another project edited files in it, the Changes panel ("From the transcript") and the edited files leave those files out. Totals still include the session. The real data stays in the store and in the API; the page masks it, per browser. It is for screen sharing, not access control: anyone with the access token gets the real data.
 - Forks and continued chats. A fork's transcript starts with a copy of its main session's history, and a chat that goes on in a new transcript (after a move to another folder, or when its context ran out) repeats the end of the old one. The dashboard finds that copy once per transcript and links the two; a fork with no copy is matched by its "<title> (fork)" name in the same project. It is a fork when both transcripts were used side by side, else a continuation. A fork keeps its own card with "fork of …" while it runs or is pinned; once ended, it folds into its main session's card ("+2 forks"). An ended older transcript folds into the card of the newest chat that continues it ("2 transcripts"), unless the older one is still running. In reports, forks and continued chats count as one session with their main session, and the session panel lists the links. Copied messages count once either way.
 - Changes: what the selected session changed, file by file. See [Changes panel](#changes-panel).
 - Activity feed: prompts, replies and tool calls from the last 2 hours of the active sessions. The feed text is read from the transcript tail on each request and is never stored. Common secret formats are masked. Set `feedShowText: false` to show only the event types.
@@ -237,8 +242,8 @@ The panel shows the files that Claude changed in the session with its edit tools
 - It does not show other changes in the folder: your own edits, or files that a shell command wrote.
 - Each edit is shown as it was made. A later edit can have changed the same lines again.
 - Failed edits are left out. The line counts are the same as in the session's details.
-- Long lists are shortened: at most 50 files, 300 lines per file and 2,000 lines in all, the latest first. The panel says so when it leaves something out. The counts always cover everything.
-- Common secret formats are masked, as in the activity feed. The text is not kept in the store.
+- Long lists are shortened: at most 50 files, 300 lines per file and 2,000 lines in all, the latest first. The panel says so when it leaves something out. The counts cover everything, except files of a hidden project (see "Incognito sessions" above).
+- Common secret formats are masked, as in the activity feed, also in file names. The text is not kept in the store.
 - Claude Code deletes old transcripts. The panel then says that the transcript is gone.
 
 For folders you trust, the panel can show the Git diff of the folder and its untracked files instead. List them in `config.local.json`, with full paths, and restart the dashboard:
@@ -400,7 +405,7 @@ pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 ```
 
 - HTTP (or HTTPS, see [HTTPS](#https)) is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys, and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
-- `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>`; the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401. With plain HTTP there is one gap on a shared machine: while the dashboard does not run, another user can listen on its port, and an open dashboard tab or a bookmark then gives that user the token. `Setup.ps1 -Https` closes the gap (see [HTTPS](#https)). Without it, close the dashboard tabs before you stop the dashboard, or get a new token afterwards: stop the dashboard, delete `data\token`, start it, and run `tools\Open-Dashboard.ps1`. The token is in `data/token`.
+- `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>` (`https://` with HTTPS on); the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401. With plain HTTP there is one gap on a shared machine: while the dashboard does not run, another user can listen on its port, and an open dashboard tab or a bookmark then gives that user the token. `Setup.ps1 -Https` closes the gap (see [HTTPS](#https)). Without it, close the dashboard tabs before you stop the dashboard, or get a new token afterwards: stop the dashboard, delete `data\token`, start it, and run `tools\Open-Dashboard.ps1`. The token is in `data/token`.
 - A request that names an `Origin` other than the dashboard's own address gets 403.
 - The API is read-only except `/api/plan-reset`, which records a limit reset (see Limit resets). It takes only `POST` with the token header; a form or a page on another port cannot send that header without a CORS preflight, which the server does not answer.
 - `data/` gets a private ACL (your user, SYSTEM and Administrators) at start-up, because the store holds the access token, project paths and file names. This replaces all permissions of the folder and of the files in it, also when you point `dataDir` to a folder of your own: use one that holds nothing else. If that fails, the dashboard does not start. A token that another account owned or could read is replaced, so you sign in again with `tools\Open-Dashboard.ps1`.

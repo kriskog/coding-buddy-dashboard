@@ -59,6 +59,6 @@ else {
 
     if ($seen.Count) { $seen | Sort-Object Proto, Remote -Unique | Format-Table -AutoSize; $problems++ }
     else { Write-Host "No external connections from the dashboard process tree (root PID $($proc.ProcessId -join ', '))." -ForegroundColor Green }
-    Write-Host 'Note: HTTP is served by http.sys (PID 4) for the Host name localhost only; requests from other hosts get 400/403.' -ForegroundColor DarkGray
+    Write-Host 'Note: HTTP (or HTTPS) is served by http.sys (PID 4) for the Host name localhost only; requests from other hosts get 400/403.' -ForegroundColor DarkGray
 }
 exit [int]($problems -gt 0)

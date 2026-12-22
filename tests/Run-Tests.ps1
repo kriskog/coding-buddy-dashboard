@@ -1825,6 +1825,7 @@ Test-Case 'live: edited files name their project key and the chats that edited t
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     $f = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).touched)
     Assert-Equal $f.Count 1 'one file'; Assert-SetEqual @($f[0].roots) @('TF') 'chats'; Assert-Equal $f[0].projectKey 'c:\work\alpha' 'project key'
+    Assert-Equal $f[0].folder 'c:\work\alpha' 'folder of the file'
 }
 
 Test-Case 'live: ended sessions are listed for 7 days' {
@@ -2276,7 +2277,100 @@ Test-Case 'changes: the files of a session come from its transcript, latest firs
     $d = ConvertTo-Plain ($an.Session('S1'))
     Assert-Equal $r.fileTotal $d.filesEdited 'files as in the details'
     Assert-Equal $r.add $d.linesAdded 'added as in the details'; Assert-Equal $r.del $d.linesRemoved 'removed as in the details'
-    Assert-Equal "$($r.add)/$($r.del)" '7/4' 'totals'; Assert-Equal $r.shortened $false 'complete'
+    Assert-Equal "$($r.add)/$($r.del)" '7/4' 'totals'; Assert-Equal @($r.files | Where-Object shortened).Count 0 'complete'
+}
+Test-Case 'changes: a session id with a path in it does not lead to other folders or to a share' {
+    $e = New-TestEnv
+    $sid = '..\C--work-beta\V1'; $share = '\\192.0.2.1\share'
+    Add-Lines (Get-TranscriptPath $e 'evil') @((New-EditResultLine -Sid $sid -Uuid 'ev1' -Ts $T0 -Result @{ filePath = 'C:\work\alpha\own.txt'; structuredPatch = @((New-Patch @('+x'))) }))
+    Add-Lines (Get-SubagentPath $e 'V1' 'agent-x' 'C--work-beta') @((New-EditResultLine -Sid 'V1' -Uuid 'ev2' -Side -Ts ($T0 + 1000) -Result @{ filePath = 'C:\work\beta\theirs.txt'; structuredPatch = @((New-Patch @('+y'))) }))
+    Add-Lines (Get-TranscriptPath $e 'evil2') @((New-EditResultLine -Sid $share -Uuid 'ev3' -Ts $T0 -Cwd "$share\a~1" -Result @{ filePath = "$share\a~1\f.txt"; structuredPatch = @((New-Patch @('+z'))) }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    # An edit that the store counts for another session is left out anyway. Without that entry, only the path decides.
+    [void]$s.Events.Remove('ev2:e')
+    Assert-Equal (@((ConvertTo-Plain ($an.Diff($sid))).files).path -join '|') 'own.txt' 'only its own transcript'
+    $e.Cfg.GitDiffFolders.Add('C:\work')
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = ConvertTo-Plain ($an.Diff($share))
+    Assert-Equal @($r.files).Count 1 'the edit itself is listed'
+    Assert-Equal $e.Cfg.GitDiffAllowed("$share\a~1") $false 'a share is no trusted folder'
+    Assert-True ($sw.ElapsedMilliseconds -lt 2000) "no SMB attempt (took $($sw.ElapsedMilliseconds) ms)"
+}
+Test-Case 'changes: a line that cannot be read is skipped, and the rest is shown' {
+    $e = New-TestEnv
+    $bad = (New-EditResultLine -Uuid 'su1' -Ts $T0 -Result @{ filePath = 'C:\work\alpha\bad.txt'; structuredPatch = @((New-Patch @('+HALF'))) }).Replace('HALF', '\ud83d')
+    Add-Lines (Get-TranscriptPath $e 'S1') @($bad, ($bad.Replace('su1', 'su2') -replace '.{20}$'),
+        (New-EditResultLine -Uuid 'su3' -Ts ($T0 + 1000) -Result @{ filePath = 'C:\work\alpha\good.txt'; structuredPatch = @((New-Patch @('+x'))) }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
+    Assert-Equal (@($r.files).path -join '|') 'good.txt' 'the good line'
+    Assert-Equal @(Get-Ev $s 'e').Count 1 'the store counts the same'
+}
+Test-Case 'changes: each file names its folder as a project key, and secrets in paths are masked' {
+    $e = New-TestEnv
+    $paths = [ordered]@{
+        'C:\work\alpha\..\Beta\up.txt' = 'c:\work\beta'; 'C:/work/Beta/./sub/s.txt' = 'c:\work\beta\sub'; '\\?\C:\work\beta\dev.txt' = 'c:\work\beta'; 'C:\top.txt' = 'c:\'
+        'rel\r.txt' = 'c:\work\alpha\rel'; '\\host\share\d\..\..\..\u.txt' = '\\host\share'; '/c/work/x.txt' = $null; 'C:\work\token=hunter5\x.txt' = $null
+        'C:/work/Beta/password=hunter8' = 'c:\work\beta'
+        'C:\work\alpha\password=hunter6' = 'c:\work\alpha'; 'C:\work\alpha\password=hunter7' = 'c:\work\alpha'
+    }
+    $i = 0
+    Add-Lines (Get-TranscriptPath $e 'S1') @(foreach ($p in $paths.Keys) { $i++; New-EditResultLine -Uuid "fo$i" -Ts ($T0 - $i * 1000) -Result @{ filePath = $p; structuredPatch = @((New-Patch @('+x'))) } })
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $diff = [CcDash.Analytics]::new($s).Diff('S1')
+    $files = @((ConvertTo-Plain $diff).files)
+    Assert-Equal $files.Count $paths.Count 'all files'
+    $i = 0
+    foreach ($p in $paths.Keys) { Assert-Equal $files[$i].folder $paths[$p] "folder of $p"; $i++ }
+    Assert-True ([CcDash.J]::ToJson($diff) -notmatch 'hunter') 'no secret in the answer'
+    Assert-Equal $files[-1].path 'password=[redacted]' 'masked in the path'; Assert-Equal $files[-1].file 'C:\work\alpha\password=[redacted]' 'and in the full path'
+    Assert-Equal @($files.id | Select-Object -Unique).Count $paths.Count 'files that look the same have ids of their own'
+}
+Test-Case 'changes: the page leaves out files of a hidden project, and counts only what it shows' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $code = [regex]::Match($js, '(?s)  function projectHidden\(key\).*?(?=  function showsReal\()').Value
+    Assert-True ($code -like '*function maskChanges(d)*') 'the masking code was found'
+    Assert-True ($js -match "path === '/api/diff'\) \{\s*if \(d\.source === 'transcript' && d\.files\) maskChanges\(d\);") 'every answer goes through it'
+    $script = Join-Path (New-TempDir) 'mask.js'
+    [IO.File]::WriteAllText($script, @"
+function num(v) { return typeof v === 'number' && isFinite(v) ? v : 0; }
+var privacy = {};
+$code
+function run(entry, total) {
+  privacy = { R: entry };
+  var d = { fileTotal: total, add: 100, del: 50, files: [
+    { id: 'a', folder: 'c:\\work\\alpha', add: 1, del: 2 }, { id: 'b', folder: 'c:\\work\\beta', add: 4, del: 8 },
+    { id: 'sub', folder: 'c:\\work\\beta\\sub', add: 16, del: 32 }, { id: 'near', folder: 'c:\\work\\beta2', add: 64, del: 128 }, { id: 'odd', folder: null, add: 1, del: 1 }] };
+  maskChanges(d);
+  return d.files.map(function (f) { return f.id; }).join(',') + ' ' + d.fileTotal + ' ' + d.add + '/' + d.del + ' ' + d.cut + ' ' + d.hidden;
+}
+var beta = { on: true, hideProject: true, projectKey: 'c:\\work\\beta' };
+console.log(run(beta, 5));
+console.log(run({ on: false, hideProject: true, projectKey: beta.projectKey }, 5));
+console.log(run({ on: true, hideProject: false, projectKey: beta.projectKey }, 9));
+console.log(run({ on: true, hideProject: true, projectKey: 'c:\\' }, 5));
+"@, $Utf8)
+    $out = @(node $script)
+    Assert-Equal $LASTEXITCODE 0 'node ran'
+    Assert-Equal $out[0] 'a,near 2 65/130 false true' 'files in the project and below it are left out, a neighbour is not'
+    Assert-Equal $out[1] 'a,b,sub,near,odd 5 100/50 false false' 'incognito off'
+    Assert-Equal $out[2] 'a,b,sub,near,odd 9 100/50 true false' 'project not hidden: the totals of the server stay'
+    Assert-Equal $out[3] ' 0 0/0 false true' 'a drive as the project'
+}
+Test-Case 'changes: edits that a continued chat repeats are listed only for the session that made them' {
+    $e = New-TestEnv
+    $edit = { param($Sid, $Uuid, $Ts, $Name) New-EditResultLine -Sid $Sid -Uuid $Uuid -Ts $Ts -Result @{ filePath = "C:\work\alpha\$Name"; structuredPatch = @((New-Patch @('+x'))) } }
+    Add-Lines (Get-TranscriptPath $e 'OE') @((& $edit 'OE' 'shared' $T0 'old.txt'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines (Get-TranscriptPath $e 'NE') @((& $edit 'NE' 'shared' $T0 'old.txt'), (& $edit 'NE' 'fresh' ($T0 + 1000) 'new.txt'))
+    [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    Assert-Equal (@((ConvertTo-Plain ($an.Diff('OE'))).files).path -join '|') 'old.txt' 'the owner'
+    $r = ConvertTo-Plain ($an.Diff('NE'))
+    Assert-Equal (@($r.files).path -join '|') 'new.txt' 'the continued chat'
+    Assert-Equal $r.add (ConvertTo-Plain ($an.Session('NE'))).linesAdded 'as in the details'
 }
 Test-Case 'changes: secrets are masked, also in removed lines and over more lines, and no text goes into the store' {
     $e = New-TestEnv
@@ -2302,7 +2396,9 @@ Test-Case 'changes: long answers are shortened and say so, and the counts stay c
     Add-Lines $f @(1..700 | ForEach-Object { New-EditResultLine -Uuid "sm$_" -Ts ($T0 + 200000 + $_) -Result @{ filePath = 'C:\work\alpha\small.txt'; structuredPatch = @((New-Patch @("+edit $_"))) } })
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
-    Assert-Equal $r.shortened $true 'shortened'; Assert-Equal $r.fileTotal 62 'all files counted'; Assert-Equal @($r.files).Count 50 'file cap'
+    $none = @($r.files | Where-Object { -not @($_.hunks).Count })
+    Assert-Equal $none.Count 34 'files past the limit of the whole answer have no lines'; Assert-Equal @($none | Where-Object { -not $_.shortened }).Count 0 'and say so'
+    Assert-Equal $r.fileTotal 62 'all files counted'; Assert-Equal @($r.files).Count 50 'file cap'
     Assert-Equal $r.add (6000 + 5000 + 700) 'all lines counted'
     $shown = 0; foreach ($x in $r.files) { foreach ($k in $x.hunks) { $shown += @($k.lines).Count } }
     Assert-Equal $shown 2000 'cap of the whole answer'
@@ -2724,6 +2820,37 @@ Test-Case 'store: a damaged sessions.json or state.json does not stop start-up' 
     $s3 = New-Store $e; $s3.Load(); [void]$s3.Scan($null)
     Assert-Equal $s3.Steps.Count $steps 'state.json damaged: no double count'
 }
+Test-Case 'store: the first start after an update reads all transcripts once, and deleted ones keep their counts' {
+    $e = New-TestEnv
+    $gone = Get-TranscriptPath $e 'GONE'
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts $T0 -MsgId 'up1'),
+        (New-EditResultLine -Uuid 'up-p' -Ts ($T0 + 1000) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('-a', '+b'))) }),
+        (New-EditResultLine -Uuid 'up-n' -Ts ($T0 + 2000) -Result @{ notebook_path = 'C:\work\alpha\n.ipynb'; edit_mode = 'insert'; new_source = "x`ny" }))
+    Add-Lines $gone @((New-AssistantLine -Sid 'GONE' -Ts $T0 -MsgId 'up2'), (New-EditResultLine -Sid 'GONE' -Uuid 'up-g' -Ts ($T0 + 1000) -Result @{ filePath = 'C:\work\alpha\g.txt'; structuredPatch = @((New-Patch @('+g'))) }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $steps = $s.Steps.Count; $events = $s.Events.Count
+    $ev = Join-Path $e.DataDir 'events.tsv'; $st = Join-Path $e.DataDir 'state.json'
+    $forget = { [IO.File]::WriteAllLines($ev, [string[]]@([IO.File]::ReadAllLines($ev) | Where-Object { $_ -notlike '*up-n:e*' }), $Utf8) }
+    # The store as the older version left it: no notebook edit, but its line counts as read.
+    & $forget
+    $state = [IO.File]::ReadAllText($st); Assert-True $state.Contains('"version":2') 'version now'
+    [IO.File]::WriteAllText($st, $state.Replace('"version":2', '"version":1'), $Utf8)
+    [IO.File]::Delete($gone)
+    $s2 = New-LoadedStore $e
+    Assert-True (-not $s2.Events.ContainsKey('up-n:e')) 'not counted before'
+    [void]$s2.Scan($null)
+    Assert-Equal $s2.Events['up-n:e'].Add 2 'the notebook edit is counted now'
+    Assert-Equal $s2.Events.Count $events 'no event lost or counted twice'; Assert-Equal $s2.Steps.Count $steps 'no step lost or counted twice'
+    $an = [CcDash.Analytics]::new($s2)
+    Assert-Equal (ConvertTo-Plain ($an.Session('GONE'))).linesAdded 1 'the deleted transcript keeps its counts'
+    $d = ConvertTo-Plain ($an.Session('S1')); $r = ConvertTo-Plain ($an.Diff('S1'))
+    Assert-Equal "$($d.filesEdited) $($d.linesAdded)/$($d.linesRemoved)" "$($r.fileTotal) $($r.add)/$($r.del)" 'the details and the panel agree'
+    # Only once: with the new version saved, lines behind the offsets are not read again.
+    Assert-True ([IO.File]::ReadAllText($st).Contains('"version":2')) 'new version saved'
+    & $forget
+    $s3 = New-LoadedStore $e; [void]$s3.Scan($null)
+    Assert-True (-not $s3.Events.ContainsKey('up-n:e')) 'no second pass'
+}
 Test-Case 'projects: moved, then cd into a subfolder, still follows the transcript folder' {
     $e = New-TestEnv
     Add-Lines (Get-TranscriptPath $e 'SM2' 'C--work-beta') @(
@@ -2886,6 +3013,25 @@ Test-Case 'reading rule: /usage renews an agreeing %, takes a higher or lower on
     Assert-Near $m.window.usedPct 40.4 'an earlier window changes nothing'
     $m = Merge-UsageWindow (New-PlanWindow 40.4 $end) $null $null 5000
     Assert-Equal $m.window.capturedAt 1000 'a line that was not read changes nothing'
+}
+
+Test-Case 'reading rule: a second fall after a recorded reset has a reading before it of its own' {
+    $end = 1900000000123L; $fresh = @{ usedPct = 2; resetsAt = $end }
+    $first = New-PlanWindow 60 $end 1000; $stored = New-PlanWindow 40 $end 4000
+    # 60 % to 5 %, a reset recorded at 2000, up to 40 %, then down to 2 %.
+    $file = Join-Path (New-TempDir) 'plan-resets.json'
+    [IO.File]::WriteAllText($file, '{"resets":[2000]}', $Utf8)
+    $m = Merge-UsageWindow $stored $fresh $first 5000 @(Get-RecordedReset $file)
+    Assert-Near $m.window.usedPct 2 'the new %'; Assert-Near $m.before.usedPct 40 'the reading before the second fall'; Assert-Equal $m.before.capturedAt 4000 'with its time'
+    # It goes through the file, and an idle session that still repeats the 60 % is refused.
+    $before = ConvertTo-StoredWindow ($m.before | ConvertTo-Json | ConvertFrom-Json -AsHashtable | ForEach-Object { @{ capturedAt = 5000; w = $_ } }) 'w'
+    Assert-Near (Select-StatusLineWindow $m.window (New-PlanWindow 60 $end 6000) $before).usedPct 2 'an old reading from before the first fall'
+    Assert-Near (Select-StatusLineWindow $m.window (New-PlanWindow 61 $end 6000) $before).usedPct 61 'above both: new'
+    foreach ($resets in @(), @(500), @(4500)) {
+        Assert-Near (Merge-UsageWindow $stored $fresh $first 5000 $resets).before.usedPct 60 "no reset between the two readings ($resets): the first one stays"
+    }
+    Assert-Near (Merge-UsageWindow (New-PlanWindow 70 $end 4000) $fresh $first 5000).before.usedPct 70 'the use passed the first reading before it fell again'
+    Assert-Equal @(Get-RecordedReset "$file.missing").Count 0 'no file, no resets'
 }
 
 Test-Case 'reading rule: the status line only raises a %, and cannot bring back one from before a fall' {
@@ -3059,6 +3205,21 @@ Test-Case 'live: sessions in the plugins\data folder of the Claude Code folder a
     $e.Cfg.ClaudeDir = $e.ClaudeDir.Replace('\', '/') + '/'
     $ids = @([CcDash.Analytics]::new((New-LoadedStore $e)).ReadLiveSessions() | ForEach-Object Sid)
     Assert-SetEqual $ids @('S1', 'N1', 'N2', 'N3') 'the spelling of the Claude folder does not matter'
+}
+
+Test-Case 'live: plugin runs in plugins\data do not show as ended either, and the reports keep them' {
+    $e = New-TestEnv; $now = Get-NowMs
+    $pd = Join-Path $e.ClaudeDir 'plugins\data\made-up'
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-StdStepLine -Sid S1 -Ts ($now - $MS_HOUR) -MsgId 'pe0'))
+    # More runs than the list has places, all later than the normal session. One of them is still running.
+    $max = [CcDash.Analytics]::RecentEndedMax
+    foreach ($i in 0..$max) { Add-Lines (Get-TranscriptPath $e "PL$i" 'plugin-data') @((New-StdStepLine -Sid "PL$i" -Ts ($now - 1000 - $i) -MsgId "pe-$i" -Cwd $pd)) }
+    Write-LiveSession $e 'p.json' $PID 'PL0' 'busy' -Cwd $pd
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    Assert-SetEqual @((ConvertTo-Plain $an.Live()).sessions | ForEach-Object sid) @('S1') 'only the normal session'
+    $p = ConvertTo-Plain ($an.Projects($now - $MS_DAY, $now + $MS_HOUR))
+    Assert-Equal @($p.projects).Count 2 'the reports have both projects'
 }
 
 Test-Case 'live: plan reading job shows as unreadable after two unreadable runs in a row' {
@@ -3752,6 +3913,28 @@ Test-Case 'demo: a folder that is not a demo folder is refused and left alone' {
     $out = (pwsh -NoProfile -File (Join-Path $RepoRoot 'tools\Start-Demo.ps1') -Root $dir -Port (Get-FreePort) -NoBrowser *>&1 | Out-String)
     Assert-True ($out -like '*not a demo folder*') $out
     Assert-Equal ([IO.Directory]::GetFileSystemEntries($dir).Count) 1 'nothing added or removed'
+}
+Test-Case 'demo: no two edits of a session are the same' {
+    # Only the parts of the script that make a session: no server, no Git.
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\Start-Demo.ps1'), [ref]$null, [ref]$null)
+    $need = '$rnd', '$utf8', '$projects', '$changes', '$tweaks', '$tools', '$prompts', '$replies'
+    $parts = $ast.EndBlock.Statements | Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -or ($_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in $need)
+    } | ForEach-Object { $_.Extent.Text }
+    $dir = New-TempDir
+    $code = "Set-StrictMode -Off; `$Seed = 7; `$claude = '$($dir.Replace("'", "''"))'`n" + ($parts -join "`n") + @'
+
+foreach ($p in $projects) { $p.dir = 'C:\work\' + $p.name; [void](Write-Session ('demo-' + $p.name) $p 1800000000000 200 'claude-opus-5-5' '') }
+'@
+    & ([scriptblock]::Create($code))
+    $made = @(Get-ChildItem -LiteralPath $dir -Recurse -Filter '*.jsonl')
+    Assert-Equal $made.Count 4 'one transcript for each project'
+    foreach ($f in $made) {
+        $edits = @(Get-Content -LiteralPath $f.FullName | Where-Object { $_ -like '*"toolUseResult"*' } | ForEach-Object { $_ | ConvertFrom-Json -AsHashtable -Depth 30 } |
+                ForEach-Object { $_['toolUseResult'] | ConvertTo-Json -Compress -Depth 10 })
+        Assert-True ($edits.Count -gt 10) "$($f.Name) has edits: $($edits.Count)"
+        Assert-Equal @($edits | Select-Object -Unique).Count $edits.Count "$($f.Name): all differ"
+    }
 }
 
 Test-Case 'icons: Build-Icons writes a valid ICO and PNG, and index.html links them' {

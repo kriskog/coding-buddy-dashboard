@@ -13,7 +13,9 @@
 #      more exact one, and only its time is renewed. Any other % replaces the stored one, also a lower one: that is a limit reset.
 #   4. After /usage lowered a %, the reading from before the fall is kept as "before" in ratelimits-models.json. Until the
 #      window ends or passes that %, a status line % up to it can be an old one repeated, so it is not used.
-#      The dashboard also needs "before", for its "Limit reset used?" note.
+#      The dashboard also needs "before", for its "Limit reset used?" note. So when the first of two falls has a recorded
+#      reset (plan-resets.json), the second fall gets a "before" of its own. Its "maxPct" is then the higher % from before
+#      the first fall, because an idle session can still repeat that one.
 
 $SameWindowMs = 90 * 60000L
 
@@ -93,8 +95,21 @@ function ConvertTo-StoredWindow($Record, [string]$Name) {
     $w = $Record[$Name]
     if ($w -isnot [Collections.IDictionary] -or $null -eq $w['usedPct'] -or $null -eq $w['resetsAt']) { return $null }
     $at = if ($null -ne $w['capturedAt']) { $w['capturedAt'] } else { $Record['capturedAt'] }
-    try { return [ordered]@{ usedPct = [double]$w['usedPct']; resetsAt = [long]$w['resetsAt']; capturedAt = [long]$at } }
+    try {
+        $window = [ordered]@{ usedPct = [double]$w['usedPct']; resetsAt = [long]$w['resetsAt']; capturedAt = [long]$at }
+        if ($null -ne $w['maxPct']) { $window['maxPct'] = [double]$w['maxPct'] }
+        return $window
+    }
     catch { return $null }   # not numbers: the next reading replaces it
+}
+
+# The highest % that a session can still repeat after a fall.
+function Get-HighestPct($Before) { [Math]::Max([double]$Before['usedPct'], [double]$Before['maxPct']) }
+
+# The recorded limit resets (plan-resets.json, written by the dashboard), in Unix ms.
+function Get-RecordedReset([string]$Path) {
+    $file = Read-JsonFile $Path
+    if ($file -is [Collections.IDictionary]) { foreach ($t in $file['resets']) { if ($t -is [long] -or $t -is [int]) { [long]$t } } }
 }
 
 # Status line: the stored window or the new one (rules 1, 2 and 4).
@@ -103,12 +118,13 @@ function Select-StatusLineWindow($Stored, $New, $Before) {
     if ($null -eq $Stored) { return $New }
     if (-not (Test-SameWindow $Stored $New)) { if ($Stored['resetsAt'] -gt $New['resetsAt']) { return $Stored } else { return $New } }
     if ($Stored['usedPct'] -ge $New['usedPct']) { return $Stored }
-    if ($null -ne $Before -and (Test-SameWindow $Before $Stored) -and $New['usedPct'] -le $Before['usedPct']) { return $Stored }
+    if ($null -ne $Before -and (Test-SameWindow $Before $Stored) -and $New['usedPct'] -le (Get-HighestPct $Before)) { return $Stored }
     return $New
 }
 
 # /usage (rules 1, 3 and 4): the window to store, the reading from before a fall, and whether the % or the window changed.
-function Merge-UsageWindow($Stored, $Fresh, $Before, [long]$NowMs) {
+# Resets: the recorded limit resets.
+function Merge-UsageWindow($Stored, $Fresh, $Before, [long]$NowMs, [long[]]$Resets = @()) {
     if ($null -eq $Fresh) { return @{ window = $Stored; before = $Before; changed = $false } }
     $new = [ordered]@{ usedPct = [double]$Fresh['usedPct']; resetsAt = [long]$Fresh['resetsAt']; capturedAt = $NowMs }
     if ($null -eq $Stored) { return @{ window = $new; before = $null; changed = $true } }
@@ -123,9 +139,18 @@ function Merge-UsageWindow($Stored, $Fresh, $Before, [long]$NowMs) {
         $new['usedPct'] = $Stored['usedPct']
         return @{ window = $new; before = $Before; changed = $false }
     }
-    # After a second fall the first, higher reading stays: a session can still repeat it.
-    if ($diff -lt 0) { if ($null -eq $Before) { $Before = $Stored } }
-    elseif ($null -ne $Before -and $new['usedPct'] -ge $Before['usedPct']) { $Before = $null }
+    if ($diff -lt 0) {
+        if ($null -eq $Before) { $Before = $Stored }
+        # After a second fall the first, higher reading stays, unless a reset is recorded between it and the stored one, or the
+        # use has passed it since. Then the stored reading is the one from before this fall.
+        elseif ($Stored['usedPct'] -ge $Before['usedPct'] -or
+            @($Resets | Where-Object { $_ -gt $Before['capturedAt'] -and $_ -le $Stored['capturedAt'] }).Count) {
+            $max = Get-HighestPct $Before
+            $Before = [ordered]@{ usedPct = $Stored['usedPct']; resetsAt = $Stored['resetsAt']; capturedAt = $Stored['capturedAt'] }
+            if ($max -gt $Stored['usedPct']) { $Before['maxPct'] = $max }
+        }
+    }
+    elseif ($null -ne $Before -and $new['usedPct'] -ge (Get-HighestPct $Before)) { $Before = $null }
     return @{ window = $new; before = $Before; changed = $true }
 }
 

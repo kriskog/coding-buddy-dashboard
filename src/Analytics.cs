@@ -754,7 +754,9 @@ namespace CcDash
             }
             List<string> PinsOf(string sid) => pinsBySid.TryGetValue(sid, out var list) ? list : new List<string>();
             // Ended sessions that can have a card of their own: pinned, or ended in the last 7 days.
-            var ended = S.Sessions.Values.Where(x => !liveBySid.ContainsKey(x.Sid)).OrderByDescending(x => x.Last).ToList();
+            // A plugin's own background runs are never listed, neither while they run (ReadLiveSessions) nor after.
+            var ended = S.Sessions.Values.Where(x => !liveBySid.ContainsKey(x.Sid) && !S.IsPluginDataCwd(S.ProjCwd(x.Sid, x.Cwd)))
+                .OrderByDescending(x => x.Last).ToList();
             var recent = ended.Where(x => !pinsBySid.ContainsKey(x.Sid) && !continued.Contains(x.Sid) && x.Last >= now - RecentEndedMs && x.File != null).ToList();
             var visible = new HashSet<string>(liveBySid.Keys.Concat(pinsBySid.Keys).Concat(recent.Select(x => x.Sid)));
             // An ended fork folds into its main session's card, whatever its age (so the total does not drop when the fork gets old).
@@ -850,14 +852,15 @@ namespace CcDash
             string RootCached(string sid) { if (!rootOf.TryGetValue(sid, out var r)) rootOf[sid] = r = S.RootOf(sid); return r; }
             var touched = S.EventList.Where(e => e.K == 'e' && e.Ts >= midnight)
                 .GroupBy(e => e.File, StringComparer.OrdinalIgnoreCase)
+                .OrderByDescending(g => g.Max(x => x.Ts)).Take(30)
                 .Select(g => new
                 {
-                    file = g.Key, name = Path.GetFileName(g.Key), add = g.Sum(x => x.Add), del = g.Sum(x => x.Del),
+                    file = g.Key, folder = FolderKey(g.Key, null), name = Path.GetFileName(g.Key), add = g.Sum(x => x.Add), del = g.Sum(x => x.Del),
                     ts = g.Max(x => x.Ts), roots = g.Select(x => RootCached(x.Sid)).Distinct().ToList(),
                     projectKey = Store.ProjectKey(S.ProjCwd(g.First().Sid, S.Sessions.TryGetValue(g.First().Sid, out var mk) ? mk.Cwd : null)),
                     project = S.ProjectLabel(S.ProjCwd(g.First().Sid, S.Sessions.TryGetValue(g.First().Sid, out var mm) ? mm.Cwd : null))
                 })
-                .OrderByDescending(x => x.ts).Take(30).ToList();
+                .ToList();
 
             var plan = CurrentPlan(out var drop);
             Remember(plan);
@@ -1331,10 +1334,14 @@ namespace CcDash
         readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long at, string sig, object result)> _changesCache =
             new System.Collections.Concurrent.ConcurrentDictionary<string, (long, string, object)>();
 
+        static readonly Regex PlainSid = Rx(@"^[A-Za-z0-9-]+\z");
+
         /// <summary>The session's transcript, then those of its subagents.</summary>
         static List<string> TranscriptFiles(ChangesTarget t)
         {
             var list = new List<string> { t.File };
+            // The id comes from the transcript. One like "\\host\share" or "..\x" would lead out of the project folder.
+            if (!PlainSid.IsMatch(t.Sid)) return list;
             var sub = Path.Combine(Path.GetDirectoryName(t.File), t.Sid, "subagents");
             if (Directory.Exists(sub))
             {
@@ -1380,7 +1387,7 @@ namespace CcDash
                         if (uuid == null || t.Others.Contains(uuid + ":e") || !seen.Add(uuid)) continue;
                         e = FileEdit.Read(r);
                     }
-                    catch (JsonException) { continue; } // torn or bad line
+                    catch (Exception) { continue; } // torn or bad line, also half a surrogate pair: skipped, as the ingest does
                     if (e == null || e.Ts == 0) continue;
                     var key = Store.ProjectKey(e.File);
                     if (!files.TryGetValue(key, out var f)) files[key] = f = new ChangedFile { File = e.File };
@@ -1402,7 +1409,7 @@ namespace CcDash
             return new
             {
                 source = "transcript", repo = false, cwd = t.Cwd, reason = (string)null, files = rows, fileTotal = ordered.Count,
-                add = ordered.Sum(f => f.Add), del = ordered.Sum(f => f.Del), shortened = ordered.Count > rows.Count || ordered.Any(f => f.Shortened)
+                add = ordered.Sum(f => f.Add), del = ordered.Sum(f => f.Del)
             };
         }
 
@@ -1451,7 +1458,8 @@ namespace CcDash
             }
             return new
             {
-                file = f.File, path = RelativeTo(f.File, cwd), add = f.Add, del = f.Del, edits = f.Edits, ts = f.Last,
+                // A file name can hold a key too, so the page gets an id to tell files apart, not the raw path.
+                id = FileId(f.File), file = RedactPath(f.File), path = RedactPath(RelativeTo(f.File, cwd)), folder = FolderKey(f.File, cwd), add = f.Add, del = f.Del, edits = f.Edits, ts = f.Last,
                 tag = f.New ? "new file" : f.Replaced ? "replaced" : null, hunks, shortened = f.Shortened
             };
         }
@@ -1480,6 +1488,48 @@ namespace CcDash
             }
             if (list.Count == 0) list.Add(lines.Take(1).ToList()); // the redaction took all changed lines
             return list;
+        }
+
+        /// <summary>Redacts a path with backslashes: "C:/x/password=y" would read as one value of the key "C".</summary>
+        static string RedactPath(string path) => Redact(path.Replace('/', '\\'));
+
+        static string FileId(string file) =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Store.ProjectKey(file)))).Substring(0, 16);
+
+        /// <summary>
+        /// The folder of an edited file, spelled as a project key, so the page can tell whether the file is in a hidden project.
+        /// Null when the folder is not known, or when its name looks like a secret: the page then leaves the file out while a
+        /// project is hidden. Works on the text only (no Path.GetFullPath, which can ask the disk): the path comes from a transcript.
+        /// </summary>
+        static string FolderKey(string file, string cwd)
+        {
+            if (string.IsNullOrEmpty(file)) return null;
+            const char sep = '\\';
+            var p = file.Replace('/', sep);
+            bool drive = p.Length > 2 && p[1] == ':' && p[2] == sep;
+            if (!drive && !p.StartsWith(@"\\"))
+            {
+                if (string.IsNullOrEmpty(cwd) || p[0] == sep || (p.Length > 1 && p[1] == ':')) return null;
+                p = cwd.Replace('/', sep).TrimEnd(sep) + sep + p;
+            }
+            // The device form of a drive path (\\?\C:\x) names the same file. A device form of anything else is not known.
+            if (p.StartsWith(@"\\?\") || p.StartsWith(@"\\.\"))
+            {
+                p = p.Substring(4);
+                if (p.Length < 3 || p[1] != ':' || p[2] != sep) return null;
+            }
+            // What ".." cannot remove: the drive, or \\server\share.
+            int fix = p.StartsWith(@"\\") ? 4 : 1;
+            var parts = new List<string>();
+            foreach (var part in p.Split(sep))
+            {
+                if (parts.Count >= fix && (part.Length == 0 || part == ".")) continue;
+                if (parts.Count >= fix && part == "..") { if (parts.Count > fix) parts.RemoveAt(parts.Count - 1); }
+                else parts.Add(part);
+            }
+            if (parts.Count <= fix) return null;
+            var key = Store.ProjectKey(string.Join(sep, parts.Take(parts.Count - 1)));
+            return Redact(key) == key ? key : null;
         }
 
         /// <summary>The path below the session's folder, or the full path. Compares text only: the paths come from a transcript.</summary>
@@ -1553,7 +1603,7 @@ namespace CcDash
                 stat = Redact(stat.output),
                 lines = lines.Take(400).ToList(),
                 truncated = total > 400 || cut, totalLines = total,
-                untracked = untrackedAll.Take(50).ToList(), untrackedTotal = untrackedAll.Length
+                untracked = untrackedAll.Take(50).Select(Redact).ToList(), untrackedTotal = untrackedAll.Length
             };
         }
 

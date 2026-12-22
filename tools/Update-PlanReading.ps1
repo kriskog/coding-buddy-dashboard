@@ -139,8 +139,9 @@ try {
     $stored = Read-JsonFile $readingPath
     $oldModels = Read-JsonFile $modelsPath
     $oldBefore = if ($oldModels -is [Collections.IDictionary]) { $oldModels['before'] } else { $null }
-    $five = Merge-UsageWindow (ConvertTo-StoredWindow $stored 'fiveHour') $usage.fiveHour (ConvertTo-StoredWindow $oldBefore 'fiveHour') $nowMs
-    $week = Merge-UsageWindow (ConvertTo-StoredWindow $stored 'sevenDay') $usage.sevenDay (ConvertTo-StoredWindow $oldBefore 'sevenDay') $nowMs
+    $resets = @(Get-RecordedReset (Join-Path $data 'plan-resets.json'))
+    $five = Merge-UsageWindow (ConvertTo-StoredWindow $stored 'fiveHour') $usage.fiveHour (ConvertTo-StoredWindow $oldBefore 'fiveHour') $nowMs $resets
+    $week = Merge-UsageWindow (ConvertTo-StoredWindow $stored 'sevenDay') $usage.sevenDay (ConvertTo-StoredWindow $oldBefore 'sevenDay') $nowMs $resets
 
     # The weeks per model: as read. With none, or with one that cannot be read, the last ones stay, with their time.
     $keepModels = -not $usage.models.Count -or @($usage.unreadable | Where-Object { $_ -notin 'Current session', 'Current week (all models)' }).Count

@@ -88,6 +88,13 @@ $changes = @{
         @{ file = 'content/guide/config.md'; new = @('# Configuration', '', '| Key | Default |', '|---|---|', '| `theme` | `light` |', '| `search` | `true` |') }
     )
 }
+# When a session has made all of these, it goes on with small edits that count up, so no two edits of a session are the same.
+$tweaks = @{
+    'orbit-api'    = @(@{ file = 'src/limits.ts'; text = 'const MAX_BURST = #;'; from = 10; step = 5 }, @{ file = 'src/routes/tokens.ts'; text = 'const TOKEN_TTL_S = #;'; from = 300; step = 60 })
+    'pixel-garden' = @(@{ file = 'game/player.gd'; text = 'const REACH = #'; from = 16; step = 4 }, @{ file = 'game/garden.gd'; text = 'const DRY_SECONDS = #'; from = 30; step = 15 })
+    'ledger-cli'   = @(@{ file = 'ledger/report.py'; text = 'PAGE_SIZE = #'; from = 20; step = 10 }, @{ file = 'ledger/cli.py'; text = 'MAX_ROWS = #'; from = 500; step = 250 })
+    'docs-site'    = @(@{ file = 'assets/site.css'; text = 'pre { padding: #px; }'; from = 4; step = 2 }, @{ file = 'content/guide/install.md'; text = 'You need # MB of free disk space.'; from = 100; step = 50 })
+}
 foreach ($p in $projects) {
     $dir = Join-Path $repos $p.name
     $p.dir = $dir
@@ -137,6 +144,7 @@ function Write-Session([string]$sid, $proj, [long]$start, [int]$steps, [string]$
     if ($title) { $out.Add((ConvertTo-Line ([ordered]@{ type = 'custom-title'; customTitle = $title; sessionId = $sid }))) }
     $ts = $start; $ctx = 18000 + $rnd.Next(9000)
     $prompt = Get-Pick $prompts[$proj.name]
+    $all = $changes[$proj.name]; $made = @(); $tweak = 0
     for ($i = 0; $i -lt $steps; $i++) {
         if ($i -eq 0 -or $rnd.Next(14) -eq 0) {
             $u = Join-Map ([ordered]@{ type = 'user'; uuid = [guid]::NewGuid().ToString(); timestamp = (Get-Iso $ts) }) $base
@@ -148,7 +156,14 @@ function Write-Session([string]$sid, $proj, [long]$start, [int]$steps, [string]$
         $target = Join-Path $cwd (Get-Pick $proj.files)
         $change = $null
         if ($tool -eq 'Edit' -or $tool -eq 'Write') {
-            $change = Get-Pick @($changes[$proj.name] | Where-Object { [bool]$_.old -eq ($tool -eq 'Edit') })
+            $open = @(0..($all.Count - 1) | Where-Object { $made -notcontains $_ -and [bool]$all[$_].old -eq ($tool -eq 'Edit') })
+            if ($open.Count) { $at = Get-Pick $open; $made += $at; $change = $all[$at] }
+            else {
+                $t = $tweaks[$proj.name][$tweak % 2]
+                $n = $t.from + $t.step * [Math]::Truncate($tweak / 2.0)
+                $change = @{ file = $t.file; old = @($t.text.Replace('#', "$n")); new = @($t.text.Replace('#', "$($n + $t.step)")) }
+                $tool = 'Edit'; $tweak++
+            }
             $target = Join-Path $cwd $change.file.Replace('/', '\')
         }
         $toolInput = switch ($tool) {

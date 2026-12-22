@@ -105,6 +105,8 @@ namespace CcDash
         public bool GitDiffAllowed(string cwd)
         {
             if (GitDiffFolders.Count == 0 || string.IsNullOrEmpty(cwd) || !Path.IsPathFullyQualified(cwd)) return false;
+            // The folder comes from a transcript. GetFullPath asks the disk about a path with "~", so never give it a share.
+            if (Analytics.IsNetworkPath(cwd)) return false;
             string key;
             try { key = Store.ProjectKey(Path.GetFullPath(cwd)); } catch (Exception) { return false; }
             foreach (var f in GitDiffFolders)
@@ -548,7 +550,9 @@ namespace CcDash
                 try
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllText(StatePath));
-                    if (J.Obj(doc.RootElement, "offsets", out var o))
+                    // Offsets from an older version: all transcripts are read once more, for what that version did not count.
+                    // Nothing stored is removed, so sessions whose transcript is gone keep their counts.
+                    if (J.Num(doc.RootElement, "version") >= StateVersion && J.Obj(doc.RootElement, "offsets", out var o))
                         foreach (var p in o.EnumerateObject())
                             if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt64(out var n)) _offsets[p.Name] = n;
                 }
@@ -654,8 +658,12 @@ namespace CcDash
                 WriteAtomic(SessionsPath, JsonSerializer.Serialize(dict));
                 _sessionsDirty = false;
             }
-            WriteAtomic(StatePath, JsonSerializer.Serialize(new { version = 1, offsets = _offsets }));
+            WriteAtomic(StatePath, JsonSerializer.Serialize(new { version = StateVersion, offsets = _offsets }));
         }
+
+        /// <summary>Bump when the ingest counts something new in lines it has already read. Steps and events are keyed, so a second
+        /// read only adds what is missing. Version 2: notebook edits, and edits without a patch.</summary>
+        public const int StateVersion = 2;
 
         /// <summary>Appends rows; if a crash left a torn last row (no newline), starts on a fresh line.</summary>
         static void AppendRows(string path, string rows)

@@ -42,7 +42,7 @@ if (-not $cfg.dataDir) { $cfg.dataDir = Join-Path $root 'data' }
 $cfg.dataDir = [IO.Path]::GetFullPath($cfg.dataDir, $root)
 $cfg.wwwDir = Join-Path $root 'www'
 $cfg.pricingPath = Join-Path $root 'pricing.json'
-# The scheduled plan reading session runs here (tools\Update-PlanReading.ps1); the dashboard hides its sessions.
+# The scheduled plan reading run works here (tools\Update-PlanReading.ps1); the dashboard hides everything from this folder.
 $cfg.planReadingDir = Join-Path $root '.plan-reading'
 # Sessions to leave out of the plan gauges (README, Excluded sessions). Optional, and only read.
 if ($cfg.excludedSessionsPath) {

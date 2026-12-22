@@ -232,6 +232,28 @@
   function projectHidden(key) {
     return !!key && Object.keys(privacy).some(function (k) { var e = privacy[k]; return e && e.on && e.hideProject && e.projectKey === key; });
   }
+  function anyProjectHidden() { return Object.keys(privacy).some(function (k) { return projectHidden(privacy[k] && privacy[k].projectKey); }); }
+  /** True for an edited file in a hidden project, whatever session edited it. A folder the server could not name counts as hidden. */
+  function fileHidden(f) {
+    if (!f.folder) return anyProjectHidden();
+    return Object.keys(privacy).some(function (k) {
+      var key = privacy[k] && privacy[k].projectKey;
+      return projectHidden(key) && (f.folder + '\\').indexOf(key.replace(/\\$/, '') + '\\') === 0;
+    });
+  }
+  /** Leaves out the files of hidden projects. The totals then count what is left. */
+  function maskChanges(d) {
+    var files = d.files.filter(function (f) { return !fileHidden(f); });
+    d.cut = d.fileTotal > d.files.length;
+    d.hidden = files.length < d.files.length;
+    // Files past the server's limit are not in the list, so they can be hidden ones too.
+    if (d.hidden || (d.cut && anyProjectHidden())) {
+      d.fileTotal = files.length;
+      d.add = files.reduce(function (n, f) { return n + num(f.add); }, 0);
+      d.del = files.reduce(function (n, f) { return n + num(f.del); }, 0);
+    }
+    d.files = files;
+  }
   function showsReal(e, field) { return !!(e.real && e.real[field]); }
   /** Masks a session row. Returns true when its amounts are hidden too. */
   function maskSession(x, e, inReport) {
@@ -265,10 +287,12 @@
       var nx = d.cacheSummary && d.cacheSummary.nextExpiry;
       if (nx) (d.sessions || []).forEach(function (x) { if (x.sid === nx.sid && x.incognito) nx.name = x.name; });
       d.touched = (d.touched || []).filter(function (f) {
-        return !projectHidden(f.projectKey) && !(f.roots || []).some(function (r) { return incognito(r); });
+        return !projectHidden(f.projectKey) && !fileHidden(f) && !(f.roots || []).some(function (r) { return incognito(r); });
       });
     } else if (path === '/api/feed') {
       d.items = (d.items || []).filter(function (x) { return !incognito(x.root, x.sid); });
+    } else if (path === '/api/diff') {
+      if (d.source === 'transcript' && d.files) maskChanges(d);
     } else if (path === '/api/session') {
       e = incognito(d.root, d.sid);
       if (e) maskDetail(d, e);
@@ -1079,7 +1103,10 @@
     var shown = shortPath(path);
     var cut = Math.max(shown.lastIndexOf('\\'), shown.lastIndexOf('/')) + 1;
     var at = (dayKey(f.ts) === dayKey(nowMs()) ? '' : dayKey(f.ts) + ' ') + hhmm(f.ts);
-    var head = h('summary', { 'data-file': f.file },
+    var note = !f.shortened ? '' : (f.hunks || []).length
+      ? 'Shortened: only the latest changes of this file are shown. The counts cover all of them.'
+      : 'Not shown: the panel is at its limit of lines. The counts cover all changes of this file.';
+    var head = h('summary', { 'data-file': f.id },
       h('span', { class: 'ch-path', title: f.file },
         cut ? h('span', { class: 'ch-dir', text: shown.slice(0, cut) }) : null,
         h('span', { class: 'ch-name', text: shown.slice(cut) })),
@@ -1094,10 +1121,10 @@
     }));
     var box = h('details', { class: 'ch-file', open: open }, head,
       h('div', { class: 'ch-code' },
-        f.shortened ? h('div', { class: 'ch-short', text: 'Shortened: only the latest changes of this file are shown. The counts cover all of them.' }) : null,
+        note ? h('div', { class: 'ch-short', text: note }) : null,
         lines));
     // Comes before the fold itself, also for the keyboard.
-    head.addEventListener('click', function () { onFold(f.file, !box.open); });
+    head.addEventListener('click', function () { onFold(f.id, !box.open); });
     return box;
   }
 
@@ -1122,18 +1149,24 @@
     var frag = document.createDocumentFragment();
     frag.appendChild(h('div', { class: 'ch-note', text: 'Shows what Claude changed with its edit tools in this session. Other changes in the folder are not shown.' }));
     if (!files.length) {
-      frag.appendChild(h('div', { class: 'empty' }, h('strong', { text: 'No file changes in this session' }), 'They show up here when Claude edits or writes a file.'));
+      frag.appendChild(d.hidden
+        ? h('div', { class: 'empty' }, h('strong', { text: 'No file changes to show' }), 'Files of a hidden project are left out.')
+        : h('div', { class: 'empty' }, h('strong', { text: 'No file changes in this session' }), 'They show up here when Claude edits or writes a file.'));
     }
     var toFocus = null;
     files.forEach(function (f, i) {
       // The first files start open. After that a file keeps its state, also when it moves down in the list.
-      var key = 'f:' + f.file;
-      if (folds[key] === undefined) folds[key] = i < OPEN_FILES;
-      var box = changedFile(f, folds[key], function (file, open) { folds['f:' + file] = open; });
-      if (focused !== null && f.file === focused) toFocus = box.firstChild;
+      // The id, not the path: the path can have a masked part, and two files can then look the same.
+      if (folds[f.id] === undefined) folds[f.id] = i < OPEN_FILES;
+      var box = changedFile(f, folds[f.id], function (id, open) { folds[id] = open; });
+      if (focused !== null && f.id === focused) toFocus = box.firstChild;
       frag.appendChild(box);
     });
-    if (total > files.length) frag.appendChild(h('div', { class: 'ch-short', text: 'Shortened: showing the ' + fmtInt(files.length) + ' latest of ' + fmtInt(total) + ' files.' }));
+    if (d.cut) {
+      frag.appendChild(h('div', { class: 'ch-short', text: total > files.length
+        ? 'Shortened: showing the ' + fmtInt(files.length) + ' latest of ' + fmtInt(total) + ' files.'
+        : 'Shortened: only the latest files are shown.' }));
+    }
     clear(body).appendChild(frag);
     body.scrollTop = keep;
     if (toFocus) toFocus.focus({ preventScroll: true });
