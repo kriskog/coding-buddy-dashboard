@@ -215,6 +215,34 @@ button, input, select { font: inherit; color: inherit; }
 .diff-body .trunc { color: var(--warn); margin-top: 8px; }
 .diff-body .reason { color: var(--muted); white-space: normal; font-family: var(--sans); }
 .diff-body .reason-top { color: var(--warn); margin-bottom: 4px; white-space: normal; }
+.diff-source { flex: none; font-size: 11px; color: var(--muted); border: 1px solid var(--line2); border-radius: var(--r); padding: 0 6px; white-space: nowrap; }
+
+/* Changes from the transcript: one block per file. */
+.diff-body .ch-note { color: var(--dim); font: 12px/1.45 var(--sans); white-space: normal; margin-bottom: 8px; }
+.diff-body .ch-short { color: var(--warn); font: 12px/1.45 var(--sans); white-space: normal; }
+.diff-body .empty { font-family: var(--sans); white-space: normal; padding: 8px 0; }
+.ch-file { border: 1px solid var(--line); border-radius: var(--r); margin-bottom: 8px; background: var(--bg); overflow: hidden; }
+.ch-file > summary { display: flex; align-items: baseline; gap: 8px; padding: 4px 10px; cursor: pointer; list-style: none; font: 12px/1.6 var(--sans); }
+.ch-file > summary::-webkit-details-marker { display: none; }
+.ch-file > summary::before { content: '\25B8'; flex: none; width: 1em; color: var(--muted); }
+.ch-file[open] > summary::before { content: '\25BE'; }
+.ch-file > summary:hover { background: var(--hover); }
+.ch-file > summary:focus-visible { outline-offset: -2px; }
+.ch-path { flex: 0 1 auto; min-width: 0; display: flex; font-family: var(--mono); }
+.ch-dir { color: var(--muted); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ch-name { color: var(--fg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 4em; }
+.ch-tag { flex: none; font-size: 11px; color: var(--accent); }
+.ch-ad { flex: none; margin-left: auto; font-variant-numeric: tabular-nums; }
+.ch-time { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ch-code { overflow-x: auto; border-top: 1px solid var(--line); background: var(--sunk); }
+/* As wide as the longest line, so the row colours reach the end when it scrolls. */
+.ch-lines { width: max-content; min-width: 100%; }
+.ch-hunk { padding: 4px 0; }
+.ch-hunk + .ch-hunk { border-top: 1px dashed var(--line2); }
+.ch-hunk > div { padding: 0 10px; }
+.ch-hunk > .l-add { background: color-mix(in srgb, var(--add) 12%, transparent); }
+.ch-hunk > .l-del { background: color-mix(in srgb, var(--del) 12%, transparent); }
+.ch-code > .ch-short { padding: 4px 10px; }
 
 /* ---------- feed ---------- */
 .feed { overflow-y: auto; display: flex; flex-direction: column; margin: 0 -16px; padding: 0 16px; }

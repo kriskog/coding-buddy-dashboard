@@ -824,7 +824,7 @@
         h('span', { title: DEFS.steps }, r.steps, ' steps'),
         r.last),
       r.cache);
-    r.diff = h('button', { type: 'button', class: 'text-btn s-diff', 'aria-pressed': 'false', title: 'Show the git diff of this session' }, 'Diff');
+    r.diff = h('button', { type: 'button', class: 'text-btn s-diff', 'aria-pressed': 'false', title: 'Show the changes of this session' }, 'Diff');
     r.pin = h('button', { type: 'button', class: 'text-btn s-pin', 'aria-pressed': 'false' }, 'Pin');
     r.el = h('div', { class: 's-card', 'data-sid': sid }, r.main, h('div', { class: 's-actions' }, r.pin, r.diff));
     return r;
@@ -849,11 +849,11 @@
     var inc = x.incognito;
     setText(r.folder, inc && !inc.realFolder ? [inc.folder, inc.desc].filter(Boolean).join(' · ') || ' '
       : (shortPath(x.cwd) || 'unknown folder') + (x.git === false ? ' · no Git' : '') + link + parts + forks + (inc && inc.desc ? ' · ' + inc.desc : ''));
-    setTitle(r.folder, inc && !inc.realFolder ? inc.desc : (x.cwd || '') + (x.git === false ? '. Not a Git repository, so there is no branch or diff.' : '') +
+    setTitle(r.folder, inc && !inc.realFolder ? inc.desc : (x.cwd || '') + (x.git === false ? '. Not a Git repository, so there is no branch.' : '') +
       (link ? '. This session is a fork; its value covers only its own steps.' : '') +
       (parts ? '. The chat went on in a new transcript; value and steps include the older ' + (num(x.parts) > 2 ? 'ones' : 'one') + '.' : '') +
       (forks ? '. Value and steps include its ended forks.' : ''));
-    r.diff.hidden = x.git === false || !!inc;
+    r.diff.hidden = !!inc;
     var pinned = isSessionPinned(x);
     r.pin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
     setText(r.pin, pinned ? 'Pinned' : 'Pin');
@@ -941,11 +941,11 @@
       var on = sid === pinned;
       r.diff.setAttribute('aria-pressed', on ? 'true' : 'false');
       setText(r.diff, on ? 'Diff pinned' : 'Diff');
-      setTitle(r.diff, on ? 'The diff panel shows this session. Click to follow the active session again.' : 'Show the git diff of this session');
+      setTitle(r.diff, on ? 'The Changes panel shows this session. Click to follow the active session again.' : 'Show the changes of this session');
       r.el.classList.toggle('open', sid === detailSid);
     });
     $('diff-follow').hidden = !pinned;
-    if (D) { var ds = detailSid && findSession(detailSid); D.btnDiff.disabled = !ds || ds.git === false || !!ds.incognito; }
+    if (D) { var ds = detailSid && findSession(detailSid); D.btnDiff.disabled = !ds || !!ds.incognito; }
   }
 
   function pinDiff(sid) {
@@ -1013,14 +1013,16 @@
     openDetail(t.parentNode.getAttribute('data-sid'));
   }
 
-  // ----- git diff -----
+  // ----- changes of a session: from its transcript, or a Git diff in a trusted folder -----
+  var OPEN_FILES = 3;
+  var changeFolds = { sid: null, open: {} };
   var lastDiffSig = '';
   var diffShownSid = null;
   var diffPoller = makePoller({
     interval: 5000, active: liveActive,
     url: function () {
       var sid = effectiveSid();
-      if (!sid) { if (lastLive) renderDiffMsg('No session to show. Start Claude Code in a Git working tree.', '', null); return null; }
+      if (!sid) { if (lastLive) renderDiffMsg('No session to show. Start Claude Code in any folder.', '', null); return null; }
       if (hiddenDiff(sid)) return null;
       return '/api/diff?sid=' + encodeURIComponent(sid);
     },
@@ -1032,7 +1034,7 @@
     onError: function (e, url) {
       var sid = effectiveSid();
       if (!sid || url !== '/api/diff?sid=' + encodeURIComponent(sid)) return;
-      if (diffShownSid !== sid) renderDiffMsg('Diff unavailable (' + (e && e.message ? e.message : 'error') + ').', sessionWho(sid), sid);
+      if (diffShownSid !== sid) renderDiffMsg('Changes unavailable (' + (e && e.message ? e.message : 'error') + ').', sessionWho(sid), sid);
     }
   });
 
@@ -1048,20 +1050,101 @@
     return x ? (x.name || '') + (x.project && x.project !== x.name ? ', ' + x.project : '') : '';
   }
 
-  function renderDiffMsg(msg, meta, sid) {
+  /** The heading, and the label that says where the changes come from. */
+  function setDiffSource(source) {
+    setText($('h-diff'), source === 'transcript' ? 'Changes in this session' : 'Changes');
+    var e = $('diff-source');
+    e.hidden = !source;
+    setText(e, source === 'git' ? 'From Git' : source ? 'From the transcript' : '');
+    setTitle(e, source === 'git' ? 'The Git diff of the folder. The folder is in gitDiffFolders.' : source ? 'Read from the transcript of the session. Git is not used.' : '');
+  }
+
+  function renderDiffMsg(msg, meta, sid, source) {
     diffShownSid = sid;
-    var sig = 'msg|' + msg + '|' + meta;
+    var sig = 'msg|' + msg + '|' + meta + '|' + (source || '');
     if (sig === lastDiffSig) return;
     lastDiffSig = sig;
+    setDiffSource(source);
     setText($('diff-meta'), meta);
     setTitle($('diff-meta'), '');
     replace($('diff-body'), h('div', { class: 'reason', text: msg }));
   }
 
+  function addDel(add, del) {
+    return [h('span', { class: 'pos', text: '+' + fmtInt(add) }), ' ', h('span', { class: 'neg', text: '−' + fmtInt(del) })];
+  }
+
+  /** One file of the transcript view: a block that folds, with a hunk for each change. */
+  function changedFile(f, open, onFold) {
+    var path = String(f.path || f.file || '');
+    var shown = shortPath(path);
+    var cut = Math.max(shown.lastIndexOf('\\'), shown.lastIndexOf('/')) + 1;
+    var at = (dayKey(f.ts) === dayKey(nowMs()) ? '' : dayKey(f.ts) + ' ') + hhmm(f.ts);
+    var head = h('summary', { 'data-file': f.file },
+      h('span', { class: 'ch-path', title: f.file },
+        cut ? h('span', { class: 'ch-dir', text: shown.slice(0, cut) }) : null,
+        h('span', { class: 'ch-name', text: shown.slice(cut) })),
+      f.tag ? h('span', { class: 'ch-tag', text: f.tag }) : null,
+      h('span', { class: 'ch-ad' }, addDel(f.add, f.del)),
+      h('span', { class: 'ch-time', title: 'Last change. ' + fmtInt(f.edits) + (f.edits === 1 ? ' edit' : ' edits') + ' in this session', text: at }));
+    var lines = h('div', { class: 'ch-lines' }, (f.hunks || []).map(function (k) {
+      return h('div', { class: 'ch-hunk', title: 'Changed at ' + hhmm(k.ts) }, (k.lines || []).map(function (l) {
+        var c = l.charAt(0);
+        return h('div', { class: c === '+' ? 'l-add' : c === '-' ? 'l-del' : null, text: l });
+      }));
+    }));
+    var box = h('details', { class: 'ch-file', open: open }, head,
+      h('div', { class: 'ch-code' },
+        f.shortened ? h('div', { class: 'ch-short', text: 'Shortened: only the latest changes of this file are shown. The counts cover all of them.' }) : null,
+        lines));
+    // Comes before the fold itself, also for the keyboard.
+    head.addEventListener('click', function () { onFold(f.file, !box.open); });
+    return box;
+  }
+
+  function renderChanges(d, sid) {
+    diffShownSid = sid;
+    var who = sessionWho(sid);
+    var files = d.files || [];
+    var sig = 'changes|' + sid + '|' + who + '|' + dayKey(nowMs()) + '|' + JSON.stringify(d);
+    if (sig === lastDiffSig) return;
+    lastDiffSig = sig;
+    setDiffSource('transcript');
+    var total = num(d.fileTotal);
+    var meta = $('diff-meta'), body = $('diff-body');
+    if (total) replace(meta, fmtInt(total) + (total === 1 ? ' file ' : ' files '), addDel(d.add, d.del), who ? ' · ' + who : '');
+    else setText(meta, who);
+    setTitle(meta, who);
+    if (changeFolds.sid !== sid) { changeFolds = { sid: sid, open: {} }; body.scrollTop = 0; }
+    var folds = changeFolds.open;
+    var keep = body.scrollTop;
+    var active = document.activeElement;
+    var focused = active && body.contains(active) ? active.getAttribute('data-file') : null;
+    var frag = document.createDocumentFragment();
+    frag.appendChild(h('div', { class: 'ch-note', text: 'Shows what Claude changed with its edit tools in this session. Other changes in the folder are not shown.' }));
+    if (!files.length) {
+      frag.appendChild(h('div', { class: 'empty' }, h('strong', { text: 'No file changes in this session' }), 'They show up here when Claude edits or writes a file.'));
+    }
+    var toFocus = null;
+    files.forEach(function (f, i) {
+      // The first files start open. After that a file keeps its state, also when it moves down in the list.
+      var key = 'f:' + f.file;
+      if (folds[key] === undefined) folds[key] = i < OPEN_FILES;
+      var box = changedFile(f, folds[key], function (file, open) { folds['f:' + file] = open; });
+      if (focused !== null && f.file === focused) toFocus = box.firstChild;
+      frag.appendChild(box);
+    });
+    if (total > files.length) frag.appendChild(h('div', { class: 'ch-short', text: 'Shortened: showing the ' + fmtInt(files.length) + ' latest of ' + fmtInt(total) + ' files.' }));
+    clear(body).appendChild(frag);
+    body.scrollTop = keep;
+    if (toFocus) toFocus.focus({ preventScroll: true });
+  }
+
   function renderDiff(d, sid) {
     var who = sessionWho(sid);
+    if (d && d.source === 'transcript' && !d.reason) { renderChanges(d, sid); return; }
     if (!d || !d.repo) {
-      renderDiffMsg((d && d.reason ? d.reason : 'No diff') + '.', who, sid);
+      renderDiffMsg((d && d.reason ? d.reason : 'No diff') + '.', who, sid, d && d.source);
       return;
     }
     diffShownSid = sid;
@@ -1075,6 +1158,7 @@
     var sig = 'diff|' + sid + '|' + meta + '|' + (d.reason || '') + '|' + lines.join('\n') + '|' + untracked.join('|') + '|' + untrackedTotal + '|' + d.truncated;
     if (sig === lastDiffSig) return;
     lastDiffSig = sig;
+    setDiffSource('git');
     setText($('diff-meta'), meta);
     setTitle($('diff-meta'), meta + (isNum(d.totalLines) ? ' (' + fmtInt(d.totalLines) + ' diff lines)' : ''));
     var body = $('diff-body');
@@ -1240,7 +1324,7 @@
     D.sub = h('div', { class: 'd-sub' });
     D.close = h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Close details', title: 'Close (Esc)' }, closeIcon());
     D.facts = h('dl', { class: 'd-facts' });
-    D.btnDiff = h('button', { type: 'button', class: 'btn', title: 'Pin the diff panel to this session' }, 'Show diff');
+    D.btnDiff = h('button', { type: 'button', class: 'btn', title: 'Show the changes of this session in the Changes panel' }, 'Show diff');
     D.btnReport = h('button', { type: 'button', class: 'btn', title: 'Open the report for this session\'s time range and project' }, 'Open in report');
     D.btnInc = h('button', { type: 'button', class: 'btn', 'aria-expanded': 'false', title: 'Show this session under another name, folder and amount' }, 'Incognito');
     buildIncognitoForm();
@@ -1437,7 +1521,7 @@
     var group = d.live ? (d.group || 'idle') : 'ended';
     setText(D.name, d.name || '(untitled)');
     setText(D.sub, groupLabel(group) + (d.status && d.status !== group && d.live ? ' (' + d.status + ')' : '') + ', last activity ' + ago(d.lastActivity));
-    D.btnDiff.disabled = !findSession(d.sid) || d.git === false || !!d.incognito;
+    D.btnDiff.disabled = !findSession(d.sid) || !!d.incognito;
     D.btnReport.disabled = !!d.incognito;
     setText(D.btnInc, d.incognito ? 'Incognito: on' : 'Incognito');
 

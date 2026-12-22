@@ -28,6 +28,9 @@ namespace CcDash
         public const double DefaultFableWeight = 2.5;
         public bool FeedShowText = true;
         public bool DiffEnabled = true;
+        /// <summary>Folders the user trusts Git in: only sessions in or below one get a Git diff. Empty = the server never starts Git.
+        /// Full local paths, normalised; anything else in the config is left out.</summary>
+        public List<string> GitDiffFolders = new List<string>();
         public int ActiveGapMinutes = 5;
         /// <summary>Minutes between ingest passes when no page is open; 0 = off.</summary>
         public int BackgroundScanMinutes = 5;
@@ -71,12 +74,42 @@ namespace CcDash
             var gap = OptNum(r, "activeGapMinutes");
             if (gap.HasValue && gap.Value >= 1 && gap.Value <= 240) c.ActiveGapMinutes = (int)Math.Round(gap.Value);
             c.DiffEnabled = !(r.TryGetProperty("diffEnabled", out v) && v.ValueKind == JsonValueKind.False);
+            if (J.Arr(r, "gitDiffFolders", out var folders)) c.GitDiffFolders = ParseFolders(folders);
             var bg = OptNum(r, "backgroundScanMinutes");
             if (bg.HasValue && bg.Value >= 0 && bg.Value <= 1440) c.BackgroundScanMinutes = (int)Math.Round(bg.Value);
             if (r.TryGetProperty("heatThresholdsOutputPerMin", out v) && v.ValueKind == JsonValueKind.Array)
                 c.HeatThresholds = v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Number).Select(x => x.GetDouble()).ToArray();
             if (J.Arr(r, "planRates", out var rates)) c.PlanRates = ParsePlanRates(rates);
             return c;
+        }
+
+        /// <summary>Full paths only ("~" is the user's home folder): a relative one would depend on where the server was started.</summary>
+        static List<string> ParseFolders(JsonElement a)
+        {
+            var list = new List<string>();
+            foreach (var x in a.EnumerateArray())
+            {
+                var p = x.ValueKind == JsonValueKind.String ? x.GetString().Trim() : "";
+                if (p == "~" || p.StartsWith("~/") || p.StartsWith("~\\"))
+                    p = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + p.Substring(1);
+                if (p.Length == 0 || !Path.IsPathFullyQualified(p)) continue;
+                try { list.Add(Path.GetFullPath(p)); } catch (Exception) { /* not a path */ }
+            }
+            return list;
+        }
+
+        /// <summary>True when a folder is one of GitDiffFolders or below one. ".." is resolved first, so it cannot lead out of a trusted folder.</summary>
+        public bool GitDiffAllowed(string cwd)
+        {
+            if (GitDiffFolders.Count == 0 || string.IsNullOrEmpty(cwd) || !Path.IsPathFullyQualified(cwd)) return false;
+            string key;
+            try { key = Store.ProjectKey(Path.GetFullPath(cwd)); } catch (Exception) { return false; }
+            foreach (var f in GitDiffFolders)
+            {
+                var root = Store.ProjectKey(f);
+                if (key == root || key.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return true;
+            }
+            return false;
         }
 
         /// <summary>Valid entries only: from and to as ISO times (no offset = UTC), from before to, rate above 0 and at most MaxPlanRate.</summary>
@@ -229,6 +262,125 @@ namespace CcDash
         public char K;
         public int Add, Del;
         public bool Agent;
+    }
+
+    /// <summary>
+    /// One successful file change, read from the result line of an Edit, MultiEdit, Write or NotebookEdit call. The ingest
+    /// (which stores only the counts) and the changes panel both use it, so their numbers agree.
+    /// </summary>
+    public sealed class FileEdit
+    {
+        public long Ts;
+        public string File;
+        /// <summary>"edit", "new" (Write made the file), "replaced" (Write over a file) or "notebook".</summary>
+        public string Kind = "edit";
+        public int Add, Del;
+        /// <summary>Lines with ' ', '-' or '+' in front, as in a diff. Not redacted.</summary>
+        public readonly List<List<string>> Hunks = new List<List<string>>();
+
+        /// <summary>Same lines kept around a change. The panel shows one, but the redaction needs to see the start of a key block.</summary>
+        const int SameLines = 100;
+
+        /// <summary>The change in a transcript line, or null: no file change, a failed call, or no line changed.</summary>
+        public static FileEdit Read(JsonElement r)
+        {
+            if (!J.Obj(r, "toolUseResult", out var tr) || Failed(r)) return null;
+            var file = J.Str(tr, "filePath");
+            var notebook = file == null ? J.Str(tr, "notebook_path") : null;
+            if (file == null && notebook == null) return null;
+            var e = new FileEdit { File = file ?? notebook, Ts = J.ParseTs(J.Str(r, "timestamp")) };
+            if (notebook != null)
+            {
+                if (!string.IsNullOrEmpty(J.Str(tr, "error"))) return null;
+                var mode = J.Str(tr, "edit_mode");
+                e.Kind = "notebook";
+                e.Compare(mode == "insert" ? null : OldCell(tr), mode == "delete" ? null : J.Str(tr, "new_source"));
+            }
+            else
+            {
+                var type = J.Str(tr, "type");
+                if (type == "create") e.Kind = "new"; else if (type == "update") e.Kind = "replaced";
+                if (J.Arr(tr, "structuredPatch", out var patch))
+                    foreach (var h in patch.EnumerateArray())
+                        if (J.Arr(h, "lines", out var lines))
+                            e.AddHunk(lines.EnumerateArray().Where(l => l.ValueKind == JsonValueKind.String).Select(l => l.GetString()));
+                if (e.Add + e.Del == 0)
+                {
+                    e.Hunks.Clear();
+                    if (type == "create") e.Compare(null, J.Str(tr, "content"));
+                    else e.Compare(J.Str(tr, "oldString"), J.Str(tr, "newString"));
+                }
+            }
+            return e.Add + e.Del > 0 ? e : null;
+        }
+
+        /// <summary>True when the transcript marks the call as failed.</summary>
+        static bool Failed(JsonElement r)
+        {
+            if (!J.Obj(r, "message", out var msg) || !J.Arr(msg, "content", out var content)) return false;
+            foreach (var b in content.EnumerateArray()) if (J.Str(b, "type") == "tool_result" && J.Bool(b, "is_error")) return true;
+            return false;
+        }
+
+        void AddHunk(IEnumerable<string> lines)
+        {
+            var hunk = new List<string>();
+            foreach (var l in lines)
+            {
+                if (l.StartsWith("+")) Add++;
+                else if (l.StartsWith("-")) Del++;
+                else if (l.StartsWith("\\")) continue; // "\ No newline at end of file"
+                hunk.Add(l.Length == 0 ? " " : l);
+            }
+            if (hunk.Count > 0) Hunks.Add(hunk);
+        }
+
+        /// <summary>One hunk from an old and a new text: lines that are the same at the start and the end are not a change.</summary>
+        void Compare(string oldText, string newText)
+        {
+            var a = Lines(oldText); var b = Lines(newText);
+            int max = Math.Min(a.Length, b.Length), pre = 0, post = 0;
+            while (pre < max && a[pre] == b[pre]) pre++;
+            while (post < max - pre && a[a.Length - 1 - post] == b[b.Length - 1 - post]) post++;
+            if (pre == a.Length && pre == b.Length) return;
+            AddHunk(a.Take(pre).Skip(Math.Max(0, pre - SameLines)).Select(l => " " + l)
+                .Concat(a.Skip(pre).Take(a.Length - pre - post).Select(l => "-" + l))
+                .Concat(b.Skip(pre).Take(b.Length - pre - post).Select(l => "+" + l))
+                .Concat(a.Skip(a.Length - post).Take(SameLines).Select(l => " " + l)));
+        }
+
+        /// <summary>Counts as J.CountLines does: a line break at the end does not start another line.</summary>
+        static string[] Lines(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return new string[0];
+            if (s[s.Length - 1] == '\n') s = s.Substring(0, s.Length - 1);
+            var lines = s.Split('\n');
+            for (int i = 0; i < lines.Length; i++) lines[i] = lines[i].TrimEnd('\r');
+            return lines;
+        }
+
+        /// <summary>The text of a notebook cell before the edit, or null. Cells without an id are named "cell-N" by position.</summary>
+        static string OldCell(JsonElement tr)
+        {
+            var id = J.Str(tr, "cell_id"); var original = J.Str(tr, "original_file");
+            if (id == null || original == null) return null;
+            try
+            {
+                using var doc = JsonDocument.Parse(original);
+                if (!J.Arr(doc.RootElement, "cells", out var cells)) return null;
+                int i = 0;
+                foreach (var c in cells.EnumerateArray())
+                {
+                    if ((J.Str(c, "id") ?? "cell-" + i) == id)
+                        return J.Arr(c, "source", out var parts)
+                            ? string.Concat(parts.EnumerateArray().Where(p => p.ValueKind == JsonValueKind.String).Select(p => p.GetString()))
+                            : J.Str(c, "source");
+                    i++;
+                }
+            }
+            catch (JsonException) { /* not a notebook we can read: show only the new text */ }
+            return null;
+        }
     }
 
     public sealed class SessMeta
@@ -712,7 +864,7 @@ namespace CcDash
         }
 
         /// <summary>All lines of a transcript, also while Claude Code has it open for writing.</summary>
-        static IEnumerable<string> ReadLinesShared(string path)
+        internal static IEnumerable<string> ReadLinesShared(string path)
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var sr = new StreamReader(fs, Encoding.UTF8);
@@ -1006,32 +1158,8 @@ namespace CcDash
                 if (!agent && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary") && uuid != null && PromptText(umsg) != null)
                     AddEvent(new Ev { Ts = ts, Sid = sid, K = 'p', Key = uuid, Agent = agent });
 
-                if (J.Obj(r, "toolUseResult", out var tr))
-                {
-                    var file = J.Str(tr, "filePath");
-                    if (file != null)
-                    {
-                        int add = 0, del = 0;
-                        bool hasPatch = false;
-                        if (J.Arr(tr, "structuredPatch", out var patch))
-                        {
-                            foreach (var h in patch.EnumerateArray())
-                            {
-                                if (!J.Arr(h, "lines", out var lines)) continue;
-                                foreach (var l in lines.EnumerateArray())
-                                {
-                                    if (l.ValueKind != JsonValueKind.String) continue;
-                                    var ls = l.GetString();
-                                    if (ls.StartsWith("+")) { add++; hasPatch = true; }
-                                    else if (ls.StartsWith("-")) { del++; hasPatch = true; }
-                                }
-                            }
-                        }
-                        if (!hasPatch && J.Str(tr, "type") == "create") add = J.CountLines(J.Str(tr, "content"));
-                        if (add + del > 0 && uuid != null)
-                            AddEvent(new Ev { Ts = ts, Sid = sid, K = 'e', Key = uuid + ":e", Add = add, Del = del, File = file, Agent = agent });
-                    }
-                }
+                var ed = uuid != null ? FileEdit.Read(r) : null;
+                if (ed != null) AddEvent(new Ev { Ts = ts, Sid = sid, K = 'e', Key = uuid + ":e", Add = ed.Add, Del = ed.Del, File = ed.File, Agent = agent });
                 return;
             }
 

@@ -243,10 +243,12 @@ if ($Check) {
         if (Test-PrivateFolder $dataDir) { Write-State 'OK' 'The data folder is private' }
         else { Write-State 'OPTION' "Other accounts have access to the data folder $dataDir, which holds the access token. The dashboard closes it at its next start." }
     }
-    foreach ($t in @{ n = 'git'; why = 'the diff panel needs it' }, @{ n = 'claude'; why = 'the plan reading task needs it' }) {
+    $gitFolders = @($cfg.gitDiffFolders | Where-Object { $_ })
+    $gitWhy = if ($gitFolders.Count) { 'the Git diff of the folders in gitDiffFolders needs it' } else { 'nothing needs it now. It is for updates, and for folders in gitDiffFolders' }
+    foreach ($t in @{ n = 'git'; why = $gitWhy }, @{ n = 'claude'; why = 'the plan reading task needs it' }) {
         if (Get-Command $t.n -ErrorAction SilentlyContinue) {
-            $old = $t.n -eq 'git' -and "$(git --version)" -match '(\d+)\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2])" -lt [version]'2.45'
-            if ($old) { Write-State 'OPTION' "$(git --version) is old. The diff panel counts on protections in Git 2.45 and later: winget upgrade --id Git.Git -e" }
+            $old = $t.n -eq 'git' -and $gitFolders.Count -and "$(git --version)" -match '(\d+)\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2])" -lt [version]'2.45'
+            if ($old) { Write-State 'OPTION' "$(git --version) is old. The Git diff (gitDiffFolders) counts on protections in Git 2.45 and later: winget upgrade --id Git.Git -e" }
             else { Write-State 'OK' "$($t.n) is on PATH" }
         }
         else { Write-State 'OPTION' "$($t.n) is not on PATH: $($t.why)" }

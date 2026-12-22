@@ -196,10 +196,10 @@ namespace CcDash
             byte[] body;
             if (path == "/api/diff")
             {
-                // Resolve the cwd under the lock, run git outside it so slow repos never block other requests.
-                string cwd;
-                lock (_gate) { cwd = _an.SessionCwd(q["sid"]); }
-                body = JsonSerializer.SerializeToUtf8Bytes(_an.DiffForCwd(cwd), JsonOpts);
+                // Ask the store under the lock, read the transcript (or run git) outside it: a slow one never blocks other requests.
+                Analytics.ChangesTarget target;
+                lock (_gate) { target = _an.FindChanges(q["sid"]); }
+                body = JsonSerializer.SerializeToUtf8Bytes(_an.Changes(target), JsonOpts);
                 Send(ctx, 200, "application/json; charset=utf-8", body);
                 return;
             }

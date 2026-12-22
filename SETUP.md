@@ -10,7 +10,7 @@ Run all commands in PowerShell 7 (`pwsh`), in the dashboard folder.
 
 - Windows, and PowerShell 7.2 or later: `pwsh -Version`. To install it: `winget install --id Microsoft.PowerShell -e`
 - Claude Code, with at least one session started by this Windows user.
-- Optional: Git (`winget install --id Git.Git -e`), for the diff panel and for updates.
+- Optional: Git (`winget install --id Git.Git -e`), for updates, and for the Git diff of folders the user trusts (`gitDiffFolders`, see "Changes panel" in the README). The dashboard does not use Git without that setting.
 
 ## 2. Put the files in a permanent folder
 

@@ -74,9 +74,10 @@
       <div class="region-head">
         <h2 id="h-diff">Changes</h2>
         <span class="meta diff-meta" id="diff-meta"></span>
+        <span class="diff-source" id="diff-source" hidden></span>
         <button type="button" class="text-btn" id="diff-follow" hidden title="Stop showing the session you picked and show the active session again">Follow active</button>
       </div>
-      <div class="diff-body" id="diff-body" tabindex="0" aria-label="Git diff"><div class="reason">Waiting for a session…</div></div>
+      <div class="diff-body" id="diff-body" tabindex="0" role="region" aria-labelledby="h-diff"><div class="reason">Waiting for a session…</div></div>
     </section>
 
     <div class="split split-row" id="split-row" role="separator" aria-orientation="horizontal" aria-label="Resize Changes and Activity" tabindex="0" title="Drag to resize, double-click to reset"></div>

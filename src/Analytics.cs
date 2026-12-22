@@ -1,4 +1,4 @@
-// Analytics: live view, activity feed, git diff and period reports.
+// Analytics: live view, activity feed, changes of a session and period reports.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -1274,8 +1274,219 @@ namespace CcDash
 
         // ---------- /api/diff ----------
 
-        /// <summary>Kept for callers that pass a session id; resolves the cwd and diffs it.</summary>
-        public object Diff(string sid) => DiffForCwd(SessionCwd(sid));
+        /// <summary>What the changes panel shows for a session. The server uses the two parts, so it reads files outside the store lock.</summary>
+        public object Diff(string sid) => Changes(FindChanges(sid));
+
+        /// <summary>What Changes needs from the store.</summary>
+        public sealed class ChangesTarget
+        {
+            public string Sid, Cwd, File;
+            /// <summary>The folder is in gitDiffFolders: show the Git diff.</summary>
+            public bool Git;
+            /// <summary>Keys of edits that the store counts for another session (a continued chat repeats messages of the old transcript).</summary>
+            internal HashSet<string> Others = new HashSet<string>();
+        }
+
+        /// <summary>Call under the store lock.</summary>
+        public ChangesTarget FindChanges(string sid)
+        {
+            var t = new ChangesTarget { Sid = sid, Cwd = SessionCwd(sid) };
+            t.Git = C.DiffEnabled && C.GitDiffAllowed(t.Cwd);
+            if (!C.DiffEnabled || t.Git || string.IsNullOrEmpty(sid) || !S.Sessions.TryGetValue(sid, out var m) || m.File == null) return t;
+            t.File = m.File;
+            foreach (var e in S.Events.Values) if (e.K == 'e' && e.Sid != sid) t.Others.Add(e.Key);
+            return t;
+        }
+
+        /// <summary>The changes of a session: from its transcript, or from Git in a folder the user trusts. Safe to call outside the store lock.</summary>
+        public object Changes(ChangesTarget t)
+        {
+            if (!C.DiffEnabled || t.Git) return DiffForCwd(t.Cwd);
+            if (t.File == null) return NoChanges(t.Cwd, "No transcript for this session yet");
+            long now = Now();
+            if (_changesCache.TryGetValue(t.Sid, out var c) && now - c.at < 4000) return c.result;
+            try
+            {
+                if (!File.Exists(t.File)) return NoChanges(t.Cwd, "The transcript of this session is gone (Claude Code deletes old ones), so its changes cannot be shown");
+                var files = TranscriptFiles(t);
+                // A transcript that did not grow is not read again.
+                var sig = t.Cwd + "|" + string.Join("|", files.Select(f => { var fi = new FileInfo(f); return f + ":" + fi.Length + ":" + fi.LastWriteTimeUtc.Ticks; }));
+                var r = c.sig == sig ? c.result : TranscriptChanges(t, files);
+                if (_changesCache.Count > 20) _changesCache.Clear();
+                _changesCache[t.Sid] = (now, sig, r);
+                return r;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                return NoChanges(t.Cwd, "The transcript of this session cannot be read now");
+            }
+        }
+
+        static object NoChanges(string cwd, string reason) => new { source = "transcript", repo = false, cwd, reason };
+
+        readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long at, string sig, object result)> _changesCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, (long, string, object)>();
+
+        /// <summary>The session's transcript, then those of its subagents.</summary>
+        static List<string> TranscriptFiles(ChangesTarget t)
+        {
+            var list = new List<string> { t.File };
+            var sub = Path.Combine(Path.GetDirectoryName(t.File), t.Sid, "subagents");
+            if (Directory.Exists(sub))
+            {
+                var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                list.AddRange(Directory.EnumerateFiles(sub, "*.jsonl", opts).OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
+            }
+            return list;
+        }
+
+        public const int ChangesMaxFiles = 50, ChangesMaxFileLines = 300, ChangesMaxLines = 2000, ChangesMaxLineLength = 1000;
+        /// <summary>Text kept while reading. More than is shown, because lines are cut after the redaction: half a key does not look like one.</summary>
+        const int KeepFileLines = 2 * ChangesMaxFileLines, KeepLines = 8 * ChangesMaxLines, KeepLineLength = 4 * ChangesMaxLineLength;
+
+        sealed class ChangedFile
+        {
+            public string File;
+            public long Last;
+            public int Add, Del, Edits, Kept;
+            public bool New, Replaced, Shortened;
+            /// <summary>The latest edits, oldest first.</summary>
+            public readonly List<(long ts, List<List<string>> hunks, int lines)> Text = new List<(long, List<List<string>>, int)>();
+            public void DropOldest() { Kept -= Text[0].lines; Text.RemoveAt(0); Shortened = true; }
+        }
+
+        object TranscriptChanges(ChangesTarget t, List<string> transcripts)
+        {
+            var files = new Dictionary<string, ChangedFile>();
+            var seen = new HashSet<string>();
+            int kept = 0;
+            foreach (var path in transcripts)
+            {
+                foreach (var line in Store.ReadLinesShared(path))
+                {
+                    if (!line.Contains("\"toolUseResult\"") || !(line.Contains("\"structuredPatch\"") || line.Contains("\"notebook_path\"") || line.Contains("\"create\"") || line.Contains("\"newString\""))) continue;
+                    FileEdit e;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(line);
+                        var r = doc.RootElement;
+                        // A fork's transcript starts with lines of the other session. Subagents have ids of their own.
+                        if (J.Str(r, "type") != "user" || (path == t.File && J.Str(r, "sessionId") != t.Sid)) continue;
+                        var uuid = J.Str(r, "uuid");
+                        if (uuid == null || t.Others.Contains(uuid + ":e") || !seen.Add(uuid)) continue;
+                        e = FileEdit.Read(r);
+                    }
+                    catch (JsonException) { continue; } // torn or bad line
+                    if (e == null || e.Ts == 0) continue;
+                    var key = Store.ProjectKey(e.File);
+                    if (!files.TryGetValue(key, out var f)) files[key] = f = new ChangedFile { File = e.File };
+                    f.Add += e.Add; f.Del += e.Del; f.Edits++;
+                    f.New |= e.Kind == "new"; f.Replaced |= e.Kind == "replaced";
+                    f.Last = Math.Max(f.Last, e.Ts);
+                    kept += Keep(f, e);
+                    if (kept > KeepLines)
+                        foreach (var old in files.Values.OrderBy(x => x.Last).ToList())
+                        {
+                            while (old.Text.Count > 0 && kept > KeepLines / 2) { kept -= old.Text[0].lines; old.DropOldest(); }
+                            if (kept <= KeepLines / 2) break;
+                        }
+                }
+            }
+            var ordered = files.Values.OrderByDescending(f => f.Last).ToList();
+            int left = ChangesMaxLines;
+            var rows = ordered.Take(ChangesMaxFiles).Select(f => FileRow(f, t.Cwd, ref left)).ToList();
+            return new
+            {
+                source = "transcript", repo = false, cwd = t.Cwd, reason = (string)null, files = rows, fileTotal = ordered.Count,
+                add = ordered.Sum(f => f.Add), del = ordered.Sum(f => f.Del), shortened = ordered.Count > rows.Count || ordered.Any(f => f.Shortened)
+            };
+        }
+
+        /// <summary>Keeps the text of an edit, within the limit per file. Returns by how much the kept lines changed.</summary>
+        static int Keep(ChangedFile f, FileEdit e)
+        {
+            int before = f.Kept, lines = 0;
+            var hunks = new List<List<string>>();
+            foreach (var h in e.Hunks)
+            {
+                int room = KeepFileLines - lines;
+                if (h.Count > room) f.Shortened = true;
+                if (room <= 0) break;
+                var part = h.Take(room).Select(l => l.Length <= KeepLineLength ? l : l.Substring(0, KeepLineLength)).ToList();
+                hunks.Add(part); lines += part.Count;
+            }
+            int at = f.Text.Count;
+            while (at > 0 && f.Text[at - 1].ts > e.Ts) at--;
+            f.Text.Insert(at, (e.Ts, hunks, lines));
+            f.Kept += lines;
+            while (f.Text.Count > 1 && f.Kept - f.Text[0].lines >= KeepFileLines) f.DropOldest();
+            return f.Kept - before;
+        }
+
+        /// <summary>One file for the page. Takes its lines from the latest edits, and lowers the number of lines left for the answer.</summary>
+        static object FileRow(ChangedFile f, string cwd, ref int left)
+        {
+            int room = Math.Min(ChangesMaxFileLines, left);
+            var hunks = new List<object>();
+            for (int i = f.Text.Count - 1; i >= 0; i--)
+            {
+                var shown = f.Text[i].hunks.SelectMany(h => ShowHunk(h)).ToList();
+                int size = shown.Sum(h => h.Count);
+                // An edit is shown whole or not at all, except the latest one.
+                if (size > room && (hunks.Count > 0 || room == 0)) { f.Shortened = true; break; }
+                var part = new List<object>();
+                foreach (var h in shown)
+                {
+                    if (h.Count > room) f.Shortened = true;
+                    if (room == 0) break;
+                    var lines = h.Take(room).ToList();
+                    room -= lines.Count; left -= lines.Count;
+                    part.Add(new { ts = f.Text[i].ts, lines });
+                }
+                hunks.InsertRange(0, part);
+            }
+            return new
+            {
+                file = f.File, path = RelativeTo(f.File, cwd), add = f.Add, del = f.Del, edits = f.Edits, ts = f.Last,
+                tag = f.New ? "new file" : f.Replaced ? "replaced" : null, hunks, shortened = f.Shortened
+            };
+        }
+
+        /// <summary>
+        /// Redacts a hunk, then keeps one line of context at each change. Lines further apart become hunks of their own.
+        /// The sign in front of a line would hide a key from the redaction ("-DB_PASSWORD=x" reads as one word), so
+        /// whitespace stands in for it.
+        /// </summary>
+        static List<List<string>> ShowHunk(List<string> hunk)
+        {
+            var text = Redact(string.Join("\n", hunk.Select(l => (l[0] == '-' ? '\v' : l[0] == '+' ? '\f' : ' ') + l.Substring(1).Replace('\n', ' '))));
+            var lines = text.Split('\n').Select(l =>
+            {
+                var s = l.Length == 0 ? " " : l[0] == '\v' ? "-" + l.Substring(1) : l[0] == '\f' ? "+" + l.Substring(1) : l[0] == ' ' ? l : " " + l;
+                return s.Length <= ChangesMaxLineLength ? s : s.Substring(0, ChangesMaxLineLength) + "…";
+            }).ToList();
+            bool Changed(int i) => i >= 0 && i < lines.Count && lines[i][0] != ' ';
+            var list = new List<List<string>>();
+            List<string> cur = null;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                if (!Changed(i - 1) && !Changed(i) && !Changed(i + 1)) { cur = null; continue; }
+                if (cur == null) list.Add(cur = new List<string>());
+                cur.Add(lines[i]);
+            }
+            if (list.Count == 0) list.Add(lines.Take(1).ToList()); // the redaction took all changed lines
+            return list;
+        }
+
+        /// <summary>The path below the session's folder, or the full path. Compares text only: the paths come from a transcript.</summary>
+        static string RelativeTo(string file, string cwd)
+        {
+            if (string.IsNullOrEmpty(cwd)) return file;
+            var f = file.Replace('/', '\\'); var root = cwd.Replace('/', '\\').TrimEnd('\\') + "\\";
+            return f.Length > root.Length && f.StartsWith(root, StringComparison.OrdinalIgnoreCase) && !f.Contains("\\..") ? f.Substring(root.Length) : file;
+        }
+
+        // ---------- Git diff, only in gitDiffFolders ----------
 
         /// <summary>Working directory for a session id (live session file first, then the store). Call under the store lock.</summary>
         public string SessionCwd(string sid)
@@ -1289,16 +1500,20 @@ namespace CcDash
         readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long at, object result)> _diffCache =
             new System.Collections.Concurrent.ConcurrentDictionary<string, (long, object)>(StringComparer.OrdinalIgnoreCase);
 
-        /// <summary>git diff for a working directory. Safe to call outside the store lock; cached for 4 s per directory.</summary>
+        static object NoGitDiff(string cwd, string reason) => new { source = "git", repo = false, cwd, reason };
+
+        /// <summary>git diff for a working directory in gitDiffFolders. Safe to call outside the store lock; cached for 4 s per directory.</summary>
         public object DiffForCwd(string cwd)
         {
-            if (!C.DiffEnabled) return new { repo = false, cwd, reason = "Diff is turned off (diffEnabled: false)" };
-            if (string.IsNullOrEmpty(cwd)) return new { repo = false, cwd, reason = "No working directory" };
+            if (!C.DiffEnabled) return new { source = (string)null, repo = false, cwd, reason = "This panel is turned off (diffEnabled: false)" };
+            if (string.IsNullOrEmpty(cwd)) return NoGitDiff(cwd, "No working directory");
             // No git on network paths: slow, and the repo config there is not ours.
-            if (IsNetworkPath(cwd)) return new { repo = false, cwd, reason = "Network path: diff skipped" };
-            if (!Directory.Exists(cwd)) return new { repo = false, cwd, reason = "No working directory" };
+            if (IsNetworkPath(cwd)) return NoGitDiff(cwd, "Network path: diff skipped");
+            // Checked here too, not only by the caller: everything below can start git, also GitRefusal.
+            if (!C.GitDiffAllowed(cwd)) return NoGitDiff(cwd, "Git is not used in this folder (gitDiffFolders)");
+            if (!Directory.Exists(cwd)) return NoGitDiff(cwd, "No working directory");
             var refusal = GitRefusal(cwd);
-            if (refusal != null) return new { repo = false, cwd, reason = refusal };
+            if (refusal != null) return NoGitDiff(cwd, refusal);
             long now = Now();
             if (_diffCache.TryGetValue(cwd, out var c) && now - c.at < 4000) return c.result;
             var r = DiffUncached(cwd);
@@ -1309,18 +1524,18 @@ namespace CcDash
         object DiffUncached(string cwd)
         {
             var inside = Git(cwd, "rev-parse", "--is-inside-work-tree");
-            if (inside.code == -2) return new { repo = false, cwd, reason = "git timed out" };
-            if (inside.code != 0 || inside.output.Trim() != "true") return new { repo = false, cwd, reason = "Not a git repository" };
+            if (inside.code == -2) return NoGitDiff(cwd, "git timed out");
+            if (inside.code != 0 || inside.output.Trim() != "true") return NoGitDiff(cwd, "Not a git repository");
             var branch = Git(cwd, "rev-parse", "--abbrev-ref", "HEAD").output.Trim();
             bool hasHead = Git(cwd, "rev-parse", "--verify", "--quiet", "HEAD").code == 0;
             var baseArgs = FilterOverrides(cwd);
-            if (baseArgs == null) return new { repo = true, cwd, branch, reason = "Diff skipped: the filters in this repository's Git config cannot be turned off safely", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            if (baseArgs == null) return new { source = "git", repo = true, cwd, branch, reason = "Diff skipped: the filters in this repository's Git config cannot be turned off safely", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             // A submodule has a config of its own, with filters that are not in the list: never look at its files.
             baseArgs.AddRange(new[] { "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short" });
             var stat = Git(cwd, baseArgs.Concat(new[] { "--stat" }).Concat(hasHead ? new[] { "HEAD" } : new string[0]).ToArray());
             var diff = Git(cwd, baseArgs.Concat(new[] { "-U1" }).Concat(hasHead ? new[] { "HEAD" } : new string[0]).ToArray());
-            if (diff.code > 0) return new { repo = true, cwd, branch, reason = "git diff failed (exit " + diff.code + ")", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
-            if (stat.code == -2 || diff.code == -2) return new { repo = true, cwd, branch, reason = "git diff timed out (large repository?)", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            if (diff.code > 0) return new { source = "git", repo = true, cwd, branch, reason = "git diff failed (exit " + diff.code + ")", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
+            if (stat.code == -2 || diff.code == -2) return new { source = "git", repo = true, cwd, branch, reason = "git diff timed out (large repository?)", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             var untrackedAll = Git(cwd, "ls-files", "--others", "--exclude-standard").output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
             // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
             var redacted = Redact(diff.output);
@@ -1329,7 +1544,7 @@ namespace CcDash
             bool cut = diff.code == GitTruncated;
             return new
             {
-                repo = true, cwd, branch,
+                source = "git", repo = true, cwd, branch,
                 reason = cut ? "The diff is larger than 2 MB: only the start is shown" : hasHead ? null : "No commits yet: showing changes against the index",
                 stat = Redact(stat.output),
                 lines = lines.Take(400).ToList(),
@@ -1391,6 +1606,10 @@ namespace CcDash
 
         const int GitTruncated = -3;
 
+        static int _gitRuns;
+        /// <summary>Git processes started so far. Git() is the only place in the server that starts a process; the tests check that.</summary>
+        public static int GitRuns => _gitRuns;
+
         /// <summary>Runs a read-only git command. code -2 = timeout, -1 = could not run, -3 = output cut at the cap.</summary>
         static (int code, string output) Git(string cwd, params string[] args)
         {
@@ -1416,6 +1635,7 @@ namespace CcDash
                 psi.Environment["GIT_ALLOW_PROTOCOL"] = "none";
                 psi.Environment["GIT_ASKPASS"] = "";
                 psi.Environment["SSH_ASKPASS"] = "";
+                System.Threading.Interlocked.Increment(ref _gitRuns);
                 using var p = Process.Start(psi);
                 // Drain stderr without keeping it (unbounded otherwise; the pipe must not fill up and block git).
                 var errTask = Task.Run(() => { var eb = new char[4096]; try { while (p.StandardError.Read(eb, 0, eb.Length) > 0) { } } catch { } });
