@@ -14,7 +14,7 @@ Run all commands in PowerShell 7 (`pwsh`), in the dashboard folder.
 
 ## 2. Put the files in a permanent folder
 
-The scheduled tasks and the status line point to this folder, so do not use a temporary one. Use one in your user profile, for example `$HOME\coding-buddy-dashboard`: other accounts on the computer can change files in a new folder on `C:\`.
+The scheduled tasks and the status line point to this folder, so do not use a temporary one. Use one in your user profile, for example `$HOME\coding-buddy-dashboard`: other accounts on the computer can change files in a new folder on `C:\`, and the scripts run as you. If you use another place, add `-ProtectFolder` in step 4.
 
 - **With Git:** `git clone https://github.com/kriskog/coding-buddy-dashboard "$HOME\coding-buddy-dashboard"`
 - **With a zip:** download "Source code (zip)" from the latest release. Unblock it **before** you extract it, or Windows refuses to run the scripts: `Unblock-File <path to the zip>`. The zip has one top folder. Move that folder's contents to the permanent folder
@@ -34,6 +34,7 @@ This changes nothing. `MISSING` lines must be fixed first; each one says how. `O
 | `-StartAtLogon` | Starts the dashboard now, and hidden at every logon | One scheduled task, no admin rights |
 | `-StatusLine` | Records your plan percentages for the gauges | Adds `statusLine` to Claude Code's `settings.json`, after a backup. The backup can hold keys from the `env` part, so delete it when all works. It never replaces a status line you already have |
 | `-PlanReading` | Gets a new plan reading every hour | One scheduled task that starts a short Haiku session. It uses a little of the plan quota, and only when Claude Code was used in that hour. Needs `-StatusLine` for the 5-hour and weekly percentages |
+| `-ProtectFolder` | Lets only the user, SYSTEM and Administrators use this folder | Needed only when `-Check` says that other accounts can change the files. No admin rights, unless the folder was made as administrator: then the message has one command to run first. To undo it: `icacls <folder> /reset` |
 
 For example, the first two:
 
@@ -43,7 +44,7 @@ pwsh -File .\Setup.ps1 -StartAtLogon -StatusLine
 
 The dashboard uses port 8787. If that is taken, or the user wants another one, add `-Port <number>`. It is saved, so later runs keep it. To change the port later, run `Setup.ps1 -Port <number>` on its own.
 
-Without switches, `Setup.ps1` asks for the port and about each part. The dashboard opens in the browser at the end (`-NoBrowser` turns that off).
+Without switches, `Setup.ps1` asks for the port and about each part. It asks about the folder only when other accounts can change it. The dashboard opens in the browser at the end (`-NoBrowser` turns that off).
 
 With none of the parts, start the dashboard by hand when you want it: `pwsh -File .\Start-Dashboard.ps1`. It runs until Ctrl+C. To sign in another browser: `pwsh -File .\tools\Open-Dashboard.ps1`
 

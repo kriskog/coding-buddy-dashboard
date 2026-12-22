@@ -3124,6 +3124,102 @@ function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
     Assert-True ($text -like "*Another program uses port*Saved port $port*left 0*") $text
     Assert-Equal (Get-Content -Raw $f | ConvertFrom-Json).port $port 'saved'
 }
+# Gives a group rights on a file or folder, as a folder on another drive has them.
+function Add-Access([string]$Path, [string]$Sid, [string]$Rights, [switch]$Deny) {
+    $item = Get-Item -LiteralPath $Path; $acl = Get-Acl -LiteralPath $Path
+    $flags = if ($item.PSIsContainer) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($Sid), $Rights, $flags, 'None', $(if ($Deny) { 'Deny' } else { 'Allow' })))
+    [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
+}
+Test-Case 'setup: -ProtectFolder removes the access of other accounts, also from single files, and keeps the rest' {
+    $dir = New-TempDir; $app = New-AppCopy; $line = Join-Path $app 'tools\statusline.ps1'
+    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OK No other account can change the scripts*') "private: $($r.text)"
+    # One file with rules of its own: the folder looks fine.
+    Add-Access $line 'S-1-5-32-545' 'Modify'
+    Assert-Equal (@(Get-OpenPath $app) -join ';') $line 'the file is found'
+    Add-Access $app 'S-1-5-11' 'Modify'; Add-Access $app 'S-1-5-32-546' 'Write' -Deny
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OPTION Other accounts on this computer can change*-ProtectFolder*') "open: $($r.text)"
+    $r = Invoke-Setup $app $dir @('-StatusLine'); Assert-Equal $r.code 0 $r.text; Assert-True ($r.text -like '*WARNING: Other accounts*') "only a warning: $($r.text)"
+    Assert-True (@(Get-OpenPath $app).Count -gt 1) 'nothing changed without the switch'
+    $r = Invoke-Setup $app $dir @('-ProtectFolder'); Assert-Equal $r.code 0 $r.text; Assert-True ($r.text -notlike '*WARNING: Other accounts on*') $r.text
+    Assert-Equal @(Get-OpenPath $app).Count 0 'closed'
+    $rules = (Get-Acl -LiteralPath $app).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    Assert-Equal @($rules | Where-Object AccessControlType -EQ 'Deny').Count 1 'the deny rule stays'
+    [IO.File]::AppendAllText($line, "# still mine`n"); [IO.File]::WriteAllText((Join-Path $app 'new.txt'), 'x')
+    Assert-Equal @(Get-OpenPath $app).Count 0 'a new file is closed too'
+    $r = Invoke-Setup $app $dir @('-ProtectFolder'); Assert-True ($r.code -eq 0 -and $r.text -like '*can change the scripts already*') "again: $($r.text)"
+}
+Test-Case 'setup: files in .plan-reading are checked, and a file that only a group could use stays usable' {
+    $app = New-AppCopy; . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    $deep = Join-Path $app '.plan-reading\.claude'; [void][IO.Directory]::CreateDirectory($deep)
+    $planted = Join-Path $deep 'settings.json'; [IO.File]::WriteAllText($planted, '{}'); Add-Access $planted 'S-1-5-32-545' 'Modify'
+    Assert-Equal (@(Get-OpenPath $app) -join ';') $planted 'found'
+    # No rules from the folder, and access only through a group that others are in too.
+    $f = Join-Path $app 'src\Load-Core.ps1'; $sid = [Security.Principal.SecurityIdentifier]
+    $acl = [Security.AccessControl.FileSecurity]::new(); $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid::new('S-1-5-11'), 'FullControl', 'Allow'))
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($f), $acl)
+    Protect-Folder $app
+    Assert-Equal @(Get-OpenPath $app).Count 0 'closed'
+    [IO.File]::AppendAllText($f, "# still mine`n"); Assert-True ([IO.File]::ReadAllText($f) -like '*still mine*') 'usable'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Assert-True ($me -in (Get-Acl -LiteralPath $f).GetAccessRules($true, $true, $sid).IdentityReference.Value) 'a rule for this user'
+}
+Test-Case 'setup: links are followed for the check, and what they lead to is never changed' {
+    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    $app = New-AppCopy; $out = New-TempDir; $of = Join-Path $out 'o.txt'; [IO.File]::WriteAllText($of, 'x')
+    $before = (Get-Acl -LiteralPath $out).Sddl; $beforeFile = (Get-Acl -LiteralPath $of).Sddl
+    [void](New-Item -ItemType Junction -Path (Join-Path $app 'src\link') -Target $out)
+    Add-Access $app 'S-1-5-11' 'Modify'; Protect-Folder $app
+    Assert-Equal (Get-Acl -LiteralPath $out).Sddl $before 'target folder'; Assert-Equal (Get-Acl -LiteralPath $of).Sddl $beforeFile 'file in it'
+    Add-Access $out 'S-1-5-11' 'Modify'; $before = (Get-Acl -LiteralPath $out).Sddl
+    Assert-Equal (@(Get-OpenPath $app) -join ';') $out 'an open target is found'
+    $msg = ''; try { Protect-Folder $app } catch { $msg = $_.Exception.Message }
+    Assert-True ($msg -like '*behind a link*') "message: $msg"; Assert-Equal (Get-Acl -LiteralPath $out).Sddl $before 'still not changed'
+    # The dashboard folder itself behind a junction.
+    $top = New-TempDir; $app2 = Join-Path $top 'app'; Move-Item (New-AppCopy) $app2; $via = Join-Path (New-TempDir) 'dash'
+    [void](New-Item -ItemType Junction -Path $via -Target $app2); Add-Access $top 'S-1-5-11' 'Modify'
+    Assert-Equal (Get-OpenParent $via) $top 'parent of the target'
+    Assert-True (@(Get-OpenPath $via).Count -gt 0) 'open through the link'
+    Protect-Folder $via; Assert-Equal @(Get-OpenPath $app2).Count 0 'target closed'
+}
+Test-Case 'setup: permissions that cannot be read or changed give a clear message' {
+    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    Assert-Equal (Get-OtherWriter (Join-Path (New-TempDir) 'gone') 2) '?' 'not readable'
+    $dir = New-TempDir; $app = New-AppCopy; Add-Access $app 'S-1-5-11' 'Modify'
+    # OWNER RIGHTS without the right to change permissions: as in a folder that an administrator made.
+    $acl = [Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true, $false)
+    foreach ($s in 'S-1-3-4', 'S-1-5-11') { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s), 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($app), $acl)
+    $r = Invoke-Setup $app $dir @('-ProtectFolder'); Assert-Equal $r.code 1 $r.text; Assert-True ($r.text -like '*elevated PowerShell*icacls*') $r.text
+}
+Test-Case 'setup: a parent folder that others can rename is named' {
+    $dir = New-TempDir; $top = New-TempDir; $app = Join-Path $top 'app'; Move-Item (New-AppCopy) $app
+    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    Assert-True ($null -eq (Get-OpenParent $app)) "private parents: $(Get-OpenParent $app)"
+    Add-Access $top 'S-1-5-11' 'Modify'
+    Assert-Equal (Get-OpenParent $app) $top 'parent'
+    $r = Invoke-Setup $app $dir @('-ProtectFolder'); Assert-Equal $r.code 0 $r.text; Assert-True ($r.text -like '*can rename the folder*') $r.text
+    Assert-Equal @(Get-OpenPath $app).Count 0 'the folder itself is closed'
+}
+Test-Case 'setup: the questions offer to protect an open folder, and Enter means yes' {
+    $dir = New-TempDir; $app = New-AppCopy; $log = Join-Path $dir 'log.txt'; $run = Join-Path $dir 'run.ps1'
+    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1'); Add-Access $app 'S-1-5-11' 'Modify'
+    [IO.File]::WriteAllText($run, @"
+`$env:CLAUDE_CONFIG_DIR = '$dir'
+`$global:a = [Collections.Queue]@('', '$(Get-FreePort)', 'n', 'n', 'n')
+function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
+& '$(Join-Path $app 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
+"left `$(`$global:a.Count)" >> '$log'
+"@, $Utf8)
+    $psi = [Diagnostics.ProcessStartInfo]::new('pwsh', "-NoProfile -File `"$run`""); $psi.UseShellExecute = $true; $psi.WindowStyle = 'Hidden'
+    $p = [Diagnostics.Process]::Start($psi)
+    if (-not $p.WaitForExit(60000)) { $p.Kill($true); throw 'still waiting for an answer' }
+    $text = [IO.File]::ReadAllText($log)
+    Assert-True ($text -like '*Only you, SYSTEM*left 0*') $text
+    Assert-Equal @(Get-OpenPath $app).Count 0 'closed'
+}
 Test-Case 'open: the sign-in link is not opened when no dashboard runs' {
     $app = New-AppCopy; $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data)
     [IO.File]::WriteAllText((Join-Path $data 'token'), 'made-up', $Utf8)

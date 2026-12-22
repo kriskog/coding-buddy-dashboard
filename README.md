@@ -1,12 +1,14 @@
 # Coding Buddy Dashboard
 
+[![Tests](https://github.com/kriskog/coding-buddy-dashboard/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/kriskog/coding-buddy-dashboard/actions/workflows/tests.yml)
+
 ![The live view, the details of a session, and a 30-day report](docs/demo.gif)
 
 *Made-up data. To try it yourself, run `pwsh -File .\tools\Start-Demo.ps1`. Still pictures: [live view](docs/live.png), [report](docs/report.png).*
 
 A local dashboard for Claude Code. It shows live sessions, token use, the estimated value of that use at API list prices, and plan-window gauges, and it builds period reports you can export as a single HTML file.
 
-> [!IMPORTANT]
+> [!WARNING]
 > **This works with Claude Code sessions only. It does not read Claude chats or Cowork.**
 >
 > - **Shown:** Claude Code sessions that run on this computer, in the terminal, in VS Code or in the Code tab of the Claude desktop app.
@@ -28,7 +30,7 @@ Everything stays on the machine. The dashboard reads the transcripts Claude Code
 
 ## Setup
 
-**The short way.** Get the files with `git clone`, or download the zip of the latest release. [`SETUP.md`](SETUP.md) has the steps for both. Then run this in the dashboard folder. It asks for the port (8787 unless you type another) and about each optional part:
+**The short way.** Get the files with `git clone`, or download the zip of the latest release. [`SETUP.md`](SETUP.md) has the steps for both. Then run this in the dashboard folder. It asks for the port (8787 unless you type another) and about each optional part. If other accounts on the computer can change the scripts, it also offers to remove their access, because the scripts run as you:
 
 ```powershell
 pwsh -File .\Setup.ps1
@@ -53,7 +55,7 @@ These steps do the same without `Setup.ps1`, and explain each part.
    winget install --id Git.Git -e
    ```
 
-2. Clone the repository to a folder you keep, for example `$HOME\coding-buddy-dashboard` (other accounts on the computer can change files in a new folder on `C:\`, and the scripts run as you). The scheduled task and the status line point to this folder, so do not move it later.
+2. Clone the repository to a folder you keep, for example `$HOME\coding-buddy-dashboard` (other accounts on the computer can change files in a new folder on `C:\`, and the scripts run as you). The scheduled task and the status line point to this folder, so do not move it later. In another place, run `pwsh -File .\Setup.ps1 -ProtectFolder` to let only you, SYSTEM and Administrators use the folder. It does not cover a parent folder that others can rename; `Setup.ps1 -Check` tells you about that.
 
    ```powershell
    git clone https://github.com/kriskog/coding-buddy-dashboard "$HOME\coding-buddy-dashboard"
@@ -314,6 +316,7 @@ Calibrate again now and then. Usage outside Claude Code (for example claude.ai c
 | `tools/Open-Dashboard.ps1` | Opens the dashboard signed in, in the browser you pick |
 | `tools/Browser.ps1` | Browser lookup shared by the start and open scripts |
 | `tools/statusline.ps1` | Status line command that records the plan percentages |
+| `tools/Folder-Access.ps1` | Finds and removes the access of other accounts to this folder (used by `Setup.ps1`) |
 | `tools/Update-PlanReading.ps1` | Gets a plan reading from a short hidden CLI session |
 | `tools/Register-PlanReadingTask.ps1` | Registers or removes the hourly plan reading task |
 | `.plan-reading/` | Working folder of the hidden plan reading session (git-ignored) |
@@ -363,6 +366,8 @@ To check it, run `Get-NetFirewallRule -DisplayName 'Coding Buddy Dashboard - blo
 ```powershell
 pwsh -NoProfile -File .\tests\Run-Tests.ps1
 ```
+
+GitHub runs the tests and the linters on every push to `main` and on every pull request (`.github/workflows/tests.yml`). A maintainer starts the run for a pull request from outside.
 
 ## Lint
 

@@ -10,6 +10,8 @@
     - StartAtLogon: a scheduled task that starts the dashboard hidden at logon (and starts it now).
     - StatusLine: the "statusLine" entry in Claude Code's settings.json. The file is backed up first. A status line
       of your own is never replaced.
+    - ProtectFolder: only you, SYSTEM and Administrators keep access to this folder, so no other account can change the
+      scripts that run as you.
     - PlanReading: a scheduled task that gets a plan reading once an hour. It uses a little of your plan quota.
 .PARAMETER StartAtLogon
     Registers the logon task and starts the dashboard.
@@ -17,6 +19,8 @@
     Adds the status line that records the plan percentages.
 .PARAMETER PlanReading
     Registers the hourly plan reading task. Prints one command that you must run once by hand (folder trust).
+.PARAMETER ProtectFolder
+    Removes the access of other accounts to this folder. To undo it: icacls <folder> /reset
 .PARAMETER Port
     Port for the dashboard (1024 to 65535). Saved in config.local.json. Default: the one in the config, else 8787.
     A dashboard that the logon task started is restarted on the new port.
@@ -41,6 +45,7 @@ param(
     [switch]$StartAtLogon,
     [switch]$StatusLine,
     [switch]$PlanReading,
+    [switch]$ProtectFolder,
     [ValidateRange(1024, 65535)][int]$Port,
     [switch]$NoBrowser,
     [switch]$Check,
@@ -55,6 +60,7 @@ $planScript = Join-Path $root 'tools\Update-PlanReading.ps1'
 $statusScript = Join-Path $root 'tools\statusline.ps1'
 $planDir = Join-Path $root '.plan-reading'
 . (Join-Path $root 'tools\Instance.ps1')
+. (Join-Path $root 'tools\Folder-Access.ps1')
 function ConvertTo-Quoted([string]$s) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
 $trustCommand = "Set-Location -LiteralPath $(ConvertTo-Quoted $planDir); claude --model haiku --no-chrome `"hi`""
 $unblockCommand = "Get-ChildItem -LiteralPath $(ConvertTo-Quoted $root) -Recurse -File | Unblock-File"
@@ -152,14 +158,15 @@ function Get-BlockedFile {
         Where-Object { Get-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue }
 }
 
-# True when other accounts on this computer can change files here: what they put in the scripts would run as this user.
-function Test-OthersCanWrite {
-    $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, ChangePermissions, TakeOwnership'
-    $groups = 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545'   # Everyone, Authenticated Users, Users
-    $rules = (Get-Acl -LiteralPath $root).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-    [bool]@($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -in $groups -and ($_.FileSystemRights -band $write) }).Count
+# What other accounts put in the scripts would run as this user.
+function Test-OthersCanWrite { [bool]@(Get-OpenPath $root).Count }
+$othersText = "Other accounts on this computer can change the files in $root, and the scripts run as you."
+function Get-ParentText {
+    $p = Get-OpenParent $root
+    if ($p) { "Other accounts can rename the folder $p and put another one in its place, with their own scripts. A folder in your user profile does not have this problem."; return }
+    $p = Get-OpenParent $root -Unknown
+    if ($p) { "Could not check whether other accounts can rename the folder $p." }
 }
-$othersText = "Other accounts on this computer can change the files in $root, and the scripts run as you. On a shared computer, use a folder in your user profile."
 
 # ---------- check ----------
 
@@ -173,7 +180,10 @@ if ($Check) {
     else { Write-State 'MISSING' "Claude Code folder: $claudeDir. Install Claude Code and start one session first." }
     $blocked = @(Get-BlockedFile)
     if ($blocked.Count) { Write-State 'MISSING' "$($blocked.Count) scripts are blocked (downloaded files). Run: $unblockCommand" }
-    if (Test-OthersCanWrite) { Write-State 'OPTION' $othersText }
+    if (Test-OthersCanWrite) { Write-State 'OPTION' "$othersText -ProtectFolder removes their access." }
+    else { Write-State 'OK' 'No other account can change the scripts' }
+    $parentText = Get-ParentText
+    if ($parentText) { Write-State 'OPTION' $parentText }
     foreach ($t in @{ n = 'git'; why = 'the diff panel needs it' }, @{ n = 'claude'; why = 'the plan reading task needs it' }) {
         if (Get-Command $t.n -ErrorAction SilentlyContinue) { Write-State 'OK' "$($t.n) is on PATH" }
         else { Write-State 'OPTION' "$($t.n) is not on PATH: $($t.why)" }
@@ -231,7 +241,6 @@ if ($Uninstall) {
 
 if (-not (Test-Path -LiteralPath $claudeDir)) { throw "No Claude Code folder at $claudeDir. Install Claude Code and start one session first." }
 if (@(Get-BlockedFile).Count) { throw "Windows blocks the scripts because they were downloaded. Run: $unblockCommand" }
-if (Test-OthersCanWrite) { Write-Warning $othersText }
 if (-not $cfg.claudeDir -and $env:CLAUDE_CONFIG_DIR -and -not ([Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User') -or [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'Machine'))) {
     Write-Warning 'CLAUDE_CONFIG_DIR is set only in this session, so the scheduled tasks do not see it. Set "claudeDir" in config.local.json too.'
 }
@@ -241,9 +250,16 @@ if ($Port) {
     # A saved port alone does nothing until a restart, so renew the logon task that runs it.
     if ((Get-TaskState $TaskName $startScript) -eq 'ours') { $StartAtLogon = $true }
 }
-if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $Port)) {
-    if ([Console]::IsInputRedirected) { throw 'Nothing chosen. Use one or more of -StartAtLogon, -StatusLine, -PlanReading and -Port, or -Check.' }
+$open = Test-OthersCanWrite
+$asked = $false
+if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or $Port)) {
+    if ([Console]::IsInputRedirected) { throw 'Nothing chosen. Use one or more of -StartAtLogon, -StatusLine, -PlanReading, -ProtectFolder and -Port, or -Check.' }
     function Read-YesNo([string]$Question) { (Read-Host "$Question [y/N]").Trim() -in 'y', 'yes' }
+    if ($open) {
+        Write-Host $othersText
+        $asked = $true
+        $ProtectFolder = (Read-Host 'Remove their access to this folder? [Y/n]').Trim() -notin 'n', 'no'
+    }
     $default = if ((Test-PortInUse) -and -not (Test-InstanceRunning $dataDir)) { Get-FreePort ($activePort + 1) } else { $activePort }
     while ($true) {
         $answer = (Read-Host "Port for the dashboard [$default]").Trim()
@@ -283,6 +299,18 @@ if ($PlanReading) {
 $settings = if ($StatusLine) { Read-Settings } else { $null }
 # Claude Code can run the status line through a Unix shell, which gives these characters a meaning inside quotes.
 if ($StatusLine -and $root -match '[$`]') { throw "The status line does not work from a folder with `$ or `` in its path: $root. Move the folder first." }
+
+# Before anything that runs the scripts.
+if ($ProtectFolder) {
+    if ($open) {
+        try { Protect-Folder $root; Write-Host "Only you, SYSTEM and Administrators can use the files in $root now. To undo it: icacls `"$root`" /reset" }
+        catch { if (-not $asked) { throw }; Write-Warning $_.Exception.Message }   # the other answers still count
+    }
+    else { Write-Host 'No other account can change the scripts already.' }
+}
+elseif ($open) { Write-Warning "$othersText Setup.ps1 -ProtectFolder removes their access." }
+$parentText = Get-ParentText
+if ($parentText) { Write-Warning $parentText }
 
 if ($portChanged) {
     if ($null -eq $local) { $local = [Text.Json.Nodes.JsonObject]::new() }
