@@ -13,7 +13,8 @@
 .PARAMETER Start
     Runs the task at once after it is registered.
 .PARAMETER TaskName
-    Name of the task. Default: 'Coding Buddy Dashboard - plan reading'.
+    Name of the task. Default: 'Coding Buddy Dashboard (<your user name>) - plan reading', or the name without the user
+    name when an older version made the task under it.
 .EXAMPLE
     pwsh -File .\tools\Register-PlanReadingTask.ps1 -Start
 .EXAMPLE
@@ -24,11 +25,13 @@ param(
     [ValidateRange(15, 1440)][int]$EveryMinutes = 60,
     [switch]$Unregister,
     [switch]$Start,
-    [string]$TaskName = 'Coding Buddy Dashboard - plan reading'
+    [string]$TaskName
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $script = Join-Path $root 'tools\Update-PlanReading.ps1'
+. (Join-Path $PSScriptRoot 'Instance.ps1')
+if (-not $TaskName) { $TaskName = Get-DashboardTaskName $script ' - plan reading' }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($Unregister) {
@@ -57,8 +60,11 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterva
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -StartWhenAvailable
 $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
-    -Description 'Gets a fresh Claude plan reading for the local dashboard when Claude Code was used since the last run.' | Out-Null
+try {
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -ErrorAction Stop `
+        -Description 'Gets a fresh Claude plan reading for the local dashboard when Claude Code was used since the last run.' | Out-Null
+}
+catch { throw "Windows did not register the task '$TaskName': $($_.Exception.Message) Another user of this computer can have a task with this name. Give another name with -TaskName." }
 Write-Host "Registered the task '$TaskName'. It runs every $EveryMinutes minutes while you are logged on."
 
 if ($Start) {

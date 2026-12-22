@@ -31,10 +31,11 @@ This changes nothing. `MISSING` lines must be fixed first; each one says how. `O
 
 | Switch | What it does | What to know |
 |---|---|---|
-| `-StartAtLogon` | Starts the dashboard now, and hidden at every logon | One scheduled task, no admin rights |
-| `-StatusLine` | Records your plan percentages for the gauges | Adds `statusLine` to Claude Code's `settings.json`, after a backup. The backup can hold keys from the `env` part, so delete it when all works. It never replaces a status line you already have |
+| `-StartAtLogon` | Starts the dashboard now, and hidden at every logon | One scheduled task, no admin rights. Its name has the user's name in it, so each user of a shared computer can have one |
+| `-StatusLine` | Records your plan percentages for the gauges | Adds `statusLine` to Claude Code's `settings.json` and changes no other entry. It makes no copy of the file. It never replaces a status line you already have |
 | `-PlanReading` | Gets a new plan reading every hour | One scheduled task that starts a short Haiku session. It uses a little of the plan quota, and only when Claude Code was used in that hour. Needs `-StatusLine` for the 5-hour and weekly percentages |
 | `-ProtectFolder` | Lets only the user, SYSTEM and Administrators use this folder | Needed only when `-Check` says that other accounts can change the files. No admin rights, unless the folder was made as administrator: then the message has one command to run first. To undo it: `icacls <folder> /reset` |
+| `-Firewall` | Closes the dashboard's port to other computers | One Windows Firewall rule. Needs administrator rights: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run |
 
 For example, the first two:
 

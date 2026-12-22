@@ -23,8 +23,8 @@ function Get-DataDir {
     if ($DataDir) { return [IO.Path]::GetFullPath($DataDir, $root) }
     foreach ($name in 'config.local.json', 'config.json') {
         $p = Join-Path $root $name
-        if (Test-Path $p) {
-            try { $d = (Get-Content -Raw $p | ConvertFrom-Json).dataDir } catch { $d = $null }
+        if (Test-Path -LiteralPath $p) {
+            try { $d = (Get-Content -Raw -LiteralPath $p | ConvertFrom-Json).dataDir } catch { $d = $null }
             if ($d) { return [IO.Path]::GetFullPath($d, $root) }  # relative to the dashboard folder, as the server does
         }
     }
@@ -89,10 +89,10 @@ if ($in -and $in.rate_limits) {
         $tmp = $null
         try {
             $dir = Get-DataDir
-            if (Test-Path $dir) {
+            if (Test-Path -LiteralPath $dir) {
                 $target = Join-Path $dir 'ratelimits.json'
                 $prev = $null
-                if (Test-Path $target) { try { $prev = Get-Content -Raw $target | ConvertFrom-Json } catch { } }
+                if (Test-Path -LiteralPath $target) { try { $prev = Get-Content -Raw -LiteralPath $target | ConvertFrom-Json } catch { } }
                 $f = Select-Newer $prev.fiveHour $five
                 $w = Select-Newer $prev.sevenDay $week
                 $changed = -not $prev -or ($f -ne $prev.fiveHour) -or ($w -ne $prev.sevenDay)

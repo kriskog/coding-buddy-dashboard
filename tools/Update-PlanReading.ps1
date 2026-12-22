@@ -57,8 +57,8 @@ $root = Split-Path -Parent $PSScriptRoot
 function Get-ConfigValue([string]$Key) {
     foreach ($name in 'config.local.json', 'config.json') {
         $p = Join-Path $root $name
-        if (Test-Path $p) {
-            try { $v = (Get-Content -Raw $p | ConvertFrom-Json).$Key } catch { $v = $null }
+        if (Test-Path -LiteralPath $p) {
+            try { $v = (Get-Content -Raw -LiteralPath $p | ConvertFrom-Json).$Key } catch { $v = $null }
             if ($v) { return $v }
         }
     }
@@ -123,7 +123,7 @@ catch [IO.IOException] {
 
 $prev = $null
 if (Test-Path -LiteralPath $statePath) {
-    try { $prev = Get-Content -Raw $statePath | ConvertFrom-Json } catch { $prev = $null }  # damaged: start over
+    try { $prev = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json } catch { $prev = $null }  # damaged: start over
 }
 
 if (-not $Force -and $prev) {

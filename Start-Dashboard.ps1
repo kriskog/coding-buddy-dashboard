@@ -23,11 +23,11 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 
 $cfgPath = Join-Path $root 'config.json'
-$cfg = if (Test-Path $cfgPath) { Get-Content -Raw $cfgPath | ConvertFrom-Json -AsHashtable } else { @{} }
+$cfg = if (Test-Path -LiteralPath $cfgPath) { Get-Content -Raw -LiteralPath $cfgPath | ConvertFrom-Json -AsHashtable } else { @{} }
 # Personal overrides (budgets, reset anchor) live in config.local.json, which git ignores.
 $localPath = Join-Path $root 'config.local.json'
-if (Test-Path $localPath) {
-    $local = Get-Content -Raw $localPath | ConvertFrom-Json -AsHashtable
+if (Test-Path -LiteralPath $localPath) {
+    $local = Get-Content -Raw -LiteralPath $localPath | ConvertFrom-Json -AsHashtable
     foreach ($k in $local.Keys) { if ($k -notlike '_*') { $cfg[$k] = $local[$k] } }
 }
 if ($Port) { $cfg.port = $Port }
@@ -57,20 +57,19 @@ if (-not $mutex.WaitOne(0)) {
     throw "Another dashboard already uses $($cfg.dataDir). Stop it first, or set another dataDir in config.local.json."
 }
 
-# The store and the access token are private: only this user, SYSTEM and Administrators.
-try {
-    $acl = Get-Acl -Path $cfg.dataDir
-    if (-not $acl.AreAccessRulesProtected) {
-        $acl.SetAccessRuleProtection($true, $false)
-        $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-        foreach ($id in @([Security.Principal.WindowsIdentity]::GetCurrent().User,
-                [Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
-            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id, 'FullControl', $inherit, 'None', 'Allow'))
-        }
-        Set-Acl -Path $cfg.dataDir -AclObject $acl
-    }
+# The store and the access token are private: only this user, SYSTEM and Administrators, whatever rules or owner the
+# folder had. A token that another account put there, or could read, is not kept. No start when this fails: the token would be readable.
+. (Join-Path $root 'tools\Folder-Access.ps1')
+$tokenPath = Join-Path $cfg.dataDir 'token'
+if ((Test-Path -LiteralPath $tokenPath) -and (Get-Acl -LiteralPath $tokenPath).GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(Get-TrustedSid)) {
+    Remove-Item -LiteralPath $tokenPath -Force
 }
-catch { Write-Warning "Could not restrict access to $($cfg.dataDir): $($_.Exception.Message)" }
+if (-not (Test-PrivateFolder $cfg.dataDir)) {
+    try { Protect-Folder $cfg.dataDir -1 -All }
+    catch { throw "The data folder $($cfg.dataDir) cannot be made private, so the dashboard does not start. $($_.Exception.Message)" }
+    # Others could read the token while the folder was open: a new one is made. Sign in again with tools\Open-Dashboard.ps1.
+    if (Test-Path -LiteralPath $tokenPath) { Remove-Item -LiteralPath $tokenPath -Force }
+}
 
 if ($Rebuild) {
     foreach ($f in 'steps.tsv', 'events.tsv', 'sessions.json', 'state.json', 'sessions.json.tmp', 'state.json.tmp', 'steps.tsv.old', 'steps.tsv.new') {

@@ -4,7 +4,7 @@
 if (-not ('CcDash.Store' -as [type])) {
     # Add-Type takes one compilation unit, so hoist the using directives of all files to the top.
     $usingRx = '(?m)^using\s+[A-Za-z_.]+;\s*$'
-    $bodies = Get-ChildItem -Path $PSScriptRoot -Filter *.cs | Sort-Object Name | ForEach-Object { Get-Content -Raw -Path $_.FullName }
+    $bodies = Get-ChildItem -LiteralPath $PSScriptRoot -Filter *.cs | Sort-Object Name | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName }
     $usings = $bodies | ForEach-Object { [regex]::Matches($_, $usingRx).Value.Trim() } | Sort-Object -Unique
     $src = @($usings) + @($bodies | ForEach-Object { [regex]::Replace($_, $usingRx, '') })
     $refs = @(

@@ -8,10 +8,11 @@
 
     It changes only what you choose:
     - StartAtLogon: a scheduled task that starts the dashboard hidden at logon (and starts it now).
-    - StatusLine: the "statusLine" entry in Claude Code's settings.json. The file is backed up first. A status line
-      of your own is never replaced.
+    - StatusLine: the "statusLine" entry in Claude Code's settings.json. Only that entry is changed, and no copy of the file is made. A status line
+      of your own is never replaced, and no other entry is changed.
     - ProtectFolder: only you, SYSTEM and Administrators keep access to this folder, so no other account can change the
       scripts that run as you.
+    - Firewall: a Windows Firewall rule that blocks the dashboard's port for other computers (administrator rights).
     - PlanReading: a scheduled task that gets a plan reading once an hour. It uses a little of your plan quota.
 .PARAMETER StartAtLogon
     Registers the logon task and starts the dashboard.
@@ -32,7 +33,12 @@
     Removes the scheduled tasks and the status line entry of this folder, and stops the dashboard.
     Keeps the folder and its data.
 .PARAMETER TaskName
-    Name of the logon task; the plan reading task gets the same name plus ' - plan reading'.
+    Name of the logon task; the plan reading task gets the same name plus ' - plan reading'. Default: 'Coding Buddy
+    Dashboard (<your user name>)', because all users of a computer share one list of task names. Tasks that an older
+    version made keep their names.
+.PARAMETER Firewall
+    Adds a Windows Firewall rule that closes the dashboard's port to other computers. Needs administrator rights: it
+    asks for them, or prints the command when it cannot ask.
 .EXAMPLE
     pwsh -File .\Setup.ps1
 .EXAMPLE
@@ -50,17 +56,20 @@ param(
     [switch]$NoBrowser,
     [switch]$Check,
     [switch]$Uninstall,
-    [string]$TaskName = 'Coding Buddy Dashboard'
+    [switch]$Firewall,
+    [string]$TaskName
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$planTaskName = "$TaskName - plan reading"
 $startScript = Join-Path $root 'Start-Dashboard.ps1'
 $planScript = Join-Path $root 'tools\Update-PlanReading.ps1'
 $statusScript = Join-Path $root 'tools\statusline.ps1'
 $planDir = Join-Path $root '.plan-reading'
 . (Join-Path $root 'tools\Instance.ps1')
 . (Join-Path $root 'tools\Folder-Access.ps1')
+$planTaskName = if ($TaskName) { "$TaskName - plan reading" } else { Get-DashboardTaskName $planScript ' - plan reading' }
+if (-not $TaskName) { $TaskName = Get-DashboardTaskName $startScript }
+$ruleName = 'Coding Buddy Dashboard - block inbound'
 function ConvertTo-Quoted([string]$s) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
 $trustCommand = "Set-Location -LiteralPath $(ConvertTo-Quoted $planDir); claude --model haiku --no-chrome `"hi`""
 $unblockCommand = "Get-ChildItem -LiteralPath $(ConvertTo-Quoted $root) -Recurse -File | Unblock-File"
@@ -69,7 +78,12 @@ $cfg = @{}
 foreach ($name in 'config.json', 'config.local.json') {
     $p = Join-Path $root $name
     if (Test-Path -LiteralPath $p) {
-        $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable
+        try { $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable }
+        catch {
+            if (-not ($Check -or $Uninstall)) { throw "$p is not valid JSON: $($_.Exception.Message)" }
+            Write-Warning "$p is not valid JSON, so its settings are not used here."
+            continue
+        }
         foreach ($k in $c.Keys) { $cfg[$k] = $c[$k] }
     }
 }
@@ -90,11 +104,15 @@ function Get-TaskState([string]$Name, [string]$Script) {
     if (-not $task) { return 'none' }
     $text = @($task.Actions | ForEach-Object { $_.Arguments }) -join ' '
     if ($text.Contains("`"$Script`"", [StringComparison]::OrdinalIgnoreCase)) { return 'ours' }
-    Get-OtherState $text (Split-Path -Leaf $Script)
+    Get-OtherState $text ([IO.Path]::GetRelativePath($root, $Script))
 }
-function Get-OtherState([string]$Text, [string]$Leaf) {
+# 'stale' only for a full, plain path to this script in a dashboard folder that is gone. A command of the user's own
+# (a path with a variable, or another place) is 'other', and is never replaced or removed.
+function Get-OtherState([string]$Text, [string]$Tail) {
     $m = [regex]::Match($Text, '-File\s+"([^"]+)"')
-    if ($m.Success -and (Split-Path -Leaf $m.Groups[1].Value) -eq $Leaf -and -not (Test-Path -LiteralPath $m.Groups[1].Value)) { 'stale' } else { 'other' }
+    $p = $m.Groups[1].Value.Replace('/', '\')
+    if ($m.Success -and $p -notmatch '[$%~`]' -and [IO.Path]::IsPathFullyQualified($p) -and
+        $p.EndsWith('\' + $Tail, [StringComparison]::OrdinalIgnoreCase) -and -not (Test-Path -LiteralPath $p)) { 'stale' } else { 'other' }
 }
 
 # settings.json as a JSON tree, which keeps the key order and all values as they are. Null when there is no file.
@@ -108,20 +126,44 @@ function Read-Settings([string]$Path = $settingsPath) {
     return , $node
 }
 
+# No backup copy is made: it would hold everything that settings.json holds, also keys in "env", and nobody deletes it.
+# The write is safe without one: only "statusLine" may differ from the file as it is now, and the file is replaced in one step.
 function Write-Settings($Node) {
-    if (Test-Path -LiteralPath $settingsPath) {
-        $backup = "$settingsPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
-        Copy-Item -LiteralPath $settingsPath -Destination $backup
-        Write-Host "Backup: $backup (delete it when all works: it holds everything that settings.json holds, also keys in `"env`")"
-    }
-    else { [void][IO.Directory]::CreateDirectory($claudeDir) }
+    $now = Read-Settings
+    $keys = @(if ($now) { $now.GetEnumerator().ForEach{ $_.Key } }) | Where-Object { $_ -ne 'statusLine' }
+    $new = @($Node.GetEnumerator().ForEach{ $_.Key }) | Where-Object { $_ -ne 'statusLine' }
+    $same = ($keys -join "`n") -ceq ($new -join "`n")
+    $text = { param($n) if ($null -eq $n) { 'null' } else { $n.ToJsonString() } }   # a value can be null
+    foreach ($k in $keys) { if ($same) { $same = (& $text $now[$k]) -ceq (& $text $Node[$k]) } }
+    if (-not $same) { throw "$settingsPath changed while setup ran, so it was not changed. Run setup again." }
+    [void][IO.Directory]::CreateDirectory($claudeDir)
     Write-Json $settingsPath $Node
+}
+# Backups from versions before 1.0.2.
+function Get-OldBackup { @(Get-ChildItem -LiteralPath $claudeDir -File -Filter 'settings.json.bak-*' -ErrorAction SilentlyContinue | Where-Object Name -Match '^settings\.json\.bak-\d{8}-\d{6}-\d{3}$') }
+function Get-OldBackupText {
+    $n = (Get-OldBackup).Count
+    if ($n) { "$n backup(s) of settings.json from an older version of this setup are in $claudeDir. They can hold keys. When your settings work, delete them: Remove-Item -Path $(ConvertTo-Quoted (Join-Path $claudeDir 'settings.json.bak-*'))" }
 }
 function Write-Json([string]$Path, $Node) {
     $opt = [Text.Json.JsonSerializerOptions]::new()
     $opt.WriteIndented = $true
     $opt.Encoder = [Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
-    [IO.File]::WriteAllText($Path, $Node.ToJsonString($opt) + "`n")
+    # A new file next to it, then one step that puts it in place: a stop half way leaves the old file whole.
+    $link = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($link -and $link.LinkTarget) { $Path = $link.ResolveLinkTarget($true).FullName }   # a linked file stays a link
+    $tmp = "$Path.new-$PID"
+    try {
+        [IO.File]::WriteAllText($tmp, $Node.ToJsonString($opt) + "`n")
+        if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }   # keeps the permissions of the file
+        else { [IO.File]::Move($tmp, $Path) }
+    }
+    finally {
+        # Never delete the only copy: when the step failed half way and the file is gone, the new one takes its place.
+        if (Test-Path -LiteralPath $tmp) {
+            if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $tmp -Force } else { [IO.File]::Move($tmp, $Path) }
+        }
+    }
 }
 
 # 'none', 'ours', 'other' or 'stale', as for the tasks.
@@ -130,7 +172,7 @@ function Get-StatusLineState($Node) {
     $cmd = $Node['statusLine']
     $text = if ($cmd -is [Text.Json.Nodes.JsonObject] -and $cmd['command']) { $cmd['command'].ToString() } else { '' }
     if ($text.Replace('/', '\').Contains($statusScript, [StringComparison]::OrdinalIgnoreCase)) { return 'ours' }
-    Get-OtherState $text 'statusline.ps1'
+    Get-OtherState $text 'tools\statusline.ps1'
 }
 
 # True when the logon task's stop can stop the running dashboard: it finds the process by the full script path.
@@ -168,6 +210,19 @@ function Get-ParentText {
     if ($p) { "Could not check whether other accounts can rename the folder $p." }
 }
 
+# 'ok', 'none', 'port' (the rule is for another port, or turned off), or 'unknown' when the rules cannot be read.
+# Through the firewall's COM interface: the firewall cmdlets need administrator rights to read.
+function Get-FirewallState {
+    try {
+        $rules = @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object Name -EQ $ruleName)
+        if (-not $rules.Count) { return 'none' }
+        # Direction 1 = in, action 0 = block, protocol 6 = TCP.
+        $good = $rules | Where-Object { $_.Enabled -and $_.Direction -eq 1 -and $_.Action -eq 0 -and $_.Protocol -eq 6 -and ("$($_.LocalPorts)" -split ',') -contains "$activePort" }
+        if ($good) { 'ok' } else { 'port' }
+    }
+    catch { 'unknown' }
+}
+
 # ---------- check ----------
 
 if ($Check) {
@@ -184,8 +239,16 @@ if ($Check) {
     else { Write-State 'OK' 'No other account can change the scripts' }
     $parentText = Get-ParentText
     if ($parentText) { Write-State 'OPTION' $parentText }
+    if (Test-Path -LiteralPath $dataDir) {
+        if (Test-PrivateFolder $dataDir) { Write-State 'OK' 'The data folder is private' }
+        else { Write-State 'OPTION' "Other accounts have access to the data folder $dataDir, which holds the access token. The dashboard closes it at its next start." }
+    }
     foreach ($t in @{ n = 'git'; why = 'the diff panel needs it' }, @{ n = 'claude'; why = 'the plan reading task needs it' }) {
-        if (Get-Command $t.n -ErrorAction SilentlyContinue) { Write-State 'OK' "$($t.n) is on PATH" }
+        if (Get-Command $t.n -ErrorAction SilentlyContinue) {
+            $old = $t.n -eq 'git' -and "$(git --version)" -match '(\d+)\.(\d+)' -and [version]"$($Matches[1]).$($Matches[2])" -lt [version]'2.45'
+            if ($old) { Write-State 'OPTION' "$(git --version) is old. The diff panel counts on protections in Git 2.45 and later: winget upgrade --id Git.Git -e" }
+            else { Write-State 'OK' "$($t.n) is on PATH" }
+        }
         else { Write-State 'OPTION' "$($t.n) is not on PATH: $($t.why)" }
     }
     if (Test-Answering) { Write-State 'OK' "The dashboard runs: $url" }
@@ -194,7 +257,11 @@ if ($Check) {
     else { Write-State 'OPTION' 'The dashboard does not run' }
     foreach ($t in @{ n = $TaskName; s = $startScript; o = 'StartAtLogon' }, @{ n = $planTaskName; s = $planScript; o = 'PlanReading' }) {
         switch (Get-TaskState $t.n $t.s) {
-            'ours' { Write-State 'OK' "Task '$($t.n)' is registered" }
+            'ours' {
+                $problem = Get-TaskProblem (Get-ScheduledTask -TaskName $t.n) $t.s
+                if ($problem) { Write-State 'OPTION' "Task '$($t.n)' is not as setup makes it: $problem. -$($t.o) registers it again." }
+                else { Write-State 'OK' "Task '$($t.n)' is registered" }
+            }
             'other' { Write-State 'OPTION' "Task '$($t.n)' belongs to a dashboard in another folder" }
             'stale' { Write-State 'OPTION' "Task '$($t.n)' points to a folder that is gone (-$($t.o) replaces it)" }
             'none' { Write-State 'OPTION' "Task '$($t.n)' is not registered (-$($t.o))" }
@@ -209,6 +276,13 @@ if ($Check) {
         }
     }
     catch { Write-State 'OPTION' $_.Exception.Message }
+    $backupText = Get-OldBackupText
+    if ($backupText) { Write-State 'OPTION' $backupText }
+    switch (Get-FirewallState) {
+        'ok' { Write-State 'OK' "A firewall rule closes port $activePort to other computers" }
+        'none' { Write-State 'OPTION' "No firewall rule closes port $activePort to other computers (-Firewall). Windows blocks most of this already; README, Close the port to the network" }
+        'port' { Write-State 'OPTION' "The firewall rule '$ruleName' does not block port ${activePort}: it is for another port, or turned off (-Firewall corrects it)" }
+    }
     $reading = Join-Path $dataDir 'ratelimits.json'
     if (Test-Path -LiteralPath $reading) { Write-State 'OK' "Last plan reading: $((Get-Item -LiteralPath $reading).LastWriteTime.ToString('yyyy-MM-dd HH:mm'))" }
     else { Write-State 'OPTION' 'No plan reading yet: it comes with the first reply in a terminal session of Claude Code' }
@@ -233,6 +307,8 @@ if ($Uninstall) {
         Write-Host 'Removed the status line entry.'
     }
     if (Test-InstanceRunning $dataDir) { Write-Warning 'A dashboard that was started by hand still runs. Press Ctrl+C in its window.' }
+    $backupText = Get-OldBackupText
+    if ($backupText) { Write-Warning $backupText }
     Write-Host "Done. The folder and its data are still there: $root. See README, Uninstall, for what is left."
     return
 }
@@ -252,8 +328,8 @@ if ($Port) {
 }
 $open = Test-OthersCanWrite
 $asked = $false
-if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or $Port)) {
-    if ([Console]::IsInputRedirected) { throw 'Nothing chosen. Use one or more of -StartAtLogon, -StatusLine, -PlanReading, -ProtectFolder and -Port, or -Check.' }
+if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or $Firewall -or $Port)) {
+    if ([Console]::IsInputRedirected) { throw 'Nothing chosen. Use one or more of -StartAtLogon, -StatusLine, -PlanReading, -ProtectFolder, -Firewall and -Port, or -Check.' }
     function Read-YesNo([string]$Question) { (Read-Host "$Question [y/N]").Trim() -in 'y', 'yes' }
     if ($open) {
         Write-Host $othersText
@@ -276,8 +352,9 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
         $StartAtLogon = $activePort -ne $savedPort   # as with -Port: restart it on the new port
     }
     else { $StartAtLogon = Read-YesNo 'Start the dashboard hidden at every logon?' }
-    $StatusLine = Read-YesNo "Record your plan percentages with a Claude Code status line? (changes $settingsPath, with a backup)"
+    $StatusLine = Read-YesNo "Record your plan percentages with a Claude Code status line? (changes only the `"statusLine`" entry in $settingsPath)"
     $PlanReading = Read-YesNo 'Get a plan reading every hour in the background? (uses a little of your plan quota)'
+    if ((Get-FirewallState) -in 'none', 'port') { $Firewall = Read-YesNo "Close port $activePort to other computers with a Windows Firewall rule? (asks for administrator rights)" }
 }
 
 # Everything that can refuse comes first, so a refusal leaves nothing half done.
@@ -312,6 +389,19 @@ elseif ($open) { Write-Warning "$othersText Setup.ps1 -ProtectFolder removes the
 $parentText = Get-ParentText
 if ($parentText) { Write-Warning $parentText }
 
+if ($Firewall) {
+    $make = "Remove-NetFirewallRule -DisplayName '$ruleName' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Protocol TCP -LocalPort $activePort -Action Block | Out-Null"
+    $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ((Get-FirewallState) -eq 'ok') { Write-Host "The firewall rule for port $activePort is there already." }
+    elseif ($admin) { & ([scriptblock]::Create($make)) }
+    elseif (-not [Console]::IsInputRedirected) {
+        # Windows asks the user for administrator rights; only this one command gets them.
+        try { Start-Process (Join-Path $PSHOME 'pwsh.exe') -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile', '-Command', $make } catch { Write-Warning "No administrator rights: $($_.Exception.Message)" }
+    }
+    if ((Get-FirewallState) -eq 'ok') { Write-Host "A firewall rule closes port $activePort to other computers. To remove it (as administrator): Remove-NetFirewallRule -DisplayName '$ruleName'" }
+    else { Write-Warning "The firewall rule was not made. Run this in a PowerShell window that you opened as administrator: $make" }
+}
+
 if ($portChanged) {
     if ($null -eq $local) { $local = [Text.Json.Nodes.JsonObject]::new() }
     $local['port'] = [Text.Json.Nodes.JsonValue]::Create($activePort)
@@ -332,6 +422,8 @@ if ($StatusLine) {
             $settings['statusLine'] = $entry
             Write-Settings $settings
             [void][IO.Directory]::CreateDirectory($dataDir)   # the status line records nothing while it is missing
+            $backupText = Get-OldBackupText
+            if ($backupText) { Write-Warning $backupText }
             Write-Host 'Added the status line. The first reading comes with the first reply in a terminal session of Claude Code.'
         }
     }
@@ -356,6 +448,8 @@ if ($PlanReading) {
     [void][IO.Directory]::CreateDirectory($planDir)
     & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -TaskName $planTaskName
     Write-Host ''
+    $lineState = try { Get-StatusLineState (Read-Settings) } catch { 'other' }
+    if ($lineState -ne 'ours') { Write-Warning 'The plan reading task gets the 5-hour and weekly percentages through the status line (-StatusLine). Without it, it records only the weekly numbers of the /usage command.' }
     Write-Host 'One step is left for you. Run this in a terminal, accept the folder trust question, then close the session:'
     Write-Host "  $trustCommand"
 }

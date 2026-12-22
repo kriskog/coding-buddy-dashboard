@@ -177,7 +177,7 @@ namespace CcDash
 
             var q = req.QueryString;
 
-            // Sign-in: the page reads the token from #t=<token> (or ?t=<token>) and keeps it in localStorage.
+            // Sign-in: the page reads the token from #t=<token> and keeps it in localStorage.
             if (Static.TryGetValue(path, out var st))
             {
                 var file = Path.Combine(_cfg.WwwDir, st.file);

@@ -307,20 +307,21 @@
   var clockOffset = 0;
   var authFailed = false;
 
-  // Access token. The sign-in link carries it in the fragment (#t=…, never sent to a server; the older ?t=…
-  // also works). It is kept in localStorage, which is scoped to this origin including the port, and sent as
-  // a header. A cookie would go to every localhost port, so other local servers could read it.
+  // Access token. The sign-in link carries it in the fragment (#t=…), which is never sent to a server. It is kept
+  // in localStorage, which is scoped to this origin including the port, and sent as a header. A cookie would go to
+  // every localhost port, so other local servers could read it.
   var TOKEN_KEY = 'ccdash_token';
+  function storedToken() { try { return window.localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
+  // A token from the link replaces the kept one only after the server took it: any web page can open a link with a wrong one.
+  var linkToken = null;
   var authToken = (function () {
     var hm = /(?:^#|&)t=([^&]+)/.exec(location.hash || '');
-    var sm = /[?&]t=([^&]+)/.exec(location.search || '');
-    var t = hm ? hm[1] : sm ? sm[1] : null;
+    var t = hm ? hm[1] : null;
     if (t) { try { t = decodeURIComponent(t); } catch (e) { t = null; } }
     if (t) { try { history.replaceState(null, '', location.pathname); } catch (e) { } }
-    try {
-      if (t) window.localStorage.setItem(TOKEN_KEY, t);
-      return window.localStorage.getItem(TOKEN_KEY) || t || '';
-    } catch (e) { return t || ''; }
+    var kept = storedToken();
+    if (t && t !== kept) { linkToken = t; return t; }
+    return kept;
   })();
   function nowMs() { return Date.now() + clockOffset; }
 
@@ -328,8 +329,15 @@
   function getJson(url) {
     var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, FETCH_TIMEOUT_MS) : null;
-    return fetch(url, { cache: 'no-store', credentials: 'omit', headers: { 'X-Dash-Token': authToken }, signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
-      if (r.status === 401) { var ae = new Error('unauthorized'); ae.auth = true; throw ae; }
+    var used = authToken;
+    return fetch(url, { cache: 'no-store', credentials: 'omit', headers: { 'X-Dash-Token': used }, signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
+      if (r.status === 401) {
+        // Several requests are on their way at the same time: each one that used the wrong token goes again.
+        if (linkToken && used === linkToken) { linkToken = null; authToken = storedToken(); }
+        if (used !== authToken && authToken) return getJson(url);
+        var ae = new Error('unauthorized'); ae.auth = true; throw ae;
+      }
+      if (linkToken && used === linkToken && r.ok) { try { window.localStorage.setItem(TOKEN_KEY, linkToken); } catch (e) { /* this page still has it */ } linkToken = null; }
       if (!r.ok) {
         var he = new Error('HTTP ' + r.status); he.status = r.status;
         // Keep the server's error text: "unknown session" differs from a route the server does not have.

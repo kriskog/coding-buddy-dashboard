@@ -23,6 +23,7 @@ function Get-OtherWriter([string]$Path, [int]$Rights, [switch]$SkipInheritOnly) 
 }
 
 # WriteData, AppendData, DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership, and generic write and all.
+# -1 in place of these: any access at all, for a folder that must be private.
 $script:changeRights = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
 
 # Where a junction or symbolic link leads in the end, or null when the path is no link.
@@ -35,11 +36,11 @@ function Get-LinkEnd([string]$Path) {
 
 # The folder and all files in it, and where links in it lead. Not data\: Start-Dashboard.ps1 makes that private. Not the
 # object store of Git: it is large, and its folder is checked.
-function Get-GuardedPath([string]$Root) {
+function Get-GuardedPath([string]$Root, [switch]$All) {
     $end = Get-LinkEnd $Root
     if ($end) { $Root = $end }
     $Root
-    foreach ($top in Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue | Where-Object Name -NE 'data') {
+    foreach ($top in Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue | Where-Object { $All -or $_.Name -ne 'data' }) {
         $items = @($top)
         if ($top.PSIsContainer -and -not $top.LinkTarget) {
             $inside = @(Get-ChildItem -LiteralPath $top.FullName -Force -ErrorAction SilentlyContinue)
@@ -58,8 +59,9 @@ function Get-GuardedPath([string]$Root) {
 }
 
 # The files and folders that another account can change, or whose permissions cannot be read.
-function Get-OpenPath([string]$Root) {
-    Get-GuardedPath $Root | Where-Object { @(Get-OtherWriter $_ $script:changeRights).Count }
+# With -All and rights -1: for the data folder, where no other account may read either.
+function Get-OpenPath([string]$Root, [int]$Rights = $script:changeRights, [switch]$All) {
+    Get-GuardedPath $Root -All:$All | Where-Object { @(Get-OtherWriter $_ $Rights).Count }
 }
 
 # The folders above this one. Behind a link on the way, also the folders above the place that it leads to.
@@ -88,8 +90,14 @@ function Get-OpenParent([string]$Root, [switch]$Unknown) {
     }
 }
 
+# True when the folder does not take rules from its parent and no other account has any access to it or its files.
+function Test-PrivateFolder([string]$Path) {
+    try { (Get-Acl -LiteralPath $Path -ErrorAction Stop).AreAccessRulesProtected -and -not @(Get-OpenPath $Path -1 -All).Count }
+    catch { $false }   # not readable: not known to be private
+}
+
 # Only this user, SYSTEM and Administrators keep access. Rules that deny access stay.
-function Protect-Folder([string]$Root) {
+function Protect-Folder([string]$Root, [int]$Rights = $script:changeRights, [switch]$All) {
     $sid = [Security.Principal.SecurityIdentifier]
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
@@ -110,12 +118,12 @@ function Protect-Folder([string]$Root) {
 
         # What is still open has rules or an owner of its own. It gets the rules of the folder instead. Links and what is
         # outside the folder stay as they are: a link can lead to anything.
-        foreach ($p in @(Get-OpenPath $Root)) {
+        foreach ($p in @(Get-OpenPath $Root $Rights -All:$All)) {
             $item = Get-Item -LiteralPath $p -Force
             if ($item.LinkTarget -or -not $p.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
             $now = $p
             $acl = Get-Acl -LiteralPath $p -ErrorAction Stop
-            foreach ($o in @(Get-OtherWriter $p $script:changeRights)) { $acl.PurgeAccessRules($sid::new($o)) }
+            foreach ($o in @(Get-OtherWriter $p $Rights)) { $acl.PurgeAccessRules($sid::new($o)) }
             $acl.SetAccessRuleProtection($false, $false)
             if ($acl.GetOwner($sid).Value -notin @(Get-TrustedSid)) { $acl.SetOwner($me) }
             [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
@@ -125,6 +133,6 @@ function Protect-Folder([string]$Root) {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         throw "Windows did not let you change the permissions of $now ($($_.Exception.Message)). If it was made as administrator, run this once in an elevated PowerShell, then try again: icacls `"$Root`" /setowner `"$user`" /T"
     }
-    $left = @(Get-OpenPath $Root)
-    if ($left.Count) { throw "Other accounts can still change $($left[0]), or its permissions cannot be read. It may be behind a link, or the drive does not support permissions. A folder in your user profile does not have this problem." }
+    $left = @(Get-OpenPath $Root $Rights -All:$All)
+    if ($left.Count) { throw "Other accounts still have access to $($left[0]), or its permissions cannot be read. It may be behind a link, or the drive does not support permissions. A folder in your user profile does not have this problem." }
 }

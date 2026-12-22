@@ -922,17 +922,22 @@ namespace CcDash
         static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _netRoot =
             new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
-        /// <summary>UNC path, or a drive letter mapped to a share. Those are skipped: slow, and not ours.</summary>
+        /// <summary>
+        /// UNC path, device path, or a drive letter mapped to a share. Those are skipped: slow, and not ours. Only a
+        /// plain drive path that Windows calls local counts as local; what cannot be judged counts as network.
+        /// </summary>
         public static bool IsNetworkPath(string path)
         {
             if (string.IsNullOrEmpty(path)) return false;
-            if (path.StartsWith(@"\\") || path.StartsWith("//")) return true;
-            string root;
-            try { root = Path.GetPathRoot(path); } catch (Exception) { return true; }
-            if (string.IsNullOrEmpty(root)) return false;
-            return _netRoot.GetOrAdd(root, r =>
+            var p = path.Trim().Replace('/', '\\');
+            // \\host\share, and the device forms \\?\, \\.\ and \??\ that can also name a share.
+            if (p.StartsWith(@"\\") || p.StartsWith(@"\??\")) return true;
+            if (!OperatingSystem.IsWindows()) return false;
+            if (p.Length < 2 || p[1] != ':') return false; // relative, or on the current drive
+            if (!char.IsAsciiLetter(p[0])) return true;
+            return _netRoot.GetOrAdd(p.Substring(0, 2) + "\\", r =>
             {
-                try { return new DriveInfo(r).DriveType == DriveType.Network; } catch (Exception) { return false; }
+                try { return new DriveInfo(r).DriveType == DriveType.Network; } catch (Exception) { return true; }
             });
         }
 
@@ -963,7 +968,7 @@ namespace CcDash
                         var line = File.ReadAllText(g).Trim();
                         if (line.StartsWith("gitdir:")) gitDir = Path.GetFullPath(Path.Combine(d.FullName, line.Substring(7).Trim()));
                         // A .git file must not point the dashboard at a share (SMB connect leaks an NTLM hash).
-                        if (gitDir == null || IsNetworkPath(gitDir)) gitDir = "";
+                        if (gitDir == null || IsNetworkPath(gitDir) || IsNetworkPath(line.Substring(7).Trim())) gitDir = "";
                     }
                     if (gitDir == null) continue;
                     git = true;
@@ -981,9 +986,49 @@ namespace CcDash
             return (git, branch);
         }
 
-        /// <summary>True when the repo of a folder keeps its data on a share, through a .git or commondir file. Git would connect to it.</summary>
-        static bool GitDirOnNetwork(string cwd)
+        /// <summary>
+        /// True when a config file includes other files (an include can pull in a file from anywhere), or has a value
+        /// that names a share (core.worktree, core.excludesFile and more make git connect to it). Git itself reads the
+        /// file, from a neutral folder and without following includes, so no way of writing a value can hide it.
+        /// </summary>
+        static bool ConfigUnsafe(string file)
         {
+            var r = Git(Environment.SystemDirectory, "config", "-f", file, "--no-includes", "-z", "--list");
+            if (r.code != 0) return true; // not readable as config: do not let git try
+            foreach (var item in r.output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var kv = item.Split('\n', 2);
+                if (kv[0].StartsWith("include.") || kv[0].StartsWith("includeif.")) return true;
+                if (kv.Length > 1 && IsNetworkPath(kv[1])) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Alternate object stores: git follows them from store to store. A quoted entry can hide its slashes, so it counts.</summary>
+        static bool AlternatesOnNetwork(string objects, int depth)
+        {
+            var file = Path.Combine(objects, "info", "alternates");
+            if (!File.Exists(file)) return false;
+            if (depth > 5) return true;
+            foreach (var raw in File.ReadAllLines(file))
+            {
+                var l = raw.Trim();
+                if (l.Length == 0 || l[0] == '#') continue;
+                if (l[0] == '"' || IsNetworkPath(l)) return true;
+                var next = Path.GetFullPath(Path.Combine(objects, l));
+                if (IsNetworkPath(next) || AlternatesOnNetwork(next, depth + 1)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Why git must not run for a folder, or null. Git would connect to a share when the repo keeps its data on one
+        /// (through a .git file, commondir or alternates), or when its own config names one or includes other files.
+        /// Every parent is checked, as git walks up past a .git that it does not accept.
+        /// </summary>
+        static string GitRefusal(string cwd)
+        {
+            const string net = "Network path: diff skipped";
             try
             {
                 for (var d = new DirectoryInfo(cwd); d != null; d = d.Parent)
@@ -992,17 +1037,29 @@ namespace CcDash
                     if (File.Exists(g))
                     {
                         var line = File.ReadAllText(g).Trim();
-                        if (!line.StartsWith("gitdir:")) return false;
-                        g = Path.GetFullPath(Path.Combine(d.FullName, line.Substring(7).Trim()));
-                        if (IsNetworkPath(g)) return true;
+                        if (!line.StartsWith("gitdir:")) continue;
+                        var target = line.Substring(7).Trim();
+                        if (IsNetworkPath(target)) return net;
+                        g = Path.GetFullPath(Path.Combine(d.FullName, target));
+                        if (IsNetworkPath(g)) return net;
                     }
                     else if (!Directory.Exists(g)) continue;
-                    var common = Path.Combine(g, "commondir");
-                    return File.Exists(common) && IsNetworkPath(Path.GetFullPath(Path.Combine(g, File.ReadAllText(common).Trim())));
+                    var common = g;
+                    var commonFile = Path.Combine(g, "commondir");
+                    if (File.Exists(commonFile))
+                    {
+                        var target = File.ReadAllText(commonFile).Trim();
+                        if (IsNetworkPath(target)) return net;
+                        common = Path.GetFullPath(Path.Combine(g, target));
+                        if (IsNetworkPath(common)) return net;
+                    }
+                    if (AlternatesOnNetwork(Path.Combine(common, "objects"), 0)) return net;
+                    foreach (var cfg in new[] { Path.Combine(common, "config"), Path.Combine(g, "config.worktree"), Path.Combine(common, "config.worktree") })
+                        if (File.Exists(cfg) && ConfigUnsafe(cfg)) return "Diff skipped: this repository's Git config includes other files or names a network path";
                 }
-                return false;
+                return null;
             }
-            catch (Exception) { return true; } // unreadable: do not let git try
+            catch (Exception) { return net; } // unreadable: do not let git try
         }
 
         /// <summary>
@@ -1023,6 +1080,7 @@ namespace CcDash
         // Every pattern has a match timeout: Redact runs on transcript text, partly under the server lock.
         static readonly TimeSpan RxTimeout = TimeSpan.FromMilliseconds(250);
         static Regex Rx(string pattern) => new Regex(pattern, RegexOptions.Compiled | RegexOptions.CultureInvariant, RxTimeout);
+
 
         static readonly Regex[] SecretPatterns =
         {
@@ -1239,7 +1297,8 @@ namespace CcDash
             // No git on network paths: slow, and the repo config there is not ours.
             if (IsNetworkPath(cwd)) return new { repo = false, cwd, reason = "Network path: diff skipped" };
             if (!Directory.Exists(cwd)) return new { repo = false, cwd, reason = "No working directory" };
-            if (GitDirOnNetwork(cwd)) return new { repo = false, cwd, reason = "Network path: diff skipped" };
+            var refusal = GitRefusal(cwd);
+            if (refusal != null) return new { repo = false, cwd, reason = refusal };
             long now = Now();
             if (_diffCache.TryGetValue(cwd, out var c) && now - c.at < 4000) return c.result;
             var r = DiffUncached(cwd);
@@ -1290,13 +1349,13 @@ namespace CcDash
             var list = new List<string>();
             var names = new HashSet<string>(StringComparer.Ordinal);
             // -z: each entry is "key\nvalue\0", so spaces in a name and line breaks in a value cannot hide a driver.
-            var cfg = Git(cwd, "config", "-z", "--get-regexp", @"^filter\..+\.(clean|smudge|process|required)$");
+            var cfg = Git(cwd, "config", "-z", "--get-regexp", @"^filter\..*\.(clean|smudge|process|required)$");
             if (cfg.code != 0 && cfg.code != 1) return null; // 1 = no filters; anything else = the list is not complete
             foreach (var item in cfg.output.Split('\0', StringSplitOptions.RemoveEmptyEntries))
             {
                 var key = item.Split('\n', 2)[0];
                 int last = key.LastIndexOf('.');
-                if (!key.StartsWith("filter.") || last <= 7) continue;
+                if (!key.StartsWith("filter.") || last < 7) continue; // last == 7: a driver with an empty name
                 // U+FFFD: the name has bytes that are not UTF-8, so it cannot be passed on as it is.
                 if (key.Contains('=') || key.Contains('\uFFFD')) return null;
                 names.Add(key.Substring(7, last - 7));
@@ -1348,11 +1407,13 @@ namespace CcDash
                 // No hooks, no remote transports (no lazy fetch in partial clones).
                 foreach (var a in new[] { "-C", cwd, "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
                                           "-c", "core.hooksPath=" + (OperatingSystem.IsWindows() ? "NUL" : "/dev/null"),
-                                          "-c", "protocol.allow=never", "--no-pager" }) psi.ArgumentList.Add(a);
+                                          "-c", "protocol.allow=never", "-c", "safe.bareRepository=explicit", "--no-pager" }) psi.ArgumentList.Add(a);
                 foreach (var a in args) psi.ArgumentList.Add(a);
                 psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
                 psi.Environment["GIT_OPTIONAL_LOCKS"] = "0";
                 psi.Environment["GIT_NO_LAZY_FETCH"] = "1";
+                // Wins over protocol.<name>.allow in the repo config, which "-c protocol.allow=never" does not.
+                psi.Environment["GIT_ALLOW_PROTOCOL"] = "none";
                 psi.Environment["GIT_ASKPASS"] = "";
                 psi.Environment["SSH_ASKPASS"] = "";
                 using var p = Process.Start(psi);

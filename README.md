@@ -106,7 +106,7 @@ These steps do the same without `Setup.ps1`, and explain each part.
 
 6. Optional: put personal settings (port, budgets, weekly reset time) in `config.local.json`. It uses the same keys as `config.json` and git ignores it. Budgets and the reset time here are only used until the first status line reading. Restart the dashboard after a change.
 
-7. Optional, recommended: block the port in Windows Firewall. See [Close the port to the network](#close-the-port-to-the-network).
+7. Optional, recommended: block the port in Windows Firewall, with `pwsh -File .\Setup.ps1 -Firewall` or by hand. See [Close the port to the network](#close-the-port-to-the-network).
 
 8. Optional: let Claude Code check its own pace before a big job. With the readings from step 5, Claude can see how much of the weekly limit is used, and ask before it starts something expensive. Paste this into your own `~/.claude/CLAUDE.md` and put the dashboard folder from step 2 in place of `<dashboard folder>`:
 
@@ -148,9 +148,11 @@ Only one instance can run per data directory. Stop the scheduled one first (`pws
 |---|---|
 | Restart (for example after `git pull` or a config change) | `pwsh -File .\tools\Register-StartupTask.ps1 -Restart` |
 | Stop | `pwsh -File .\tools\Register-StartupTask.ps1 -Stop` |
-| Start again | `Start-ScheduledTask 'Coding Buddy Dashboard'` |
-| Show status | `Get-ScheduledTask 'Coding Buddy Dashboard' \| Get-ScheduledTaskInfo` |
+| Start again | `Start-ScheduledTask "Coding Buddy Dashboard ($env:USERNAME)"` |
+| Show status | `Get-ScheduledTask "Coding Buddy Dashboard ($env:USERNAME)" \| Get-ScheduledTaskInfo` |
 | Remove | `pwsh -File .\tools\Register-StartupTask.ps1 -Unregister` |
+
+A task from version 1.0.1 or older has the name without the user name: `Coding Buddy Dashboard`. The scripts find either name.
 
 The task runs `Start-Dashboard.ps1 -NoBrowser` with no window (headless console), 30 s after logon, with no time limit, also on battery. `Stop-ScheduledTask` alone does not stop the dashboard: the `pwsh` behind the headless console keeps running, and a new start then exits because the old one still holds the instance lock. `-Stop` and `-Restart` stop that `pwsh` process itself (the one whose command line runs this folder's `Start-Dashboard.ps1`).
 
@@ -173,7 +175,7 @@ Skip the steps for parts you did not set up.
    pwsh -File .\Setup.ps1 -Uninstall
    ```
 
-2. Remove the pace check lines from `~/.claude/CLAUDE.md`, and the `settings.json.bak-…` backups that `Setup.ps1` made (they hold everything that `settings.json` held, also keys in `env`).
+2. Remove the pace check lines from `~/.claude/CLAUDE.md`, and any `settings.json.bak-…` files in `~/.claude` that `Setup.ps1` made before version 1.0.2 (they hold everything that `settings.json` held, also keys in `env`; `Setup.ps1 -Check` lists them).
 3. Remove the firewall rule (see [Close the port to the network](#close-the-port-to-the-network)).
 4. In the browser, clear the site data for `localhost:8787` (access token, pins, incognito names, panel sizes).
 5. Delete the dashboard folder. It holds the store (`data\`), so this also deletes the counts. If you set another `dataDir`, delete that folder too.
@@ -206,7 +208,7 @@ The first start reads all transcripts. On a large history (hundreds of MB) that 
 **Report**
 - One period, or two periods split at a point in time (for example "this week vs last week").
 - Raw tokens, weighted units and estimated value, each split into cache read / cache write / uncached input / output. Also sessions, steps, active hours, prompts, tool calls, lines changed, compactions and rates. Breakdowns by day, model, project and tool.
-- **Export HTML** writes a self-contained file with no scripts and a CSP that blocks all loading. It names your projects, but leaves out their full folder paths.
+- **Export HTML** writes a self-contained file with no scripts and a CSP that blocks all loading. It names your projects and the sessions in the report (their titles, up to 50), but leaves out the full folder paths. Read it before you share it.
 
 ## Numbers and how they are made
 
@@ -330,7 +332,7 @@ The store keeps token counts, timestamps, model names, project paths, tool names
 |---|---|
 | Reads | Transcripts in `~/.claude/projects`, the live session files in `~/.claude/sessions`, and the Git repositories your sessions work in (read-only, for the diff panel). Your excluded sessions list, if you set one |
 | Writes | `data\` (or your `dataDir`). In the browser: local storage for `localhost:8787` |
-| Writes, only if you set it up | `.plan-reading\`, the transcripts of the plan reading sessions in `~/.claude/projects`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (with a backup) |
+| Writes, only if you set it up | `.plan-reading\`, the transcripts of the plan reading sessions in `~/.claude/projects`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files |
 
 It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port in the dashboard's own `config.local.json`.
 
@@ -341,12 +343,12 @@ pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 ```
 
 - HTTP is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys, and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
-- `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>`; the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401. The token is in `data/token`.
+- `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>`; the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401. On a shared machine there is one gap: while the dashboard does not run, another user can listen on its port, and an open dashboard tab or a bookmark then gives that user the token. If that worries you, close the dashboard tabs before you stop it, or get a new token afterwards: stop the dashboard, delete `data\token`, start it, and run `tools\Open-Dashboard.ps1`. The token is in `data/token`.
 - The API is read-only except `/api/plan-reset`, which records a limit reset (see Limit resets). It takes only `POST` with the token header; a form or a page on another port cannot send that header without a CORS preflight, which the server does not answer.
-- `data/` gets a private ACL (your user, SYSTEM and Administrators) at start-up, because the store holds project paths and file names. This replaces the inherited permissions of the folder, also when you point `dataDir` to a folder of your own: use one that holds nothing else.
+- `data/` gets a private ACL (your user, SYSTEM and Administrators) at start-up, because the store holds the access token, project paths and file names. This replaces all permissions of the folder and of the files in it, also when you point `dataDir` to a folder of your own: use one that holds nothing else. If that fails, the dashboard does not start. A token that another account owned or could read is replaced, so you sign in again with `tools\Open-Dashboard.ps1`.
 - Only one dashboard can run per data directory (named mutex).
 - Every response has a CSP with `connect-src 'self'` and `default-src 'none'`, so the page cannot load or send anything off-host.
-- The server code opens no outbound sockets. The only child process it starts is local `git` (`rev-parse`, `diff`, `ls-files`, `config --get-regexp`), and none of those commands touch a remote. `Test-NoEgress.ps1 -Watch` confirms this at runtime.
+- The server code opens no outbound sockets. The only child process it starts is local `git` (`rev-parse`, `diff`, `ls-files`, `config --get-regexp`), and none of those commands touch a remote. `Test-NoEgress.ps1 -Watch` checks this at runtime (it looks once a second, so it can miss a very short connection). For a repository whose Git config includes other files or names a network path, the dashboard runs no `git diff` at all.
 - The optional plan reading task (`tools/Update-PlanReading.ps1`) is separate from the server and does reach the network: it starts a hidden Claude Code session (Haiku) with a one-line prompt, which goes to Anthropic and uses a little plan quota. It skips the run when there was no Claude Code activity since the last one. It reads no credentials itself; Claude Code uses its own login. Leave the task unregistered (or run `Register-PlanReadingTask.ps1 -Unregister`) to keep the setup fully offline.
 
 ### Close the port to the network
@@ -384,6 +386,10 @@ Install-Module PSScriptAnalyzer -Scope CurrentUser
 ```powershell
 npm install -g eslint
 ```
+
+## Security
+
+To report a security problem in private, see [`SECURITY.md`](SECURITY.md).
 
 ## License
 

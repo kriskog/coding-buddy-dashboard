@@ -15,7 +15,8 @@
 .PARAMETER Restart
     Stops the running dashboard and starts the task again (for example after git pull or a config change).
 .PARAMETER TaskName
-    Name of the task. Default: 'Coding Buddy Dashboard'.
+    Name of the task. Default: 'Coding Buddy Dashboard (<your user name>)', or the name without the user
+    name when an older version made the task under it.
 .PARAMETER DashboardScript
     The Start-Dashboard.ps1 whose processes -Stop and -Restart stop. Default: the one in this folder. For tests.
 .EXAMPLE
@@ -31,12 +32,14 @@ param(
     [switch]$Start,
     [switch]$Stop,
     [switch]$Restart,
-    [string]$TaskName = 'Coding Buddy Dashboard',
+    [string]$TaskName,
     [string]$DashboardScript
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $script = if ($DashboardScript) { [IO.Path]::GetFullPath($DashboardScript) } else { Join-Path $root 'Start-Dashboard.ps1' }
+. (Join-Path $PSScriptRoot 'Instance.ps1')
+if (-not $TaskName) { $TaskName = Get-DashboardTaskName $script }
 
 # Stop-ScheduledTask is not enough: the task runs conhost --headless, and the pwsh it starts survives the stop.
 # A new start then exits at once, because the old one still holds the instance lock. So stop that pwsh itself:
@@ -95,8 +98,11 @@ $trigger = New-ScheduledTaskTrigger -AtLogOn -User $me
 $trigger.Delay = 'PT30S'
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
-    -Description 'Starts the local Coding Buddy Dashboard at logon.' | Out-Null
+try {
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -ErrorAction Stop `
+        -Description 'Starts the local Coding Buddy Dashboard at logon.' | Out-Null
+}
+catch { throw "Windows did not register the task '$TaskName': $($_.Exception.Message) Another user of this computer can have a task with this name. Give another name with -TaskName." }
 Write-Host "Registered the task '$TaskName'. It starts the dashboard 30 s after each logon."
 
 if ($Start) {

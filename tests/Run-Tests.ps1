@@ -2458,7 +2458,7 @@ Test-Case 'diff: a filter from the repo config does not run' {
     if (-not (Test-Path $marker)) { Skip-Test 'this git does not run the probe filter; check not meaningful' }
 }
 Test-Case 'git: filters with odd names, and filters of a submodule, do not run either' {
-    foreach ($name in 'a=b', 'a b', 'sub') {
+    foreach ($name in 'a=b', 'a b', 'sub', '') {
         $e = New-TestEnv; $tmp = New-TempDir; $repo = Join-Path $tmp 'repo'; $marker = Join-Path $tmp 'filter-ran'
         $work = if ($name -eq 'sub') { Join-Path $repo 'sub' } else { $repo }
         foreach ($d in @($repo, $work | Select-Object -Unique)) {
@@ -2482,6 +2482,7 @@ Test-Case 'git: filters with odd names, and filters of a submodule, do not run e
         if ($name -eq 'a b') { Assert-True (($r.lines -join '|') -like '*+two*') 'the diff still works' }
         # Control: plain git does run it (a driver name with a space cannot be reached from .gitattributes).
         if ($name -ne 'a b') { & git -C $repo diff 2>&1 | Out-Null; Assert-True (Test-Path $marker) "control: plain git runs '$name'" }
+        if ($name -eq '') { Assert-True (($r.lines -join '|') -like '*+two*') "an empty name: the diff still works ($($r.reason))" }
     }
 }
 Test-Case 'git: a filter name that is not UTF-8 stops the diff' {
@@ -2515,6 +2516,33 @@ Test-Case 'git: the branch of a worktree comes from its own HEAD, and a repo kep
     [IO.File]::WriteAllText((Join-Path $hop 'g\commondir'), "\\192.0.2.1\share\repo\.git`n", $Utf8)
     Assert-Equal (ConvertTo-Plain $an.DiffForCwd($hop)).reason 'Network path: diff skipped' 'share behind commondir'
     Assert-Equal (ConvertTo-Plain $an.DiffForCwd($wt)).repo $true 'a normal worktree still works'
+    # Git walks up past a .git that it does not accept, so a parent counts too.
+    $up = Join-Path $root 'up'; [void][IO.Directory]::CreateDirectory((Join-Path $up 'sub\.git'))
+    [IO.File]::WriteAllText((Join-Path $up '.git'), "gitdir: \\192.0.2.1\share\repo\.git`n", $Utf8)
+    Assert-Equal (ConvertTo-Plain $an.DiffForCwd((Join-Path $up 'sub'))).reason 'Network path: diff skipped' 'share in a parent'
+    foreach ($form in '\??\UNC\192.0.2.1\share\x', '/\192.0.2.1\share\x', '\\?\UNC\192.0.2.1\share\x', '\\.\UNC\192.0.2.1\share') {
+        Assert-True ([CcDash.Analytics]::IsNetworkPath($form)) "network: $form"
+        [IO.File]::WriteAllText((Join-Path $share '.git'), "gitdir: $form`n", $Utf8)
+        Assert-Equal (ConvertTo-Plain $an.DiffForCwd($share)).reason 'Network path: diff skipped' "gitdir: $form"
+    }
+    Assert-True (-not [CcDash.Analytics]::IsNetworkPath('relative\path')) 'relative'
+    # The repo's own config: an include, a value that names a share, and alternates.
+    $cfgFile = Join-Path $repo '.git\config'; $plain = [IO.File]::ReadAllText($cfgFile)
+    foreach ($add in "[core][include]`n`tpath = ../x", "[core]`n`texcludesFile = `"`"//192.0.2.1/share/x", "[core]`n`texcludesFile = `"/`"/192.0.2.1/share/x", "[core]`n`texcludesFile = \`n//192.0.2.1/share/x", "[include]`n`tpath = ../x", "[includeIf `"gitdir:/`"]`n`tpath = x", "[core]`n`texcludesFile = //192.0.2.1/share/x", "[core]`n`tworktree = `"\\\\192.0.2.1\\share`"") {
+        [IO.File]::WriteAllText($cfgFile, "$plain`n$add`n", $Utf8)
+        Assert-True ((ConvertTo-Plain $an.DiffForCwd($repo)).reason -like 'Diff skipped: this repository''s Git config*') "config: $add"
+    }
+    [IO.File]::WriteAllText($cfgFile, "$plain`n[remote `"origin`"]`n`turl = https://example.com/x.git`n", $Utf8)
+    Assert-Equal (ConvertTo-Plain $an.DiffForCwd($repo)).repo $true 'a normal remote is fine'
+    $alt = Join-Path $repo '.git\objects\info\alternates'; $store = Join-Path $root 'store'; [void][IO.Directory]::CreateDirectory((Join-Path $store 'info'))
+    [IO.File]::WriteAllText($alt, "$($store -replace '\\', '/')`n", $Utf8)
+    Assert-Equal (ConvertTo-Plain $an.DiffForCwd($repo)).repo $true 'a local alternate is fine'
+    [IO.File]::WriteAllText((Join-Path $store 'info\alternates'), "//192.0.2.1/share/objects`n", $Utf8)
+    Assert-Equal (ConvertTo-Plain $an.DiffForCwd($repo)).reason 'Network path: diff skipped' 'a share behind a local alternate'
+    foreach ($entry in '//192.0.2.1/share/objects', '"\057\057192.0.2.1/share/objects"') {
+        [IO.File]::WriteAllText($alt, "$entry`n", $Utf8)
+        Assert-Equal (ConvertTo-Plain $an.DiffForCwd($repo)).reason 'Network path: diff skipped' "alternates: $entry"
+    }
 }
 Test-Case 'git: network paths are skipped, also through a .git file' {
     Assert-True ([CcDash.Analytics]::IsNetworkPath('\\server\share\x')) 'UNC'
@@ -2999,6 +3027,13 @@ Test-Case 'startup task: -Stop stops the process that runs the dashboard script,
     }
 }
 
+# Gives a group rights on a file or folder, as a folder on another drive has them.
+function Add-Access([string]$Path, [string]$Sid, [string]$Rights, [switch]$Deny) {
+    $item = Get-Item -LiteralPath $Path; $acl = Get-Acl -LiteralPath $Path
+    $flags = if ($item.PSIsContainer) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($Sid), $Rights, $flags, 'None', $(if ($Deny) { 'Deny' } else { 'Allow' })))
+    [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
+}
 # A copy of the dashboard, so config.local.json, data and the instance lock of this folder are never used.
 function New-AppCopy([hashtable]$Config = @{}) {
     $app = New-TempDir
@@ -3024,13 +3059,14 @@ function Invoke-Setup([string]$App, [string]$ClaudeDir, [string[]]$Arguments) {
     @{ code = $p.ExitCode; text = ($out + $err.Result) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' ' }
 }
 
-Test-Case 'setup: the status line is added with a backup, once, and uninstall takes only it away' {
+Test-Case 'setup: the status line is added with no copy of the settings left behind, once, and uninstall takes only it away' {
     $app = New-AppCopy; $dir = New-TempDir; $f = Join-Path $dir 'settings.json'
-    $orig = '{"zeta":1,"since":"2026-01-02T03:04:05Z","permissions":{"allow":["Bash(a && b)"]},"deep":{"a":{"b":{"c":[1.50,null]}}}}'
+    $orig = '{"model":null,"zeta":1,"since":"2026-01-02T03:04:05Z","permissions":{"allow":["Bash(a && b)"]},"deep":{"a":{"b":{"c":[1.50,null]}}}}'
     [IO.File]::WriteAllText($f, $orig, $Utf8)
+    Add-Access $f 'S-1-5-32-546' 'Write' -Deny
     $r = Invoke-Setup $app $dir @('-StatusLine'); Assert-Equal $r.code 0 "exit: $($r.text)"
-    $bak = @(Get-ChildItem $dir -Filter 'settings.json.bak-*'); Assert-Equal $bak.Count 1 'one backup'
-    Assert-Equal ([IO.File]::ReadAllText($bak[0].FullName)) $orig 'backup is the old file'
+    Assert-Equal ((Get-ChildItem $dir).Name -join ',') 'settings.json' 'no backup or other file: it would hold the keys too'
+    Assert-Equal @((Get-Acl -LiteralPath $f).Access | Where-Object AccessControlType -EQ 'Deny').Count 1 'the permissions of the file stay'
     Assert-True (Test-Path (Join-Path $app 'data')) 'data folder made: the status line needs it'
     $new = [IO.File]::ReadAllText($f)
     $cmd = ($new | ConvertFrom-Json).statusLine.command
@@ -3040,6 +3076,11 @@ Test-Case 'setup: the status line is added with a backup, once, and uninstall ta
     $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 0 "uninstall: $($r.text)"
     $left = [Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($f)).ToJsonString([Text.Json.JsonSerializerOptions]@{ Encoder = [Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping })
     Assert-Equal $left $orig 'all other settings are the same, in the same order'
+    Assert-Equal ((Get-ChildItem $dir).Name -join ',') 'settings.json' 'still one file'
+    # A backup from an older version is named, never deleted.
+    [IO.File]::WriteAllText("$f.bak-20260102-030405-678", '{}', $Utf8); [IO.File]::WriteAllText("$f.bak-mine", '{}', $Utf8)
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OPTION 1 backup(s) of settings.json*Remove-Item*') $r.text
+    Assert-Equal @(Get-ChildItem $dir).Count 3 'nothing deleted'
 }
 Test-Case 'setup: another status line and a settings file with comments are left alone; one from a deleted folder is replaced' {
     $app = New-AppCopy; $dir = New-TempDir; $f = Join-Path $dir 'settings.json'
@@ -3048,11 +3089,23 @@ Test-Case 'setup: another status line and a settings file with comments are left
         [void](Invoke-Setup $app $dir @('-StatusLine')); [void](Invoke-Setup $app $dir @('-Uninstall'))
         Assert-Equal ([IO.File]::ReadAllText($f)) $text 'unchanged'
     }
-    Assert-Equal @(Get-ChildItem $dir).Count 1 'no backup, because nothing changed'
+    Assert-Equal @(Get-ChildItem $dir).Count 1 'no other file'
     [IO.File]::WriteAllText($f, '{"statusLine":{"type":"command","command":"pwsh -NoProfile -File \"C:/no-such-folder/tools/statusline.ps1\""}}', $Utf8)
     $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*status line points to a folder that is gone*') $r.text
     [void](Invoke-Setup $app $dir @('-StatusLine'))
     Assert-True ((Get-Content -Raw $f | ConvertFrom-Json).statusLine.command -notlike '*no-such-folder*') 'replaced'
+    # A command of the user's own with the same file name is not ours, also when the path has a variable or the file is gone.
+    foreach ($own in '$HOME/.claude/statusline.ps1', '%USERPROFILE%\\.claude\\statusline.ps1', 'C:/no-such-folder/statusline.ps1') {
+        $text = '{"statusLine":{"type":"command","command":"pwsh -File \"' + $own + '\""}}'
+        [IO.File]::WriteAllText($f, $text, $Utf8)
+        $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*another status line*') "$own : $($r.text)"
+        [void](Invoke-Setup $app $dir @('-StatusLine')); [void](Invoke-Setup $app $dir @('-Uninstall'))
+        Assert-Equal ([IO.File]::ReadAllText($f)) $text "left alone: $own"
+    }
+    # A damaged config of the dashboard is named, and check and uninstall still work.
+    [IO.File]::WriteAllText((Join-Path $app 'config.local.json'), '{ "port": 1', $Utf8)
+    $r = Invoke-Setup $app $dir @('-StatusLine'); Assert-True ($r.code -eq 1 -and $r.text -like '*config.local.json is not valid JSON*') $r.text
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-True ($r.code -eq 0 -and $r.text -like '*not valid JSON*Done.*') $r.text
 }
 Test-Case 'setup: no settings file yet, no choice without a console, claudeDir from the config, and -Check changes nothing' {
     $app = New-AppCopy; $dir = New-TempDir; $f = Join-Path $dir 'settings.json'
@@ -3077,10 +3130,19 @@ Test-Case 'setup: another program on the port is refused, and never taken for th
 }
 Test-Case 'setup: a dashboard started by hand with a relative path is seen, and it does not print its token' {
     $dir = New-TempDir; $app = New-AppCopy @{ port = (Get-FreePort) }
+    # A data folder that someone made before, with its own rules for others, and one open file in it.
+    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1'); $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data)
+    $acl = [Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true, $false)
+    foreach ($s in [Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-11') { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s), $(if ($s -eq 'S-1-5-11') { 'Read' } else { 'FullControl' }), 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }
+    [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($data), $acl)
+    [IO.File]::WriteAllText((Join-Path $data 'state.json'), '{}'); Add-Access (Join-Path $data 'state.json') 'S-1-5-32-545' 'Read'
+    Assert-True (-not (Test-PrivateFolder $data)) 'open before the start'
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OPTION Other accounts have access to the data folder*') $r.text
     $p = Start-AppScript $app $dir @('.\Start-Dashboard.ps1', '-NoBrowser'); $out = $p.StandardOutput.ReadToEndAsync()
     try {
         for ($n = 0; $n -lt 20; $n++) { $r = Invoke-Setup $app $dir @('-Check'); if ($r.text -like '*OK The dashboard runs: http*') { break } }
         Assert-Equal $r.code 0 'nothing missing'; Assert-True ($r.text -like '*OK The dashboard runs: http*') $r.text
+        Assert-True ((Test-PrivateFolder $data) -and $r.text -like '*OK The data folder is private*') "the start closed the data folder: $($r.text)"
         $r = Invoke-Setup $app $dir @('-StartAtLogon', '-NoBrowser'); Assert-Equal $r.code 1 'refused'; Assert-True ($r.text -like '*started by hand*') $r.text
         $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-True ($r.text -like '*started by hand still runs*') $r.text
     }
@@ -3108,7 +3170,7 @@ Test-Case 'setup: the questions ask for the port again until it is a free number
     $run = Join-Path $dir 'run.ps1'
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$dir'
-`$global:a = [Collections.Queue]@('abc', '80', '$($l.LocalEndpoint.Port)', '$port', 'n', 'n', 'n')
+`$global:a = [Collections.Queue]@('abc', '80', '$($l.LocalEndpoint.Port)', '$port', 'n', 'n', 'n', 'n')
 function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
 & '$(Join-Path $app 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
 "left `$(`$global:a.Count)" >> '$log'
@@ -3123,13 +3185,6 @@ function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
     Assert-Equal ([regex]::Matches($text, 'Type a number').Count) 2 $text
     Assert-True ($text -like "*Another program uses port*Saved port $port*left 0*") $text
     Assert-Equal (Get-Content -Raw $f | ConvertFrom-Json).port $port 'saved'
-}
-# Gives a group rights on a file or folder, as a folder on another drive has them.
-function Add-Access([string]$Path, [string]$Sid, [string]$Rights, [switch]$Deny) {
-    $item = Get-Item -LiteralPath $Path; $acl = Get-Acl -LiteralPath $Path
-    $flags = if ($item.PSIsContainer) { 'ContainerInherit, ObjectInherit' } else { 'None' }
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($Sid), $Rights, $flags, 'None', $(if ($Deny) { 'Deny' } else { 'Allow' })))
-    [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
 }
 Test-Case 'setup: -ProtectFolder removes the access of other accounts, also from single files, and keeps the rest' {
     $dir = New-TempDir; $app = New-AppCopy; $line = Join-Path $app 'tools\statusline.ps1'
@@ -3208,7 +3263,7 @@ Test-Case 'setup: the questions offer to protect an open folder, and Enter means
     . (Join-Path $RepoRoot 'tools\Folder-Access.ps1'); Add-Access $app 'S-1-5-11' 'Modify'
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$dir'
-`$global:a = [Collections.Queue]@('', '$(Get-FreePort)', 'n', 'n', 'n')
+`$global:a = [Collections.Queue]@('', '$(Get-FreePort)', 'n', 'n', 'n', 'n')
 function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
 & '$(Join-Path $app 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
 "left `$(`$global:a.Count)" >> '$log'
@@ -3219,6 +3274,33 @@ function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
     $text = [IO.File]::ReadAllText($log)
     Assert-True ($text -like '*Only you, SYSTEM*left 0*') $text
     Assert-Equal @(Get-OpenPath $app).Count 0 'closed'
+}
+Test-Case 'setup: task names are per user, an older task keeps its name, and a changed task is noticed' {
+    . (Join-Path $RepoRoot 'tools\Instance.ps1')
+    $script = 'C:\made-up\dash\Start-Dashboard.ps1'; $me = [Environment]::UserName
+    # A stand-in for the task list, so the tasks of this computer do not count.
+    $script:fakeTask = $null; $script:owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    function Get-ScheduledTask { $script:fakeTask }
+    Assert-Equal (Get-DashboardTaskName $script) "Coding Buddy Dashboard ($me)" 'new name'
+    Assert-Equal (Get-DashboardTaskName $script ' - plan reading') "Coding Buddy Dashboard ($me) - plan reading" 'plan reading'
+    $script:fakeTask = [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = '--headless "x" -File "C:\MADE-UP\dash\Start-Dashboard.ps1" -NoBrowser' }); Principal = [pscustomobject]@{ UserId = $script:owner } }
+    Assert-Equal (Get-DashboardTaskName $script) 'Coding Buddy Dashboard' 'the task of an older version'
+    Assert-Equal (Get-DashboardTaskName 'C:\other\Start-Dashboard.ps1') 'Coding Buddy Dashboard' 'also from another folder: setup then names that folder, and adds no second task'
+    Assert-Equal (Get-DashboardTaskName 'C:\made-up\dash\tools\Update-PlanReading.ps1') "Coding Buddy Dashboard ($me)" 'a task for another script does not count'
+    $script:fakeTask.Principal.UserId = 'S-1-5-18'
+    Assert-Equal (Get-DashboardTaskName $script) "Coding Buddy Dashboard ($me)" 'a task of another account does not count'
+    $pwsh = (Get-Process -Id $PID).Path; $sid = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $new = { param([hashtable]$Change)
+        $t = @{ exe = (Join-Path $env:SystemRoot 'System32\conhost.exe'); arg = "--headless `"$pwsh`" -NoProfile -WindowStyle Hidden -File `"$script`" -NoBrowser"; user = $sid.Name; level = 'Limited' }
+        foreach ($k in $Change.Keys) { $t[$k] = $Change[$k] }
+        [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = $t.exe; Arguments = $t.arg }); Principal = [pscustomobject]@{ UserId = $t.user; RunLevel = $t.level } } }
+    Assert-True ($null -eq (Get-TaskProblem (& $new @{}) $script)) "sound: $(Get-TaskProblem (& $new @{}) $script)"
+    Assert-True ($null -eq (Get-TaskProblem (& $new @{ user = $sid.User.Value }) $script)) 'the user as a SID'
+    foreach ($bad in @{ exe = 'C:\made-up\conhost.exe' }, @{ arg = "--headless `"$pwsh`" -NoProfile -WindowStyle Hidden -File `"$script`" -NoBrowser; calc" }, @{ arg = "--headless `"C:\made-up\pwsh.exe`" -NoProfile -WindowStyle Hidden -File `"$script`"" }, @{ user = 'S-1-5-18' }, @{ level = 'Highest' }) {
+        Assert-True ([bool](Get-TaskProblem (& $new $bad) $script)) "noticed: $($bad.Keys)"
+    }
+    $r = Invoke-Setup (New-AppCopy @{ port = (Get-FreePort) }) (New-TempDir) @('-Check')
+    Assert-True ($r.text -match 'firewall rule') "the check names the firewall rule: $($r.text)"
 }
 Test-Case 'open: the sign-in link is not opened when no dashboard runs' {
     $app = New-AppCopy; $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data)
