@@ -562,6 +562,7 @@ if ($portChanged -or $newThumb) {
     if ($newThumb -and -not $httpsOn) {
         $httpsOn = $true; $url = Get-Url
         Write-Host "HTTPS is on: the dashboard's address is $url now, and http:// bookmarks to it do not work any more. To undo it: Setup.ps1 -Uninstall"
+        Write-Host 'Firefox and browsers built on it (Waterfox and others) read the certificate at start-up: close such a browser completely and start it again, or it shows a certificate warning. README, HTTPS.'
     }
     elseif ($httpsSwitched) { Write-Host "Port $activePort has a new HTTPS certificate." }
     if (-not $StartAtLogon -and (Test-InstanceRunning $dataDir) -and ($portChanged -or $httpsSwitched)) {

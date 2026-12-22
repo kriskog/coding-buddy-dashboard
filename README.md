@@ -210,7 +210,7 @@ Skip the steps for parts you did not set up.
 - **"Another dashboard already uses …"** An instance already runs for this data directory, usually the scheduled task. Stop it first with `pwsh -File .\tools\Register-StartupTask.ps1 -Stop`.
 - **The port is in use.** Run `pwsh -File .\Setup.ps1 -Port 8790` with a free port. It saves the port in `config.local.json` and restarts the dashboard if the logon task runs it. Then change the port in the firewall rule too, if you made one. The browser keeps pins, incognito names and panel sizes per port, so they start empty. With HTTPS on, Windows asks for administrator rights again: the certificate binding and the reservation move to the new port.
 - **"HTTPS is on in config.local.json, but …"** The dashboard does not start, because a part that `Setup.ps1 -Https` made is gone or was changed. Run `pwsh -File .\Setup.ps1 -Https` to repair it. `Setup.ps1 -Check` names the part.
-- **The browser warns about the certificate.** Do not continue to the page. Run `pwsh -File .\Setup.ps1 -Check`. For Firefox, see [HTTPS](#https).
+- **The browser warns about the certificate.** Do not continue to the page. Run `pwsh -File .\Setup.ps1 -Check`. A Firefox-based browser (Waterfox and others) must be restarted once after `Setup.ps1 -Https`; see [HTTPS](#https).
 - **Nothing happens at logon.** Check `Get-ScheduledTaskInfo` for `LastTaskResult`. Run the script by hand to see the error.
 
 ### How the store is kept current
@@ -445,7 +445,7 @@ What changes for you:
 - `Setup.ps1 -Port <number>` asks for administrator rights again, and moves the binding and the reservation to the new port. The old port keeps its parts until the new ones work.
 - `Setup.ps1 -Check` tells you 30 days before the certificate expires. `Setup.ps1 -Https` then makes a new one and removes the old one.
 
-Browsers: Edge, Chrome and other Chromium browsers use the certificate store of Windows, so they accept the certificate. Firefox has its own store. It reads the Windows store only when its setting `security.enterprise_roots.enabled` is on (in `about:config`). If Firefox shows a warning for the dashboard, turn that setting on. Do not add an exception for the page.
+Browsers: Edge, Chrome and other Chromium browsers use the certificate store of Windows, so they accept the certificate. Firefox and browsers built on it (Waterfox, LibreWolf, Zen and others) have their own store, and read the Windows store only at start-up. So after `Setup.ps1 -Https`, close such a browser completely and start it again. If it still shows a warning for the dashboard, open `about:config` and make sure that `security.enterprise_roots.enabled` is `true`, then restart the browser once more. Do not continue past the warning: it is what tells you that a page is not the dashboard.
 
 If a browser warns about the certificate of `https://localhost:<port>/`, do not continue: another program can be on the port. Run `Setup.ps1 -Check`.
 
