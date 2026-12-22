@@ -4,7 +4,8 @@
     Registers (or removes) a scheduled task that runs tools\Update-PlanReading.ps1 on a fixed interval.
 .DESCRIPTION
     The task runs as the current user, only while that user is logged on (it needs the Claude Code login).
-    No admin rights are needed. Each run is skipped unless Claude Code was used since the last run.
+    No admin rights are needed. Each run starts Claude Code for some seconds to read your plan percentages with its
+    /usage command. It talks to Anthropic, but sends no prompt to a model and uses no plan quota.
     If the task exists already, it is replaced.
 .PARAMETER EveryMinutes
     Interval between runs. Default: 60.
@@ -62,7 +63,7 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minu
 $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
 try {
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -ErrorAction Stop `
-        -Description 'Gets a fresh Claude plan reading for the local dashboard when Claude Code was used since the last run.' | Out-Null
+        -Description 'Reads the Claude plan percentages for the local dashboard with the /usage command of Claude Code.' | Out-Null
 }
 catch { throw "Windows did not register the task '$TaskName': $($_.Exception.Message) Another user of this computer can have a task with this name. Give another name with -TaskName." }
 Write-Host "Registered the task '$TaskName'. It runs every $EveryMinutes minutes while you are logged on."
