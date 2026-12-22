@@ -312,6 +312,10 @@ button, input, select { font: inherit; color: inherit; }
 .d-inc input[type="checkbox"] { width: 13px; height: 13px; margin: 0; }
 .d-inc input:disabled { opacity: .4; }
 .d-inc .d-note { margin: 0; }
+.d-inc .d-note.warn { color: var(--warn); }
+.d-inc .mono { color: var(--fg); overflow-wrap: anywhere; }
+.d-hid { margin: 12px 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12px; color: var(--muted); }
+.d-hid[hidden] { display: none; }
 .d-inc input[type="text"] { background: transparent; border: 1px solid var(--line2); border-radius: var(--r); padding: 4px 8px; color: var(--fg); min-width: 0; }
 .d-inc .d-actions { margin: 0; }
 .d-sec { margin-top: 24px; }

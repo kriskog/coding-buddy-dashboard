@@ -1106,13 +1106,20 @@ namespace CcDash
         };
         // key = value / key: value / "key": "value" (JSON, also escaped inside a JSON string) / key=value;
         // The key is one identifier (atomic, max 64 chars, starts only at an identifier boundary, up to two dashes
-        // or dots before it), so the match is linear. KeyIsSecret then decides on the words of the key: PGPASSWORD,
+        // or dots before it), so the match is linear. It can start with an underscore or a digit (_authToken). KeyIsSecret then decides on the words of the key: PGPASSWORD,
         // adminPassword, DB_PASSWORD, accessToken, AWS_SECRET_ACCESS_KEY and api-key match; max_tokens and tokenizer do not.
         // The value is matched only after a secret key: MaskAssigned looks for more keys inside any other value.
         static readonly Regex AssignKey = Rx(
-            @"(?<![A-Za-z0-9_.\-])[.\-]{0,2}((?>(?i:encryption[ ]key)|[A-Za-z$][A-Za-z0-9_.\-]{0,63}))(?![A-Za-z0-9_.\-])\\?[""']?\s*[:=]{1,3}>?\s*");
+            @"(?<![A-Za-z0-9_.\-])[.\-]{0,2}((?>(?i:encryption[ ]key)|[A-Za-z0-9_$][A-Za-z0-9_.\-]{0,63}))(?![A-Za-z0-9_.\-])\\?[""']?\s*([:=]{1,3}>?)\s*");
+        // The last branch is a quote that never closes: to the end of the line.
         static readonly Regex AssignValue = Rx(
-            @"\G(?:\\""(?:[^""\\]|\\(?!""))*\\""|""(?:[^""\\]|\\.)*""|'[^']*'|[^\s;,""'\\]+)");
+            @"\G(?:\\""(?:[^""\\]|\\(?!""))*\\""|""(?:[^""\\]|\\.)*""|'[^']*'|[^\s;,""'\\]+|\\?[""'][^\r\n]*)");
+        static readonly Regex AssignQuoted = Rx(@"\G\\?[""']");
+        static readonly Regex RestOfLine = Rx(@"\G[^\r\n]+");
+        // After the first value: " = " when that value was a type (name: str = "x", name: string | null = "x",
+        // name: Dict[str, str] = "x", name: &'static str = "x"), or nothing when it ended in "=" (name: str="x").
+        static readonly Regex AssignTyped = Rx(
+            @"\G(?:(?<==)(?=\\?[""'])|(?:'\w{1,64}[ \t]+\w{1,64})?(?:[ \t]*(?:[|&][ \t]*[\w.\[\]<>?]{1,64}|,[ \t]*[\w.\[<]{0,64}[\]>]{1,8})){0,8}[ \t]*=(?![=>~])[ \t]*)");
         static readonly Regex KeyWords = Rx(@"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+");
         static readonly string[] SecretWordEnds = { "password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "accesskey", "accountkey", "sharedaccesskey", "privatekey", "encryptionkey" };
         static readonly string[] SecretPairs = { "api key", "access key", "account key", "private key", "encryption key", "client secret", "shared access" };
@@ -1120,9 +1127,12 @@ namespace CcDash
         public const int RedactMaxKeys = 100_000;
         const string UncheckedText = "[hidden: text too large to check for secrets]";
 
-        static bool KeyIsSecret(string key)
+        static List<string> WordsOf(string key) => KeyWords.Matches(key).Cast<Match>().Select(m => m.Value.ToLowerInvariant()).ToList();
+
+        static bool KeyIsSecret(string key) => WordsAreSecret(WordsOf(key));
+
+        static bool WordsAreSecret(List<string> words)
         {
-            var words = KeyWords.Matches(key).Cast<Match>().Select(m => m.Value.ToLowerInvariant()).ToList();
             for (int i = 0; i < words.Count; i++)
             {
                 foreach (var e in SecretWordEnds) if (words[i].EndsWith(e, StringComparison.Ordinal)) return true;
@@ -1131,6 +1141,34 @@ namespace CcDash
             // Only as the last word: SESSION_COOKIE holds a credential, cookieBanner does not.
             return words.Count > 0 && words[words.Count - 1].EndsWith("cookie", StringComparison.Ordinal);
         }
+
+        /// <summary>The name of a flag is stricter: the secret word must be at its end, so "--password_file x" shows its path.</summary>
+        static bool FlagIsSecret(string name)
+        {
+            var words = WordsOf(name);
+            return words.Count > 0 && (WordsAreSecret(words.GetRange(words.Count - 1, 1)) ||
+                (words.Count > 1 && Array.IndexOf(SecretPairs, words[words.Count - 2] + " " + words[words.Count - 1]) >= 0));
+        }
+
+        /// <summary>
+        /// End of the value of a secret key that starts at the given place, or -1 for no value. A passphrase is several words,
+        /// so it goes to the end of the line, except in a long flag (--passphrase=x), which takes one word.
+        /// </summary>
+        static int ValueEnd(string s, Match key, int start)
+        {
+            // https://user:[redacted]@host: UrlCreds masked the password, and the host stays.
+            const string masked = "[redacted]@";
+            if (key.Index >= 3 && string.CompareOrdinal(s, key.Index - 3, "://", 0, 3) == 0 && string.CompareOrdinal(s, start, masked, 0, masked.Length) == 0)
+            {
+                int stop = s.IndexOfAny(UrlHostEnds, start + masked.Length);
+                if (stop < 0 || s[stop] != '@') return start + masked.Length - 1;
+            }
+            bool phrase = !key.Value.StartsWith("--", StringComparison.Ordinal) && !AssignQuoted.IsMatch(s, start) &&
+                WordsOf(key.Groups[1].Value).Any(w => w.EndsWith("passphrase", StringComparison.Ordinal));
+            var v = (phrase ? RestOfLine : AssignValue).Match(s, start);
+            return v.Success ? v.Index + v.Length : -1;
+        }
+        static readonly char[] UrlHostEnds = { '@', '/', ' ', '\t', '\r', '\n' };
 
         /// <summary>
         /// Masks the value of each secret key. After any other key the scan goes on at the start of its value, because the
@@ -1145,14 +1183,24 @@ namespace CcDash
             {
                 if (++keys > RedactMaxKeys) return UncheckedText;
                 int next = m.Index + m.Length;
-                if (KeyIsSecret(m.Groups[1].Value))
+                // "token == x", "token === x" and "token => x" are code. A quoted value after them is masked: 'token' => 'x' is a hash.
+                var op = m.Groups[2].Value;
+                bool code = op == "=>" || op.StartsWith("==", StringComparison.Ordinal);
+                if (KeyIsSecret(m.Groups[1].Value) && (!code || AssignQuoted.IsMatch(s, next)))
                 {
-                    var v = AssignValue.Match(s, next);
-                    if (v.Success)
+                    int end = ValueEnd(s, m, next);
+                    if (end >= 0)
                     {
                         sb ??= new StringBuilder(s.Length);
                         sb.Append(s, copied, next - copied).Append("[redacted]");
-                        copied = next = v.Index + v.Length;
+                        copied = next = end;
+                        var typed = AssignTyped.Match(s, next);
+                        var v = typed.Success ? AssignValue.Match(s, typed.Index + typed.Length) : Match.Empty;
+                        if (v.Success)
+                        {
+                            sb.Append(s, copied, v.Index - copied).Append("[redacted]");
+                            copied = next = v.Index + v.Length;
+                        }
                     }
                 }
                 m = AssignKey.Match(s, next);
@@ -1161,9 +1209,18 @@ namespace CcDash
         }
 
         // The header name makes a short value certain enough. BearerToken takes a longer one anywhere.
-        static readonly Regex AuthHeader = Rx(@"(?i)(\bauthorization\\?[""']?\s*[:=]\s*\\?[""']?(?:bearer|basic|token)\s+)(?!(?:tokens?|auth|authentication)(?:\s|$))[^\s""',;\\$<{\[(][^\s""',;\\]*");
-        // Cookie: a=b; c=d. The whole list, up to a quote or the end of the line.
-        static readonly Regex CookieHeader = Rx(@"(?i)(\bcookie\\?[""']?\s*:\s*\\?[""']?)[^\s=;,""'\\]{1,128}=[^\r\n""'\\]*");
+        static readonly Regex AuthHeader = Rx(@"(?i)(\bauthorization\\?[""']?\s*[:=]\s*\\?[""']?(?:bearer|basic|token|api-?key)\s+)(?!(?:tokens?|auth|authentication)(?:\s|$))[^\s""',;\\$<{\[(][^\s""',;\\]*");
+        // The rest of a header with name=value pairs: up to a quote or the end of the line. A quoted value is part of it: a
+        // quote right after "=", closed before the next pair or never closed.
+        const string HeaderPairs = @"[^\r\n""'\\]*(?:(?<==)\\?""(?:[^""\\\r\n]*\\?""(?=\s*(?:[;,""'\\]|$))|[^""\r\n]*(?=[\r\n]|$))[^\r\n""'\\]*)*";
+        // Cookie: a=b; c="d". The whole list.
+        static readonly Regex CookieHeader = Rx(@"(?i)(\bcookie\\?[""']?\s*:\s*\\?[""']?)[^\s=;,""'\\]{1,128}=" + HeaderPairs);
+        const string AuthName = @"(?i)(\bauthorization\\?[""']?[ \t]*[:=][ \t]*\\?[""']?";
+        // Authorization: Digest username="x", response="y", and other schemes with pairs.
+        static readonly Regex AuthPairs = Rx(AuthName + @"[a-z][\w\-]{0,30}[ \t]+)(?=[a-z][\w\-]{0,30}=[^\s=>])" + HeaderPairs);
+        // Authorization: <value>, or with a scheme not named above. Only a value that does not look like a word or code:
+        // 8 characters or more with a digit, or 20 or more.
+        static readonly Regex AuthRaw = Rx(AuthName + @"(?:[a-z][\w\-]{0,30}[ \t]+)?)(?!https?://)(?=[^\s""',;\\]{20}|[^\s""',;\\0-9]{0,19}[0-9])[^\s""',;\\$<>{}()\[\]=][^\s""',;\\$<>{}()\[\]]{7,}(?=[\s""',;\\]|$)");
         static readonly Regex BearerToken = Rx(@"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{12,}=*");
         // Basic auth only for a base64 blob, so prose like "basic configuration" stays.
         static readonly Regex BasicAuth = Rx(@"(?i)\b(basic)\s+[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])");
@@ -1171,7 +1228,9 @@ namespace CcDash
         // A token as the user of a URL: a long one, or one with a known prefix. Runs after UrlCreds. A "?" or "#" ends the
         // host, so an e-mail address in a query is not a user.
         static readonly Regex UrlUserToken = Rx(@"(://)(?:[^\s:/@?#""'<>\\()\[\]]{21,}|(?:sk-|[sr]k_|gh[pousr]_|github_pat_|glpat-|npm_|xox[abprs]-|AKIA|AIza|eyJ)[^\s:/@?#""'<>\\()\[\]]*)(?=(?::(?:\[redacted\])?)?@)");
-        static readonly Regex FlagSecret = Rx(@"(?i)(--?(?:password|passwd|passphrase|pwd|token|secret|api-key|apikey|access-key|secret-key|encryption-key|client-secret)(?:=|\s+))(""[^""]*""|'[^']*'|\S+)");
+        static readonly Regex FlagSecret = Rx(@"(?i)(--?(?:password|passwd|passphrase|pwd|token|secret|api-key|apikey|access-key|secret-key|encryption-key|client-secret)(?:=|\s+))(""[^""]*""|'[^']*'|[""'][^\r\n]*|\S+)");
+        // Any other flag, when FlagIsSecret says so: --db_password x, -DbPassword x. One dash only after a space.
+        static readonly Regex FlagName = Rx(@"((?:(?<![A-Za-z0-9_\-])--|(?<=[ \t])-)([A-Za-z0-9][A-Za-z0-9_\-]{0,63})[ \t]+)(""[^""]*""|'[^']*'|[""'][^\r\n]*|[^\s\-=|;&<>""'][^\s]*)");
         // curl -u user:pw / --user user:pw, and sshpass -p pw gitleaks:allow (redaction pattern description)
         static readonly Regex UserPass = Rx(@"(?i)((?:\s|^)(?:-u|--user)(?:=|\s+)[""']?[^\s:""']+:)(""[^""]*""|'[^']*'|[^\s""']+)");
         static readonly Regex SshPass = Rx(@"(?i)(\bsshpass\s+-p\s*)(""[^""]*""|'[^']*'|\S+)");
@@ -1187,12 +1246,15 @@ namespace CcDash
             {
                 foreach (var r in SecretPatterns) s = r.Replace(s, "[redacted]");
                 s = AuthHeader.Replace(s, "$1[redacted]");
+                s = AuthPairs.Replace(s, "$1[redacted]");
+                s = AuthRaw.Replace(s, "$1[redacted]");
                 s = CookieHeader.Replace(s, "$1[redacted]");
                 s = BearerToken.Replace(s, "$1 [redacted]");
                 s = BasicAuth.Replace(s, "$1 [redacted]");
                 s = UrlCreds.Replace(s, "$1:[redacted]@");
                 s = UrlUserToken.Replace(s, "$1[redacted]");
                 s = FlagSecret.Replace(s, "$1[redacted]");
+                s = FlagName.Replace(s, m => FlagIsSecret(m.Groups[2].Value) ? m.Groups[1].Value + "[redacted]" : m.Value);
                 s = UserPass.Replace(s, "$1[redacted]");
                 s = SshPass.Replace(s, "$1[redacted]");
                 s = MysqlPass.Replace(s, "$1[redacted]");
@@ -2105,7 +2167,8 @@ namespace CcDash
             {
                 sid, root = S.RootOf(sid), live = live != null, pid = live?.Pid ?? 0, links = Links(sid),
                 name = live?.Name ?? m?.Name ?? Store.ProjectName(cwd),
-                cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,
+                cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd),
+                broadFolder = Store.IsBroadFolder(S.ProjCwd(sid, cwd), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,
                 status = live?.Status ?? "ended", group = live != null ? StatusGroup(live.Status) : "ended",
                 startedAt = live?.StartedAt > 0 ? live.StartedAt : first, firstStep = first, lastActivity = Math.Max(lastTs, live?.UpdatedAt ?? 0),
                 activeMs, steps = steps.Count, raw, weighted = Math.Round(weighted), valueUsd = Math.Round(value, 4),
