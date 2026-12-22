@@ -32,7 +32,7 @@ namespace CcDash
         /// <summary>Minutes between ingest passes when no page is open; 0 = off.</summary>
         public int BackgroundScanMinutes = 5;
         public double[] HeatThresholds = new double[] { 500, 2000, 5000 };
-        /// <summary>Working folder of the scheduled plan reading session (tools\Update-PlanReading.ps1); its sessions are hidden. Empty = none.</summary>
+        /// <summary>Working folder of the scheduled plan reading (tools\Update-PlanReading.ps1); its sessions are hidden. Empty = none.</summary>
         public string PlanReadingDir = "";
         /// <summary>Text file with one session id per line: sessions left out of the plan gauges. Empty or missing = none.</summary>
         public string ExcludedSessionsPath = "";
@@ -274,13 +274,23 @@ namespace CcDash
         public string StatePath => Path.Combine(Cfg.DataDir, "state.json");
         public string ProjectsDir => Path.Combine(Cfg.ClaudeDir, "projects");
 
-        /// <summary>Transcript folder of the plan reading session (with a trailing separator), or null. Scan skips it.</summary>
+        /// <summary>Transcript folder of the plan reading (with a trailing separator), or null. Scan skips it. Only older
+        /// versions left transcripts there: they started a session for each reading.</summary>
         public string HiddenProjectDir => string.IsNullOrEmpty(Cfg.PlanReadingDir) ? null
             : Path.Combine(ProjectsDir, EncodeProjectDir(Cfg.PlanReadingDir.TrimEnd('\\', '/'))) + Path.DirectorySeparatorChar;
 
-        /// <summary>True for the plan reading session's working folder (case-insensitive, trailing separator ignored).</summary>
+        /// <summary>True for the plan reading's working folder (case-insensitive, trailing separator ignored).</summary>
         public bool IsPlanReadingCwd(string cwd) =>
             !string.IsNullOrEmpty(Cfg.PlanReadingDir) && !string.IsNullOrEmpty(cwd) && ProjectKey(cwd) == ProjectKey(Cfg.PlanReadingDir);
+
+        /// <summary>True for plugins\data in the Claude Code folder and everything below it. Plugins start short background
+        /// runs of Claude Code there; nobody works there by hand.</summary>
+        public bool IsPluginDataCwd(string cwd)
+        {
+            if (string.IsNullOrEmpty(Cfg.ClaudeDir) || string.IsNullOrEmpty(cwd)) return false;
+            var data = ProjectKey(Path.GetFullPath(Path.Combine(Cfg.ClaudeDir, "plugins", "data")));
+            return (ProjectKey(cwd) + Path.DirectorySeparatorChar).StartsWith(data + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
 
         public Store(Config cfg, Pricing pricing)
         {

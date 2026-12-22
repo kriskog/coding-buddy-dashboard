@@ -50,7 +50,8 @@ namespace CcDash
                         StartedAt = J.Num(r, "startedAt"), UpdatedAt = J.Num(r, "updatedAt"), StatusUpdatedAt = J.Num(r, "statusUpdatedAt")
                     };
                     if (ls.Pid <= 0 || string.IsNullOrEmpty(ls.Sid) || !Alive(ls.Pid, ls.StartedAt)) continue;
-                    if (S.IsPlanReadingCwd(ls.Cwd)) continue; // the hidden plan reading session
+                    if (S.IsPlanReadingCwd(ls.Cwd)) continue; // the plan reading task's /usage command (or an older version's session)
+                    if (S.IsPluginDataCwd(ls.Cwd)) continue; // a plugin's own background run
                     list.Add(ls);
                 }
                 catch (Exception) { /* file being rewritten or not a session file */ }
@@ -112,9 +113,9 @@ namespace CcDash
             return (start, start + W);
         }
 
-        // ---------- real plan limits (written by tools/statusline.ps1) ----------
+        // ---------- real plan limits (written by tools/statusline.ps1 and tools/Update-PlanReading.ps1) ----------
 
-        /// <summary>One window of a reading. CapturedAt: when the plan reported this %; the status line keeps a window's
+        /// <summary>One window of a reading. CapturedAt: when the plan last reported this %; the status line keeps a window's
         /// older, higher reading and its time when a session repeats a stale one.</summary>
         public sealed class PlanWindow { public double UsedPct; public long ResetsAt, CapturedAt; }
         public sealed class PlanLimits { public long CapturedAt; public PlanWindow Five, Week; }
@@ -152,8 +153,9 @@ namespace CcDash
         // ---------- per-model weekly limits (data/ratelimits-models.json, written by tools/Update-PlanReading.ps1) ----------
 
         public sealed class ModelWindow { public string Name; public double UsedPct; public long ResetsAt; }
-        /// <summary>Week: the all-models weekly line of the same /usage run, or null. Always fresh, unlike the status line.</summary>
-        public sealed class ModelLimits { public long CapturedAt; public PlanWindow Week; public List<ModelWindow> Windows = new List<ModelWindow>(); }
+        /// <summary>FiveBefore, WeekBefore: the reading of the 5-hour window and the week from before /usage showed a lower % in
+        /// the same window (a limit reset), or null. ratelimits.json then has the lower one.</summary>
+        public sealed class ModelLimits { public long CapturedAt; public PlanWindow FiveBefore, WeekBefore; public List<ModelWindow> Windows = new List<ModelWindow>(); }
         ModelLimits _models;
         DateTime _modelsMtime;
         public string ModelLimitsPath => Path.Combine(C.DataDir, "ratelimits-models.json");
@@ -170,8 +172,12 @@ namespace CcDash
                 var r = doc.RootElement;
                 var p = new ModelLimits { CapturedAt = J.Num(r, "capturedAt") };
                 if (p.CapturedAt <= 0) return null;
-                var wk = PlanWin(r, "week", p.CapturedAt);
-                if (wk != null && wk.ResetsAt > 0) { wk.CapturedAt = p.CapturedAt; p.Week = wk; }
+                if (J.Obj(r, "before", out var before))
+                {
+                    // Their own times count: the per-model part can be older than they are.
+                    p.FiveBefore = PlanWin(before, "fiveHour", long.MaxValue);
+                    p.WeekBefore = PlanWin(before, "sevenDay", long.MaxValue);
+                }
                 if (r.TryGetProperty("windows", out var ws) && ws.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var w in ws.EnumerateArray())
@@ -228,7 +234,7 @@ namespace CcDash
         }
 
         // ---------- plan memory (data/plan-memory.json, written by the server) ----------
-        // Readings come only from Claude Code CLI sessions, so they can be rare. The memory keeps what one good
+        // Without the plan reading task, readings come only from CLI sessions, so they can be rare. The memory keeps what one good
         // reading taught us: the weekly reset time and the budget per window. A newer good reading replaces it.
 
         public sealed class PlanMemory
@@ -327,10 +333,10 @@ namespace CcDash
         }
 
         public string PlanJobPath => Path.Combine(C.DataDir, "plan-reading.json");
-        const int StuckRunsToWarn = 2;
+        const int UnreadableRunsToWarn = 2;
 
-        /// <summary>State of the scheduled plan reading job (tools\Update-PlanReading.ps1). Stuck after two runs in a row
-        /// where the hidden session sent no prompt: it waits at a startup prompt nobody can answer.</summary>
+        /// <summary>State of the scheduled plan reading job (tools\Update-PlanReading.ps1). Unreadable after two runs in a row
+        /// that did not find a limit line in the /usage text: one can be a network problem.</summary>
         public object PlanJob()
         {
             try
@@ -339,57 +345,55 @@ namespace CcDash
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllText(PlanJobPath));
                     var r = doc.RootElement;
-                    long runs = J.Num(r, "stuckCount"), since = J.Num(r, "stuckSince");
-                    if (runs >= StuckRunsToWarn && since > 0) return new { stuck = true, since, runs };
+                    long runs = J.Num(r, "unreadableCount"), since = J.Num(r, "unreadableSince");
+                    if (runs >= UnreadableRunsToWarn && since > 0) return new { unreadable = true, since, runs };
                 }
             }
-            catch (Exception) { /* damaged or being written: not stuck as far as we know */ }
-            return new { stuck = false, since = 0L, runs = 0L };
+            catch (Exception) { /* damaged or being written: no problem as far as we know */ }
+            return new { unreadable = false, since = 0L, runs = 0L };
         }
 
         /// <summary>Learns from the current reading without a page request (the server's background pass).</summary>
         public void LearnFromReading() => Remember(CurrentPlan(out _));
 
-        /// <summary>A weekly % that fell inside one window: only a limit reset does that. From, to: the readings before and
-        /// after it. SuggestedAt: a guess at the reset time, from the use since it at the learned budget.</summary>
-        public sealed class PlanDrop { public long From, To, ResetsAt, SuggestedAt; public double FromPct, ToPct; }
+        /// <summary>A % that fell inside one window: only a limit reset does that. Weekly: in the week, else in the 5-hour
+        /// window. From, to: the readings before and after it. SuggestedAt: a guess at the reset time, from the use since it
+        /// at the learned budget.</summary>
+        public sealed class PlanDrop { public bool Weekly; public long From, To, ResetsAt, SuggestedAt; public double FromPct, ToPct; }
         /// <summary>A drop smaller than this is rounding (/usage prints whole percents).</summary>
         const double DropPct = 3;
         /// <summary>/usage prints the reset to the minute in a named zone, the status line exactly: the same window within this.</summary>
         const long SameWindowMs = 90 * 60_000L;
 
-        /// <summary>The reading to use: the status line's, with its weekly window replaced by the /usage one when that is newer.
-        /// The status line never takes a lower % in the same window (an idle session repeats an old reading), so after a
-        /// limit reset only /usage shows the new %. A lower /usage % is used once a reset between the two is recorded;
-        /// until then the status line's reading stays, and drop says what fell.</summary>
+        /// <summary>The reading to use: ratelimits.json, which the status line and /usage both write (tools/Plan-Reading.ps1 has
+        /// the rule). After a limit reset it has the lower % of /usage. That one is used once a reset between it and the
+        /// reading before it is recorded, because the use from before the reset would give a far too high budget.
+        /// Until then the reading from before the fall stays, and drop says what fell.</summary>
         public PlanLimits CurrentPlan(out PlanDrop drop)
         {
             drop = null;
             var p = ReadPlanLimits();
-            var fresh = ReadModelLimits()?.Week;
-            var st = p?.Week;
-            if (fresh == null || fresh.CapturedAt <= (st?.CapturedAt ?? 0)) return p;
-            PlanWindow week;
-            if (st == null || st.ResetsAt <= 0 || fresh.ResetsAt - st.ResetsAt > SameWindowMs) week = fresh; // none, or a later window
-            else if (st.ResetsAt - fresh.ResetsAt > SameWindowMs) week = st;                                // /usage is behind
-            else
+            var m = ReadModelLimits();
+            if (p == null || m == null) return p;
+            bool weekFell = FellUnrecorded(p.Week, m.WeekBefore), fiveFell = FellUnrecorded(p.Five, m.FiveBefore);
+            if (!weekFell && !fiveFell) return p;
+            var before = weekFell ? m.WeekBefore : m.FiveBefore;
+            var after = weekFell ? p.Week : p.Five;
+            // One reset clears both windows, so it came after the later one of the two readings before it.
+            long from = weekFell && fiveFell ? Math.Max(before.CapturedAt, m.FiveBefore.CapturedAt) : before.CapturedAt;
+            drop = new PlanDrop
             {
-                // Same window: keep the status line's exact reset time.
-                var same = new PlanWindow { UsedPct = fresh.UsedPct, ResetsAt = st.ResetsAt, CapturedAt = fresh.CapturedAt };
-                if (fresh.UsedPct >= st.UsedPct || ResetIn(st.CapturedAt, fresh.CapturedAt) > 0) week = same;
-                else if (fresh.UsedPct > st.UsedPct - DropPct) week = st; // rounding: keep the exact one
-                else
-                {
-                    week = st;
-                    drop = new PlanDrop
-                    {
-                        From = st.CapturedAt, To = fresh.CapturedAt, ResetsAt = st.ResetsAt, FromPct = st.UsedPct, ToPct = fresh.UsedPct,
-                        SuggestedAt = SuggestResetTime(st.CapturedAt, fresh.CapturedAt, fresh.UsedPct, Memory().WeekBudgetUsd)
-                    };
-                }
-            }
-            return new PlanLimits { CapturedAt = Math.Max(p?.CapturedAt ?? 0, week.CapturedAt), Five = p?.Five, Week = week };
+                Weekly = weekFell, From = from, To = after.CapturedAt, ResetsAt = after.ResetsAt, FromPct = before.UsedPct, ToPct = after.UsedPct,
+                SuggestedAt = SuggestResetTime(from, after.CapturedAt, after.UsedPct, weekFell ? Memory().WeekBudgetUsd : Memory().FiveBudgetUsd)
+            };
+            return new PlanLimits { CapturedAt = p.CapturedAt, Five = fiveFell ? m.FiveBefore : p.Five, Week = weekFell ? m.WeekBefore : p.Week };
         }
+
+        /// <summary>True when a window's % is clearly lower than the reading before it in the same window, and no reset
+        /// between the two is recorded.</summary>
+        bool FellUnrecorded(PlanWindow w, PlanWindow before) =>
+            w != null && before != null && Math.Abs(w.ResetsAt - before.ResetsAt) <= SameWindowMs && before.CapturedAt < w.CapturedAt &&
+            w.UsedPct <= before.UsedPct - DropPct && ResetIn(before.CapturedAt, w.CapturedAt) == 0;
 
         /// <summary>Walks back from the reading after the drop until the use reaches its % at the budget: the reset came
         /// just before that step. Without a budget, or when the use never reaches it: just after the reading before.</summary>
@@ -871,7 +875,7 @@ namespace CcDash
                 {
                     fiveHour = WindowSummary(plan?.Five, FiveHourMs, five.start, five.end, five.end > 0, mem.FiveBudgetUsd, C.FiveHourBudgetUsd, now, fiveHour: true),
                     weekly = WindowSummary(plan?.Week, WeekMs, week.start, week.end, true, mem.WeekBudgetUsd, C.WeeklyBudgetUsd, now),
-                    planDrop = drop == null ? null : new { from = drop.From, to = drop.To, fromPct = drop.FromPct, toPct = drop.ToPct, suggestedAt = drop.SuggestedAt },
+                    planDrop = drop == null ? null : new { weekly = drop.Weekly, from = drop.From, to = drop.To, fromPct = drop.FromPct, toPct = drop.ToPct, suggestedAt = drop.SuggestedAt },
                     weeklyAnchorSet = mem.WeekAnchor > 0 || J.ParseTs(C.WeeklyResetAnchorUtc) > 0 || (plan?.Week != null && plan.Week.ResetsAt > now),
                     models = ModelSummaries(now),
                     fableWeight = C.FableWeight,

@@ -13,13 +13,14 @@
     - ProtectFolder: only you, SYSTEM and Administrators keep access to this folder, so no other account can change the
       scripts that run as you.
     - Firewall: a Windows Firewall rule that blocks the dashboard's port for other computers (administrator rights).
-    - PlanReading: a scheduled task that gets a plan reading once an hour. It uses a little of your plan quota.
+    - PlanReading: a scheduled task that reads your plan percentages once an hour with Claude Code's /usage command.
+      It sends no prompt to a model and uses no plan quota.
 .PARAMETER StartAtLogon
     Registers the logon task and starts the dashboard.
 .PARAMETER StatusLine
     Adds the status line that records the plan percentages.
 .PARAMETER PlanReading
-    Registers the hourly plan reading task. Prints one command that you must run once by hand (folder trust).
+    Registers the hourly plan reading task.
 .PARAMETER ProtectFolder
     Removes the access of other accounts to this folder. To undo it: icacls <folder> /reset
 .PARAMETER Port
@@ -64,14 +65,12 @@ $root = $PSScriptRoot
 $startScript = Join-Path $root 'Start-Dashboard.ps1'
 $planScript = Join-Path $root 'tools\Update-PlanReading.ps1'
 $statusScript = Join-Path $root 'tools\statusline.ps1'
-$planDir = Join-Path $root '.plan-reading'
 . (Join-Path $root 'tools\Instance.ps1')
 . (Join-Path $root 'tools\Folder-Access.ps1')
 $planTaskName = if ($TaskName) { "$TaskName - plan reading" } else { Get-DashboardTaskName $planScript ' - plan reading' }
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $startScript }
 $ruleName = 'Coding Buddy Dashboard - block inbound'
 function ConvertTo-Quoted([string]$s) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
-$trustCommand = "Set-Location -LiteralPath $(ConvertTo-Quoted $planDir); claude --model haiku --no-chrome `"hi`""
 $unblockCommand = "Get-ChildItem -LiteralPath $(ConvertTo-Quoted $root) -Recurse -File | Unblock-File"
 
 $cfg = @{}
@@ -285,7 +284,7 @@ if ($Check) {
     }
     $reading = Join-Path $dataDir 'ratelimits.json'
     if (Test-Path -LiteralPath $reading) { Write-State 'OK' "Last plan reading: $((Get-Item -LiteralPath $reading).LastWriteTime.ToString('yyyy-MM-dd HH:mm'))" }
-    else { Write-State 'OPTION' 'No plan reading yet: it comes with the first reply in a terminal session of Claude Code' }
+    else { Write-State 'OPTION' 'No plan reading yet: it comes with the first run of the plan reading task, or with the first reply in a terminal session of Claude Code' }
     exit $(if ($script:missing) { 1 } else { 0 })
 }
 
@@ -353,7 +352,7 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
     }
     else { $StartAtLogon = Read-YesNo 'Start the dashboard hidden at every logon?' }
     $StatusLine = Read-YesNo "Record your plan percentages with a Claude Code status line? (changes only the `"statusLine`" entry in $settingsPath)"
-    $PlanReading = Read-YesNo 'Get a plan reading every hour in the background? (uses a little of your plan quota)'
+    $PlanReading = Read-YesNo 'Read your plan percentages every hour in the background? (runs the /usage command of Claude Code; uses no plan quota)'
     if ((Get-FirewallState) -in 'none', 'port') { $Firewall = Read-YesNo "Close port $activePort to other computers with a Windows Firewall rule? (asks for administrator rights)" }
 }
 
@@ -413,7 +412,7 @@ if ($portChanged) {
 if ($StatusLine) {
     switch (Get-StatusLineState $settings) {
         'ours' { Write-Host 'The status line is set already.' }
-        'other' { Write-Warning "$settingsPath has a status line of your own, so it was not changed. The dashboard then shows estimates only, or the plan reading task's weekly numbers." }
+        'other' { Write-Warning "$settingsPath has a status line of your own, so it was not changed. Without the plan reading task (-PlanReading), the dashboard then shows estimates only." }
         { $_ -in 'none', 'stale' } {
             if ($null -eq $settings) { $settings = [Text.Json.Nodes.JsonObject]::new() }
             $entry = [Text.Json.Nodes.JsonObject]::new()
@@ -445,11 +444,5 @@ if ($StartAtLogon) {
 elseif (-not (Test-InstanceRunning $dataDir)) { Write-Host "Start the dashboard by hand with: pwsh -File `"$startScript`"" }
 
 if ($PlanReading) {
-    [void][IO.Directory]::CreateDirectory($planDir)
     & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -TaskName $planTaskName
-    Write-Host ''
-    $lineState = try { Get-StatusLineState (Read-Settings) } catch { 'other' }
-    if ($lineState -ne 'ours') { Write-Warning 'The plan reading task gets the 5-hour and weekly percentages through the status line (-StatusLine). Without it, it records only the weekly numbers of the /usage command.' }
-    Write-Host 'One step is left for you. Run this in a terminal, accept the folder trust question, then close the session:'
-    Write-Host "  $trustCommand"
 }

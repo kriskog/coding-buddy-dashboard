@@ -20,7 +20,7 @@ It is an unofficial project. It is not made by, affiliated with or endorsed by A
 
 > **All dollar amounts are API list prices, not what you pay.** Every value in the dashboard (session value, window value, re-cache cost, report totals) is token count × the per-token API price in `pricing.json`. It shows what the same usage would cost if you paid for it per token through the Anthropic API. With a subscription you pay a fixed price. The values only tell you how heavy the usage is, and how much of the plan's usage windows it is likely to take.
 
-Everything stays on the machine. The dashboard reads the transcripts Claude Code already writes, keeps a small derived store in `./data`, and serves the UI on `http://localhost:8787` only. It has no telemetry, no CDN and no external fonts, and the dashboard itself never calls any API. PowerShell itself sends basic usage telemetry to Microsoft at start-up, unless you set the environment variable `POWERSHELL_TELEMETRY_OPTOUT` to `1` in Windows. One part of the dashboard uses the network, and it is optional: the plan reading task (setup step 5) runs Claude Code once an hour, which talks to Anthropic like any other session and uses a little of your plan quota.
+Everything stays on the machine. The dashboard reads the transcripts Claude Code already writes, keeps a small derived store in `./data`, and serves the UI on `http://localhost:8787` only. It has no telemetry, no CDN and no external fonts, and the dashboard itself never calls any API. PowerShell itself sends basic usage telemetry to Microsoft at start-up, unless you set the environment variable `POWERSHELL_TELEMETRY_OPTOUT` to `1` in Windows. One part of the dashboard uses the network, and it is optional: the plan reading task (setup step 5) runs Claude Code's `/usage` command once an hour. Claude Code then asks Anthropic for your plan limits. No prompt goes to a model, and no plan quota is used.
 
 ## Requirements
 
@@ -75,13 +75,42 @@ These steps do the same without `Setup.ps1`, and explain each part.
    pwsh -File "$HOME\coding-buddy-dashboard\tools\Register-StartupTask.ps1" -Start
    ```
 
-5. Add the status line to `~/.claude/settings.json`, so the plan gauges show percentages. Use the folder from step 2:
+5. Let the plan gauges show percentages. There are two sources, and you can use one or both: the plan reading task (every hour, whole percentages) and the status line (during terminal sessions, more exact). [Plan gauges](#plan-gauges) says how they mix.
+
+   **The plan reading task.** Register it in the dashboard folder:
+
+   ```powershell
+   pwsh -File .\tools\Register-PlanReadingTask.ps1 -Start
+   ```
+
+   Every hour (`-EveryMinutes` to change it) it runs `claude --safe-mode --no-session-persistence -p /usage` and reads the 5-hour window, the week and the weekly limits per model (for example "Fable weekly") from the text. That takes some seconds. Claude Code uses its own login and asks Anthropic for the limits. No prompt goes to a model, no plan quota is used, no 5-hour window starts, no plugins or hooks run, and no transcript is written. So the task also runs when you did not use Claude Code: use on claude.ai or another computer moves the limits too. It never reads the credentials itself.
+
+   The command runs in `.plan-reading`, an empty, git-ignored folder in the dashboard folder. The dashboard hides everything from that folder, so the run does not show in the live list. The task runs only while you are logged on. Both tasks start through `conhost.exe --headless`, so no window opens, also with Windows Terminal as the default terminal. To remove the task, run the script with `-Unregister`. To read at once, run `pwsh -File .\tools\Update-PlanReading.ps1`.
+
+   Each run writes one result to `data\plan-reading.log`:
+
+   | Result | Meaning |
+   |---|---|
+   | `updated` | A percentage or a window changed |
+   | `unchanged` | The plan reports the same as the stored reading. Only the time of the reading is renewed |
+   | `unreadable` | A limit line is missing or has another form. The log names the line. Nothing stored for that limit changes, and the lines that can be read are still used |
+   | `failed` | The files in `data\` could not be written |
+
+   A run that starts while another one is going prints `skipped`, and does not log it.
+
+   After two `unreadable` runs in a row, the weekly gauge shows "Plan reading cannot read /usage since …". The next good run clears it. Causes: Claude Code is not signed in or offline, it is an old version without these options, or an update changed the text. To see what it prints, run this in PowerShell (Git Bash changes `/usage` to a path, and then it goes to a model as a prompt):
+
+   ```powershell
+   claude --safe-mode --no-session-persistence -p /usage
+   ```
+
+   **The status line.** Add it to `~/.claude/settings.json`. Use the folder from step 2:
 
    ```json
    "statusLine": { "type": "command", "command": "pwsh -NoProfile -File \"C:/Users/<user>/coding-buddy-dashboard/tools/statusline.ps1\"" }
    ```
 
-   Only the terminal version of Claude Code (CLI) runs the status line. The desktop app does not. One reading is enough: the dashboard remembers the weekly reset time and a budget per window from it (see [Plan gauges](#plan-gauges)). If you work in the desktop app, start one short CLI session to get the first reading, and again now and then to recalibrate:
+   Only the terminal version of Claude Code (CLI) runs the status line. The desktop app does not. One reading is enough: the dashboard remembers the weekly reset time and a budget per window from it (see [Plan gauges](#plan-gauges)). If you work in the desktop app and do not use the plan reading task, start one short CLI session to get the first reading, and again now and then to recalibrate:
 
    ```powershell
    claude "hi"
@@ -89,22 +118,7 @@ These steps do the same without `Setup.ps1`, and explain each part.
 
    After the first reply, check that `data\ratelimits.json` exists. `data\` is git-ignored, so the readings stay on this computer.
 
-   To get readings automatically, first trust the folder of the hidden session (accept the question, then close the session), and then register the plan reading task. Run both in the dashboard folder:
-
-   ```powershell
-   New-Item -ItemType Directory -Force .plan-reading | Out-Null
-   Push-Location .plan-reading; claude --model haiku --no-chrome "hi"; Pop-Location
-   ```
-
-   ```powershell
-   pwsh -File .\tools\Register-PlanReadingTask.ps1 -Start
-   ```
-
-   Every hour (`-EveryMinutes` to change it) it starts a hidden `claude --model haiku` session (every model gets the plan reading, and Haiku costs the least), waits up to 30 s for a new reading, then closes it. It also closes any process started during the run that has the task's prompt text in its command line, in case a session left the process tree (for example when Windows Terminal takes over a console started by hand). An hour with no Claude Code use since the last run is skipped, so the task does not start a 5-hour window by itself or spend quota while you are away. Each run that goes ahead uses a little quota. The session starts in `.plan-reading`. The folder is git-ignored and inside this folder. Claude Code asks "Do you trust this folder?" for it even when you trust the repo folder, and a hidden session cannot answer. That is what the first command above is for. Use the same path spelling as the task (trust seems to be stored per path as typed, so the same folder spelled with different upper and lower case can count as two folders). The `stuck` message prints the exact command. Its transcripts get their own project, and the dashboard hides them from sessions, reports and the live list. Their value is not in the window gauges either; at Haiku prices that is under a cent per run. The task runs only while you are logged on, because it uses your Claude Code login. It never reads the credentials. Results are in `data\plan-reading.log`. To remove the task, run it with `-Unregister`. Both tasks start through `conhost.exe --headless`, and so does the hidden session itself, so no window opens, also with Windows Terminal as the default terminal. Each run logs `updated`, `unchanged` (the session ran, same %), `stuck` or `skipped`. A run is `stuck` when the hidden session sends no prompt, because it waits at a startup prompt nobody can answer (folder trust, a new dialog after an update, or a login). After two stuck runs in a row, the weekly gauge shows "Plan reading stuck since …". To see and answer the prompt, run `claude --model haiku --no-chrome "hi"` once in a terminal in the `.plan-reading` folder (the same folder and model as the task). The next good run clears the warning.
-
-   Each run also runs `claude -p /usage` (a local command, no model call) in the same folder. The status line gets only the all-models windows, but `/usage` also lists per-model weekly limits, such as `Current week (Fable): 45% used`. The run writes those lines to `data\ratelimits-models.json`, and the dashboard shows one more gauge for each, for example "Fable weekly". That gauge shows the plan's % at the time of the reading, and the value of that model's steps on this computer in the window. Use since the reading is shown as "+$… since" and is not added to the %. A window whose reset has passed shows "reset since the last reading" until the next run. The parser depends on the `/usage` text. If Claude Code changes that text, the log shows `per model: no reading from /usage`, and the gauge keeps the last reading. Use `-UsageCommand ''` to turn this step off.
-
-6. Optional: put personal settings (port, budgets, weekly reset time) in `config.local.json`. It uses the same keys as `config.json` and git ignores it. Budgets and the reset time here are only used until the first status line reading. Restart the dashboard after a change.
+6. Optional: put personal settings (port, budgets, weekly reset time) in `config.local.json`. It uses the same keys as `config.json` and git ignores it. Budgets and the reset time here are only used until the first plan reading. Restart the dashboard after a change.
 
 7. Optional, recommended: block the port in Windows Firewall, with `pwsh -File .\Setup.ps1 -Firewall` or by hand. See [Close the port to the network](#close-the-port-to-the-network).
 
@@ -179,7 +193,7 @@ Skip the steps for parts you did not set up.
 3. Remove the firewall rule (see [Close the port to the network](#close-the-port-to-the-network)).
 4. In the browser, clear the site data for `localhost:8787` (access token, pins, incognito names, panel sizes).
 5. Delete the dashboard folder. It holds the store (`data\`), so this also deletes the counts. If you set another `dataDir`, delete that folder too.
-6. The plan reading task leaves small transcripts in `~/.claude/projects`, in the folder whose name ends in `--plan-reading`. You can delete that folder.
+6. Older versions of the plan reading task started a session for each reading. They left small transcripts in `~/.claude/projects`, in the folder whose name ends in `--plan-reading`. If you have that folder, you can delete it.
 
 ### Troubleshooting
 
@@ -196,7 +210,7 @@ The first start reads all transcripts. On a large history (hundreds of MB) that 
 
 **Live**
 - 5-hour and weekly gauges. Each window's estimated value against your budget (see below).
-- Sessions. Live sessions come from `~/.claude/sessions/<pid>.json` (only running processes), and the 30 latest sessions that ended in the last 7 days are listed too. For each session: status, model, output tokens/min, total tokens, estimated value and context size.
+- Sessions. Live sessions come from `~/.claude/sessions/<pid>.json` (only running processes), and the 30 latest sessions that ended in the last 7 days are listed too. For each session: status, model, output tokens/min, total tokens, estimated value and context size. Not listed as live: the run of the plan reading task, and sessions in `plugins\data` of the Claude Code folder, where plugins start their own short background runs.
 - Resizable panels. Drag the gap between Sessions and the right column, between Changes and Activity, or above the bottom row (or focus the handle and use the arrow keys). A double-click resets it. Sizes are kept per browser; windows narrower than 1100 px have no handles.
 - Pinned sessions. "Pin" on a card keeps the session in the live list after it ends, with no time limit. If the chat goes on in a new transcript, the pin follows it. Pins are kept per browser.
 - Incognito sessions. Click a session, then "Incognito", to show it under your own name, project, folder, description and amount (an empty amount or folder is hidden). Untick a field to show its real value; "Show the real amount in reports" keeps the amount hidden only in the live view. It covers the chat and its forks on the cards, in the session panel, in the prompt cache list and in the reports. The diff, activity feed and edited files leave them out completely. "Also hide the real project" removes the project's rows from the reports, and its files and diffs, also for other sessions in it. Totals still include the session. The real data stays in the store and in the API; the page masks it, per browser. It is for screen sharing, not access control: anyone with the access token gets the real data.
@@ -221,9 +235,21 @@ The first start reads all transcripts. On a large history (hundreds of MB) that 
 
 ## Plan gauges
 
-### Real readings from the status line
+### Real readings from /usage and the status line
 
-The Claude Code CLI sends the plan's own 5-hour and weekly percentages to a status line command (on a subscription, after the first reply in a session). The desktop app does not run status line commands. `tools/statusline.ps1` writes the percentages to `data/ratelimits.json` and prints a short status line. Each new reading also goes to `data/ratelimits-history.jsonl`, one JSON line with the same fields (`capturedAt`, `fiveHour`, `sevenDay`; `usedPct`, `resetsAt` and the window's own `capturedAt`, which stays at the time of a kept older reading; times in Unix ms), so the % at a past time can be looked up later. Past about 4 MB the older half is dropped. It makes no network calls and reads no credentials. Setup: step 5 above.
+The plan reading task (setup step 5) runs Claude Code's `/usage` command every hour. It writes the 5-hour and weekly percentages to `data/ratelimits.json`, and the weekly limits per model to `data/ratelimits-models.json`.
+
+The Claude Code CLI also sends the plan's own 5-hour and weekly percentages to a status line command (on a subscription, after the first reply in a session). The desktop app does not run status line commands. `tools/statusline.ps1` writes the percentages to the same `data/ratelimits.json` and prints a short status line. Each new reading also goes to `data/ratelimits-history.jsonl`, one JSON line with the same fields (`capturedAt`, `fiveHour`, `sevenDay`; `usedPct`, `resetsAt` and the window's own `capturedAt`, which stays at the time of a kept older reading; times in Unix ms), so the % at a past time can be looked up later. Past about 4 MB the older half is dropped. The status line script makes no network calls and reads no credentials.
+
+The two sources mix like this, for the 5-hour window and the week separately (the code is in `tools/Plan-Reading.ps1`):
+
+- A later window replaces an earlier one. Two reset times at most 90 minutes apart are the same window, because `/usage` prints the time as text. The stored reset time stays, as it can be the exact one from the status line.
+- In the same window, the status line only raises the %. An idle session repeats its old reading, so a lower % from it means nothing.
+- In the same window, a `/usage` % less than 1 point from the stored one agrees with it. The stored % stays, because the status line can give decimals and `/usage` gives whole percentages. Only the time of the reading is renewed, with no new line in the history.
+- Any other `/usage` % replaces the stored one, also a lower one. `/usage` is fresh on every run, so a % that fell is a limit reset (see [Limit resets](#limit-resets)). After a fall, a status line % up to the one before the fall can be an old one, so it is not used until the window ends or `/usage` passes that %.
+- A line of `/usage` that cannot be read changes nothing.
+
+The weekly limits per model come only from `/usage`, and each gets its own gauge, for example "Fable weekly". That gauge shows the plan's % at the time of the reading, and the value of that model's steps on this computer in the window. Use since the reading is shown as "+$… since" and is not added to the %. A window whose reset has passed shows "reset since the last reading" until the next run.
 
 With a current reading, a gauge uses the plan's window bounds and its %, plus the value used since the reading. The budget for that part comes from the reading: value in the window up to the reading divided by the % reported. Readings under 5 % are too coarse for a budget.
 
@@ -233,7 +259,7 @@ The dashboard keeps what a reading taught it in `data/plan-memory.json`:
 - **Weekly budget.** The last budget from a reading of 5 % or more. A newer good reading replaces it.
 - **5-hour budget.** The median of the budgets from the last 20 windows, one per window (the last reading of 5 % or more in that window). One window with much use elsewhere then cannot take over.
 
-When the reading is out of date (window reset, no CLI session since), the gauge shows an estimate, marked with `~`, at the remembered budget. The 5-hour window has no fixed start: it opens with your first message after the previous window ended, and the dashboard follows that from the transcripts.
+When the reading is out of date (window reset, no reading since), the gauge shows an estimate, marked with `~`, at the remembered budget. The 5-hour window has no fixed start: it opens with your first message after the previous window ended, and the dashboard follows that from the transcripts.
 
 The plan's % counts all use of your account, but the dashboard sees only Claude Code on this computer. So the budget from a reading builds in how your use was split at that time, and the estimate is right only while the split stays the same. A new reading corrects it.
 
@@ -276,9 +302,9 @@ Times are ISO; a time without an offset is UTC. `rate` is above 0 and at most 10
 
 Some plans offer a one-time reset that clears the 5-hour and weekly use, Fable included, but keeps the reset times. Counted from the start of the window, the use before the reset would go against a much lower %, and the learned budget would be far too high until the window resets. So the dashboard needs to know when it happened.
 
-Within one weekly window the plan's % only goes up, so a % that fell means a reset. The status line cannot show that: it never takes a lower % in the same window, because an idle session repeats its old reading. The scheduled plan reading job (`tools/Update-PlanReading.ps1`) can: it also keeps the `Current week (all models)` line of `/usage`, which is fresh on every run. When that % is 3 points or more below the status line's for the same window, a note shows next to the gauges, for example "Weekly % fell from 60% to 5%. Limit reset used?". **Record reset…** asks for the time (HH:MM), between the two readings. The suggested time is where the use since then matches the new % at the learned budget. **Not a reset** hides the note for that drop, in this browser only (local storage). So the note comes with the first job run after the reset, at most an hour later if Claude Code was in use; until then, the gauges show the old %. A newer `/usage` weekly reading that is not lower is used as the weekly reading too.
+Within one window the plan's % only goes up, so a % that fell means a reset. The status line cannot show that: it never takes a lower % in the same window, because an idle session repeats its old reading. The plan reading task can, because `/usage` is fresh on every run. It writes the lower % to `ratelimits.json`, and keeps the reading from before the fall as `before` in `ratelimits-models.json`. When the % fell by 3 points or more, a note shows next to the gauges, for example "Weekly % fell from 60% to 5%. Limit reset used?" (or "5-hour % fell", when only that window shows it). **Record reset…** asks for the time (HH:MM), between the two readings. The suggested time is where the use since then matches the new % at the learned budget. **Not a reset** hides the note for that drop, in this browser only (local storage). So the note comes with the first task run after the reset, at most an hour later. Until you record the reset, the gauges keep the old, higher %.
 
-The page lists the recorded resets of the last 7 days, each with an **undo** link. A window that holds a recorded reset counts its value from the reset on, for the budgets and for the gauges, and the lower `/usage` % becomes the weekly reading. When you record or remove a reset, the 5-hour budgets learned for windows that hold that time are dropped, except the current one, which the current reading learns again. Until the next 5-hour reading, the 5-hour gauge shows the use since the reset at the learned budget, marked with `~`, and a per-model gauge shows 0 % until the next `/usage` run. The resets are kept in `data/plan-resets.json` for 30 days (at most 50); a new one can be at most 7 days old, the length of the longest window. This is the only thing the page writes on the server: a `POST` to `/api/plan-reset` with the token.
+The page lists the recorded resets of the last 7 days, each with an **undo** link. A window that holds a recorded reset counts its value from the reset on, for the budgets and for the gauges, and the lower `/usage` % becomes the reading. When you record or remove a reset, the 5-hour budgets learned for windows that hold that time are dropped, except the current one, which the current reading learns again. If there is no reading after the reset yet, the 5-hour gauge shows the use since the reset at the learned budget, marked with `~`, and a per-model gauge shows 0 % until the next `/usage` run. The resets are kept in `data/plan-resets.json` for 30 days (at most 50); a new one can be at most 7 days old, the length of the longest window. This is the only thing the page writes on the server: a `POST` to `/api/plan-reset` with the token.
 
 ### Budgets (fallback before the first reading)
 
@@ -306,7 +332,7 @@ Calibrate again now and then. Usage outside Claude Code (for example claude.ai c
 | `config.json` | Shared defaults |
 | `config.local.json` | Your overrides (git-ignored) |
 | `pricing.json` | List prices per model |
-| `data/` | Derived store: `steps.tsv`, `events.tsv`, `sessions.json`, `state.json`, `ratelimits.json` and `plan-memory.json` (plan readings, and the plan rate ranges the budgets were learned with), `ratelimits-history.jsonl` (every reading, one JSON line each, up to about 4 MB), `ratelimits-models.json` (per-model and all-models weekly limits from `/usage`), `plan-resets.json` (recorded limit resets; a damaged one is kept as `plan-resets.json.bad`), `plan-reading.json` and `plan-reading.log` (plan reading task), and the access `token` (git-ignored, private ACL) |
+| `data/` | Derived store: `steps.tsv`, `events.tsv`, `sessions.json`, `state.json`, `ratelimits.json` and `plan-memory.json` (plan readings, and the plan rate ranges the budgets were learned with), `ratelimits-history.jsonl` (every reading, one JSON line each, up to about 4 MB), `ratelimits-models.json` (per-model weekly limits from `/usage`, and the reading from before a % fell), `plan-resets.json` (recorded limit resets; a damaged one is kept as `plan-resets.json.bad`), `plan-reading.json` and `plan-reading.log` (plan reading task), and the access `token` (git-ignored, private ACL) |
 | `Setup.ps1`, `SETUP.md` | Setup, check and uninstall; the steps for people and agents |
 | `tools/Start-Demo.ps1` | Runs the dashboard on made-up data (needs Git) |
 | `tools/Instance.ps1` | The one-dashboard-per-data-folder lock, shared by the start, setup and open scripts |
@@ -319,9 +345,10 @@ Calibrate again now and then. Usage outside Claude Code (for example claude.ai c
 | `tools/Browser.ps1` | Browser lookup shared by the start and open scripts |
 | `tools/statusline.ps1` | Status line command that records the plan percentages |
 | `tools/Folder-Access.ps1` | Finds and removes the access of other accounts to this folder (used by `Setup.ps1`) |
-| `tools/Update-PlanReading.ps1` | Gets a plan reading from a short hidden CLI session |
+| `tools/Update-PlanReading.ps1` | Gets a plan reading from Claude Code's `/usage` command |
+| `tools/Plan-Reading.ps1` | Reads the `/usage` text and mixes it with the status line's readings (used by the two scripts) |
 | `tools/Register-PlanReadingTask.ps1` | Registers or removes the hourly plan reading task |
-| `.plan-reading/` | Working folder of the hidden plan reading session (git-ignored) |
+| `.plan-reading/` | Empty working folder of the plan reading task (git-ignored) |
 | `tools/Lint.ps1` | Runs PSScriptAnalyzer and ESLint (settings in the repo root) |
 
 The store keeps token counts, timestamps, model names, project paths, tool names and edited file paths. For each session it also keeps the title, the Git branch, the path of the transcript and the links to forks and continued chats. It does not keep prompt or reply text, but a title can say what a session was about. Claude Code deletes transcripts after 30 days by default (`cleanupPeriodDays`), but the derived store keeps its counts after that.
@@ -332,7 +359,7 @@ The store keeps token counts, timestamps, model names, project paths, tool names
 |---|---|
 | Reads | Transcripts in `~/.claude/projects`, the live session files in `~/.claude/sessions`, and the Git repositories your sessions work in (read-only, for the diff panel). Your excluded sessions list, if you set one |
 | Writes | `data\` (or your `dataDir`). In the browser: local storage for `localhost:8787` |
-| Writes, only if you set it up | `.plan-reading\`, the transcripts of the plan reading sessions in `~/.claude/projects`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files |
+| Writes, only if you set it up | `.plan-reading\`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files |
 
 It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port in the dashboard's own `config.local.json`.
 
@@ -349,7 +376,7 @@ pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 - Only one dashboard can run per data directory (named mutex).
 - Every response has a CSP with `connect-src 'self'` and `default-src 'none'`, so the page cannot load or send anything off-host.
 - The server code opens no outbound sockets. The only child process it starts is local `git` (`rev-parse`, `diff`, `ls-files`, `config --get-regexp`), and none of those commands touch a remote. `Test-NoEgress.ps1 -Watch` checks this at runtime (it looks once a second, so it can miss a very short connection). For a repository whose Git config includes other files or names a network path, the dashboard runs no `git diff` at all.
-- The optional plan reading task (`tools/Update-PlanReading.ps1`) is separate from the server and does reach the network: it starts a hidden Claude Code session (Haiku) with a one-line prompt, which goes to Anthropic and uses a little plan quota. It skips the run when there was no Claude Code activity since the last one. It reads no credentials itself; Claude Code uses its own login. Leave the task unregistered (or run `Register-PlanReadingTask.ps1 -Unregister`) to keep the setup fully offline.
+- The optional plan reading task (`tools/Update-PlanReading.ps1`) is separate from the server and does reach the network: once an hour it runs Claude Code's `/usage` command, which asks Anthropic for your plan limits. It sends no prompt to a model, and nothing about your sessions from this dashboard. It reads no credentials itself; Claude Code uses its own login. Leave the task unregistered (or run `Register-PlanReadingTask.ps1 -Unregister`) to keep the setup fully offline.
 
 ### Close the port to the network
 

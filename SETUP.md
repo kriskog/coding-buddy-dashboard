@@ -33,7 +33,7 @@ This changes nothing. `MISSING` lines must be fixed first; each one says how. `O
 |---|---|---|
 | `-StartAtLogon` | Starts the dashboard now, and hidden at every logon | One scheduled task, no admin rights. Its name has the user's name in it, so each user of a shared computer can have one |
 | `-StatusLine` | Records your plan percentages for the gauges | Adds `statusLine` to Claude Code's `settings.json` and changes no other entry. It makes no copy of the file. It never replaces a status line you already have |
-| `-PlanReading` | Gets a new plan reading every hour | One scheduled task that starts a short Haiku session. It uses a little of the plan quota, and only when Claude Code was used in that hour. Needs `-StatusLine` for the 5-hour and weekly percentages |
+| `-PlanReading` | Gets a new plan reading every hour | One scheduled task that runs Claude Code's `/usage` command for some seconds. It talks to Anthropic with the user's Claude Code login, but sends no prompt to a model and uses no plan quota. It works with or without `-StatusLine` |
 | `-ProtectFolder` | Lets only the user, SYSTEM and Administrators use this folder | Needed only when `-Check` says that other accounts can change the files. No admin rights, unless the folder was made as administrator: then the message has one command to run first. To undo it: `icacls <folder> /reset` |
 | `-Firewall` | Closes the dashboard's port to other computers | One Windows Firewall rule. Needs administrator rights: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run |
 
@@ -49,17 +49,13 @@ Without switches, `Setup.ps1` asks for the port and about each part. It asks abo
 
 With none of the parts, start the dashboard by hand when you want it: `pwsh -File .\Start-Dashboard.ps1`. It runs until Ctrl+C. To sign in another browser: `pwsh -File .\tools\Open-Dashboard.ps1`
 
-## 5. Only with `-PlanReading`: trust the folder
-
-Claude Code asks once whether you trust the folder of the hourly session. Only the user can answer that. `Setup.ps1` prints the command: the user runs it in a terminal, accepts, and closes the session.
-
-## 6. Check again
+## 5. Check again
 
 ```powershell
 pwsh -File .\Setup.ps1 -Check
 ```
 
-The parts you chose are `OK`. "No plan reading yet" is normal until the first reply in a terminal session of Claude Code. The desktop app does not run status lines.
+The parts you chose are `OK`. "No plan reading yet" is normal until the plan reading task has run (once an hour; `pwsh -File .\tools\Update-PlanReading.ps1` reads at once), or until the first reply in a terminal session of Claude Code. The desktop app does not run status lines.
 
 ## Update
 

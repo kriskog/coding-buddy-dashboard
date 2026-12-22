@@ -510,12 +510,12 @@
         ? 'You used the limit reset at ' + hhmm(w.resetAt) + ', after the last plan reading (' + hhmm(w.capturedAt) + '). Until the next reading, ' +
           'the % is the use since the reset at ' + budgetNote + '.'
         : real
-        ? 'The plan reported ' + fmtPct(num(w.planPct), 1) + ' at ' + hhmm(w.capturedAt) + ' (from the status line).' +
+        ? 'The plan reported ' + fmtPct(num(w.planPct), 1) + ' at ' + hhmm(w.capturedAt) + '.' +
           (hasBudget ? ' Use since then is added at ' + budgetNote + '.' : '') +
           (capped ? ' That would go over 100 %, which the plan has not reported, so the budget is likely off ' +
             '(use on claude.ai, the phone or another computer counts in the plan but not here). The gauge shows the reading ' +
             'and the value since it until the next reading.' : '')
-        : 'Estimate: value as a percent of ' + budgetNote + '. Real readings come from the status line script (README).';
+        : 'Estimate: value as a percent of ' + budgetNote + '. Real readings come from the plan reading task or the status line script (README).';
       return {
         pct: (real && !afterReset ? '' : '~') + fmtPct(p, p < 10 ? 1 : 0) + (capped ? '+' : ''), tone: p >= 90 ? 'danger' : p >= 75 ? 'warn' : '',
         val: fmtUsd(w.valueUsd) + (hasBudget && !weighted ? ' / ' + fmtUsd(w.budgetUsd) : ''),
@@ -534,7 +534,7 @@
     }
     return {
       val: fmtUsd(w.valueUsd), foot: (isFive ? hhmm(w.start) + '–' + hhmm(w.end) + ', ' : '') + resets,
-      title: tip + ' To show the percentage used, run one Claude Code CLI session with the status line (README, setup step 5), or set ' + budgetKey + ' in config.local.json.' +
+      title: tip + ' To show the percentage used, set up the plan reading task or the status line (README, setup step 5), or set ' + budgetKey + ' in config.local.json.' +
         (anchorOk ? '' : NO_ANCHOR_TIP)
     };
   }
@@ -587,9 +587,9 @@
     var dropEl = $('plan-drop');
     dropEl.hidden = !planDrop;
     if (planDrop) {
-      setText($('plan-drop-text'), 'Weekly % fell from ' + fmtPct(num(planDrop.fromPct), 0) + ' to ' + fmtPct(num(planDrop.toPct), 0) + '. Limit reset used?');
+      setText($('plan-drop-text'), (planDrop.weekly ? 'Weekly' : '5-hour') + ' % fell from ' + fmtPct(num(planDrop.fromPct), 0) + ' to ' + fmtPct(num(planDrop.toPct), 0) + '. Limit reset used?');
       setTitle(dropEl, 'The plan reported ' + fmtPct(num(planDrop.fromPct), 1) + ' at ' + dayTime(planDrop.from) + ' and ' + fmtPct(num(planDrop.toPct), 1) +
-        ' at ' + dayTime(planDrop.to) + ' (from /usage), in the same weekly window. Only a limit reset lowers it. Until you record it, the gauges keep the higher reading: ' +
+        ' at ' + dayTime(planDrop.to) + ' (from /usage), in the same ' + (planDrop.weekly ? 'weekly' : '5-hour') + ' window. Only a limit reset lowers it. Until you record it, the gauges keep the higher reading: ' +
         'counted from the start of the window, the use before the reset would make the learned budget far too high.');
     }
     var el = $('plan-reset-list');
@@ -656,14 +656,13 @@
     });
   }
 
-  /** Adds a warning when the scheduled plan reading job keeps stopping at a Claude Code startup prompt. */
+  /** Adds a warning when the scheduled plan reading job keeps finding no limits in the text of /usage. */
   function withJobAlert(m, job) {
-    if (!job || !job.stuck) return m;
-    var since = WDAYS[new Date(job.since).getDay()] + ' ' + hhmm(job.since);
-    m.alert = 'Plan reading stuck since ' + since;
-    m.title = 'The scheduled plan reading job got no reading in its last ' + job.runs + ' runs: its hidden claude session ' +
-      'stops at a startup prompt (folder trust, a new dialog after an update, or a login). In a terminal, run claude --model haiku --no-chrome "hi" once in the .plan-reading folder of the dashboard ' +
-      'and answer it. The gauges use the last good reading until then. Details: data\\plan-reading.log.\n\n' + (m.title || '');
+    if (!job || !job.unreadable) return m;
+    m.alert = 'Plan reading cannot read /usage since ' + dayTime(job.since);
+    m.title = 'In its last ' + job.runs + ' runs, the scheduled plan reading job did not find all limits in the text of Claude Code\'s /usage command. ' +
+      'Claude Code can be too old, not signed in or offline, or an update changed the text. To see what it prints, run this in PowerShell: ' +
+      'claude --safe-mode --no-session-persistence -p /usage. The gauges use the last good reading until then. Details: data\\plan-reading.log.\n\n' + (m.title || '');
     return m;
   }
 

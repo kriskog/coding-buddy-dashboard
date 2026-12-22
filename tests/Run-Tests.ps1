@@ -1107,10 +1107,11 @@ Test-Case 'live: expired plan window still calibrates the estimate' {
     $f2 = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
     Assert-Equal $f2.source 'estimate' 'bad JSON falls back'; Assert-Near $f2.budgetUsd 8 'remembered budget'; Assert-Near $f2.pct 50 'estimate at the remembered budget'
 }
-function Write-ModelLimits($TestEnv, [long]$CapturedAt, [object[]]$Windows, $Week = $null) {
+# Before: fiveHour and sevenDay from before a fall, each with capturedAt.
+function Write-ModelLimits($TestEnv, [long]$CapturedAt, [object[]]$Windows, $Before = $null) {
     [void][IO.Directory]::CreateDirectory($TestEnv.DataDir)
     $o = [ordered]@{ capturedAt = $CapturedAt; windows = $Windows }
-    if ($Week) { $o.week = $Week }
+    if ($Before) { $o.before = $Before }
     [IO.File]::WriteAllText((Join-Path $TestEnv.DataDir 'ratelimits-models.json'), ($o | ConvertTo-Json -Compress -Depth 4), $Utf8)
 }
 Test-Case 'live: per-model weekly limits from ratelimits-models.json' {
@@ -1316,14 +1317,14 @@ Test-Case 'plan drop: a lower /usage weekly % in the same window is a suggested 
     [IO.File]::WriteAllText((Join-Path $e.DataDir 'plan-memory.json'), '{"version":3,"fableWeight":2.5,"weekBudgetUsd":100,"fiveSamples":[]}', $Utf8)
     Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - 5 * $MS_HOUR) 'p0'), (New-InputStep ($now - 2 * $MS_HOUR) 'p1'), (New-InputStep ($now - $MS_HOUR) 'p2'))
     $s = New-LoadedStore $e; [void]$s.Scan($null)
-    Write-PlanLimits $e ($now - 3 * $MS_HOUR) $null @{ usedPct = 70; resetsAt = $weekEnd }
-    # /usage prints the reset to the minute in another form: the same window within 90 minutes.
-    Write-ModelLimits $e ($now - 10 * $MS_MIN) @() @{ usedPct = 8; resetsAt = $weekEnd + 30 * $MS_MIN }
+    Write-PlanLimits $e ($now - 10 * $MS_MIN) $null @{ usedPct = 8; resetsAt = $weekEnd }
+    # The same window within 90 minutes: one source has the reset time as text.
+    Write-ModelLimits $e ($now - 10 * $MS_MIN) @() @{ sevenDay = @{ usedPct = 70; resetsAt = $weekEnd + 30 * $MS_MIN; capturedAt = $now - 3 * $MS_HOUR } }
     $a = [CcDash.Analytics]::new($s)
     $r = ConvertTo-Plain $a.Live()
-    Assert-Near $r.windows.weekly.planPct 70 'the higher status line reading stays until a reset is recorded'
+    Assert-Near $r.windows.weekly.planPct 70 'the higher reading stays until a reset is recorded'
     $d = $r.windows.planDrop
-    Assert-True ($null -ne $d) 'drop reported'
+    Assert-True ($null -ne $d) 'drop reported'; Assert-Equal $d.weekly $true 'in the week'
     Assert-Equal $d.from ($now - 3 * $MS_HOUR) 'from the higher reading'; Assert-Equal $d.to ($now - 10 * $MS_MIN) 'to the lower one'
     Assert-Near $d.fromPct 70 'from %'; Assert-Near $d.toPct 8 'to %'
     Assert-Equal $d.suggestedAt ($now - 2 * $MS_HOUR - $MS_MIN) 'suggested: just before the use that makes 8 % of $100'
@@ -1332,49 +1333,51 @@ Test-Case 'plan drop: a lower /usage weekly % in the same window is a suggested 
     Assert-Equal $r.windows.planDrop $null 'no drop once a reset is recorded between the readings'
     $w = $r.windows.weekly
     Assert-Near $w.planPct 8 'the /usage reading is used'; Assert-Equal $w.capturedAt ($now - 10 * $MS_MIN) 'with its time'
-    Assert-Equal $w.end $weekEnd 'with the status line''s exact reset time'
+    Assert-Equal $w.end $weekEnd 'with the stored reset time'
     Assert-Near $w.budgetUsd 100 'budget from the use since the reset: $8 / 8 %'
 }
-Test-Case 'plan drop: the week''s own capture time counts, not the time the status line last wrote the file' {
+Test-Case 'plan drop: a window time after the reading''s own time is not trusted' {
     $e = New-TestEnv
     [void][IO.Directory]::CreateDirectory($e.DataDir)
     $now = Get-NowMs
-    $weekEnd = $now + 2 * $MS_DAY
-    # The week was reported 3 h ago; a 5-hour change rewrote the file 5 minutes ago and kept that week.
-    $o = [ordered]@{ capturedAt = $now - 5 * $MS_MIN
-        fiveHour = [ordered]@{ usedPct = 10; resetsAt = $now + $MS_HOUR; capturedAt = $now - 5 * $MS_MIN }
-        sevenDay = [ordered]@{ usedPct = 70; resetsAt = $weekEnd; capturedAt = $now - 3 * $MS_HOUR } }
-    [IO.File]::WriteAllText((Join-Path $e.DataDir 'ratelimits.json'), ($o | ConvertTo-Json -Compress), $Utf8)
-    Write-ModelLimits $e ($now - $MS_HOUR) @() @{ usedPct = 8; resetsAt = $weekEnd }
-    $w = (ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e)).Live())).windows
-    Assert-True ($null -ne $w.planDrop) 'the /usage reading is newer than the week, so the drop shows'
-    Assert-Equal $w.planDrop.from ($now - 3 * $MS_HOUR) 'from the week''s own time'
-    Assert-Equal $w.weekly.capturedAt ($now - 3 * $MS_HOUR) 'the kept week keeps its time'
-    # A window time after the reading's own time is not trusted.
-    $o.sevenDay.capturedAt = $now + $MS_HOUR
+    $o = [ordered]@{ capturedAt = $now - 5 * $MS_MIN; sevenDay = [ordered]@{ usedPct = 70; resetsAt = $now + 2 * $MS_DAY; capturedAt = $now + $MS_HOUR } }
     [IO.File]::WriteAllText((Join-Path $e.DataDir 'ratelimits.json'), ($o | ConvertTo-Json -Compress), $Utf8)
     $w = (ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e)).Live())).windows
     Assert-Equal $w.weekly.capturedAt ($now - 5 * $MS_MIN) 'clamped to the reading''s time'
-    Assert-Equal $w.planDrop $null 'the /usage reading is then older: no drop'
 }
-Test-Case 'plan drop: a newer /usage weekly reading replaces the status line; small drops and older windows do not' {
+Test-Case 'plan drop: a small fall, a higher % and another window are no drop' {
     $e = New-TestEnv
     $now = Get-NowMs
     $weekEnd = $now + 2 * $MS_DAY
     $s = New-LoadedStore $e
-    Write-PlanLimits $e ($now - 3 * $MS_HOUR) $null @{ usedPct = 50; resetsAt = $weekEnd }
-    Write-ModelLimits $e ($now - $MS_HOUR) @() @{ usedPct = 55; resetsAt = $weekEnd }
-    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
-    Assert-Near $w.weekly.planPct 55 'higher and newer: used'; Assert-Equal $w.planDrop $null 'no drop'
-    Write-ModelLimits $e ($now - 30 * $MS_MIN) @() @{ usedPct = 48; resetsAt = $weekEnd }
-    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
-    Assert-Near $w.weekly.planPct 50 'within rounding: the status line stays'; Assert-Equal $w.planDrop $null 'no drop'
-    Write-ModelLimits $e ($now - 20 * $MS_MIN) @() @{ usedPct = 2; resetsAt = $weekEnd + 7 * $MS_DAY }
-    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
-    Assert-Near $w.weekly.planPct 2 'a later window: used'; Assert-Equal $w.planDrop $null 'not a drop'
-    Write-ModelLimits $e ($now - 10 * $MS_MIN) @() @{ usedPct = 90; resetsAt = $weekEnd - 7 * $MS_DAY }
-    $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
-    Assert-Near $w.weekly.planPct 50 'an earlier window: ignored'
+    foreach ($c in @(48, 0, 'a small fall'), @(55, 0, 'higher'), @(2, (7 * $MS_DAY), 'a later window')) {
+        Write-PlanLimits $e ($now - $MS_HOUR) $null @{ usedPct = $c[0]; resetsAt = $weekEnd + $c[1] }
+        Write-ModelLimits $e ($now - $MS_HOUR) @() @{ sevenDay = @{ usedPct = 50; resetsAt = $weekEnd; capturedAt = $now - 3 * $MS_HOUR } }
+        $w = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows
+        Assert-Near $w.weekly.planPct $c[0] "$($c[2]): the new reading is used"; Assert-Equal $w.planDrop $null "$($c[2]): no drop"
+    }
+}
+Test-Case 'plan drop: a reset clears both windows, and one recorded time releases both' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $weekEnd = $now + 2 * $MS_DAY; $fiveEnd = $now + 2 * $MS_HOUR
+    $s = New-LoadedStore $e
+    $five = @{ usedPct = 40; resetsAt = $fiveEnd; capturedAt = $now - $MS_HOUR }
+    Write-PlanLimits $e ($now - 10 * $MS_MIN) @{ usedPct = 1; resetsAt = $fiveEnd } @{ usedPct = 0; resetsAt = $weekEnd }
+    Write-ModelLimits $e ($now - 10 * $MS_MIN) @() @{ fiveHour = $five; sevenDay = @{ usedPct = 70; resetsAt = $weekEnd; capturedAt = $now - 2 * $MS_HOUR } }
+    $a = [CcDash.Analytics]::new($s)
+    $w = (ConvertTo-Plain $a.Live()).windows
+    Assert-Near $w.fiveHour.planPct 40 '5-hour window held'; Assert-Near $w.weekly.planPct 70 'week held'
+    Assert-Equal $w.planDrop.weekly $true 'the week is named'; Assert-Equal $w.planDrop.from ($now - $MS_HOUR) 'after the later of the two old readings'
+    Assert-True $a.ChangePlanReset($w.planDrop.suggestedAt, $false) 'recorded'
+    $w = (ConvertTo-Plain $a.Live()).windows
+    Assert-Near $w.fiveHour.planPct 1 '5-hour window released'; Assert-Near $w.weekly.planPct 0 'week released'; Assert-Equal $w.planDrop $null 'no note'
+    # Only the 5-hour window shows the reset, because the week had little use.
+    Assert-True $a.ChangePlanReset(@($w.planResets)[0], $true) 'removed again'
+    Write-PlanLimits $e ($now - 9 * $MS_MIN) @{ usedPct = 1; resetsAt = $fiveEnd } @{ usedPct = 0; resetsAt = $weekEnd }
+    Write-ModelLimits $e ($now - 9 * $MS_MIN) @() @{ fiveHour = $five; sevenDay = @{ usedPct = 2; resetsAt = $weekEnd; capturedAt = $now - 2 * $MS_HOUR } }
+    $d = (ConvertTo-Plain $a.Live()).windows.planDrop
+    Assert-Equal $d.weekly $false 'the 5-hour window is named'; Assert-Near $d.fromPct 40 'with its %'
 }
 Test-Case 'plan reset: times out of range are refused; a reset can be removed' {
     $e = New-TestEnv
@@ -2649,210 +2652,217 @@ function Start-Headless([string[]]$PwshArgs) {
     Start-Process $Conhost -ArgumentList (@('--headless', "`"$PwshExe`"") + $PwshArgs) -WindowStyle Hidden -PassThru
 }
 function Stop-Tree([int]$Id) { & taskkill.exe /T /F /PID $Id 2>&1 | Out-Null }
-# The same, as a WMI command line (it starts outside the caller's process tree).
-function Get-HeadlessCommandLine([string]$PwshArgs) { "`"$Conhost`" --headless `"$PwshExe`" $PwshArgs" }
 
-# UsageCommand: the /usage step. 'exit' by default, so no test runs the real claude.
-function Invoke-PlanReading([string]$DataDir, [string]$ProjectsDir, [string]$Command, [int]$Timeout = 20, [switch]$Force, [string]$UsageCommand = 'exit') {
+. (Join-Path $RepoRoot 'tools\Plan-Reading.ps1')
+
+# UsageCommand: a stand-in for /usage. 'exit' (no output) by default, so no test runs the real claude.
+function Invoke-PlanReading([string]$DataDir, [string]$UsageCommand = 'exit', [int]$Timeout = 20) {
     $script = Join-Path $RepoRoot 'tools\Update-PlanReading.ps1'
-    $extra = @(); if ($Force) { $extra += '-Force' }
-    (pwsh -NoProfile -File $script -DataDir $DataDir -ProjectsDir $ProjectsDir -Command $Command -UsageCommand $UsageCommand -TimeoutSeconds $Timeout @extra | Out-String).Trim()
+    (pwsh -NoProfile -File $script -DataDir $DataDir -WorkingDirectory (New-TempDir) -UsageCommand $UsageCommand -TimeoutSeconds $Timeout | Out-String).Trim()
 }
+# A stand-in command that prints these lines.
+function Get-UsageCommand([string[]]$Lines) {
+    $f = Join-Path (New-TempDir) 'usage.txt'; [IO.File]::WriteAllText($f, ($Lines -join "`n"), $Utf8)
+    "Get-Content -Raw -LiteralPath '$f'"
+}
+# "Mar 3, 9:30pm (UTC)", as /usage prints a reset time.
+function Get-ResetText([DateTime]$Utc) { $Utc.ToString("MMM d, h:mm'xx'", [Globalization.CultureInfo]::InvariantCulture).Replace('xx', $(if ($Utc.Hour -ge 12) { 'pm' } else { 'am' })) + ' (UTC)' }
+function ConvertTo-Ms([DateTime]$Utc) { [DateTimeOffset]::new($Utc).ToUnixTimeMilliseconds() }
+# Full minutes from now, as the text has no seconds.
+function Get-UtcMinute([double]$HoursFromNow) { $n = [DateTime]::UtcNow; $n.AddTicks(-($n.Ticks % [TimeSpan]::TicksPerMinute)).AddHours($HoursFromNow) }
+function Get-Reading([string]$DataDir) { Get-Content -Raw (Join-Path $DataDir 'ratelimits.json') | ConvertFrom-Json }
 function Get-PlanJobState([string]$DataDir) { Get-Content -Raw (Join-Path $DataDir 'plan-reading.json') | ConvertFrom-Json }
-function Set-LastRun([string]$DataDir, [DateTimeOffset]$At) {
-    [IO.File]::WriteAllText((Join-Path $DataDir 'plan-reading.json'), (@{ lastRunEnd = $At.ToUnixTimeMilliseconds() } | ConvertTo-Json -Compress))
+function New-PlanWindow([double]$Pct, [long]$ResetsAt, [long]$At = 1000) { [ordered]@{ usedPct = $Pct; resetsAt = $ResetsAt; capturedAt = $At } }
+
+Test-Case 'usage text: the three kinds of lines are read, with odd spacing and colour codes' {
+    $now = [DateTime]::new(2027, 3, 1, 12, 0, 0, [DateTimeKind]::Utc)
+    $u = ConvertFrom-UsageText (@(
+            'You are using a made-up plan', ''
+            'Current session: 12% used · 1h 5m of 5h · resets Mar 1, 3:55pm (UTC)'
+            "  `e[1mCurrent  week ( all models ) :  34.5 %  used · day 2 of 7 ·  resets   Mar 6,  9 am  ( Europe/Oslo ) `e[0m"
+            'Current week (Fable): 45% used · resets Mar 6, 9am (Europe/Oslo)'
+            'Current week (Other model): 7.5% used'
+            'Current week (Zoned): 5% used · resets Mar 6, 9am (No/Such_Zone)'
+            'Last 24h: 99% used') -join "`r`n") $now
+    Assert-Equal @($u.unreadable).Count 0 "all read: $($u.unreadable -join ', ')"
+    Assert-Near $u.fiveHour.usedPct 12 'session %'; Assert-Equal $u.fiveHour.resetsAt (Get-Ms 2027 3 1 15 55) 'session reset'
+    Assert-Near $u.sevenDay.usedPct 34.5 'week %'; Assert-Equal $u.sevenDay.resetsAt (Get-Ms 2027 3 6 8) 'week reset in its time zone'
+    Assert-Equal @($u.models).Count 3 'only the model lines'
+    Assert-Equal $u.models[0].name 'Fable' 'name'; Assert-Near $u.models[0].usedPct 45 'model %'; Assert-Equal $u.models[0].resetsAt (Get-Ms 2027 3 6 8) 'model reset'
+    Assert-Equal $u.models[1].resetsAt 0 'no reset text: unknown'; Assert-Equal $u.models[2].resetsAt 0 'unknown time zone: not guessed'
 }
 
-Test-Case 'plan reading: first run starts the command and reports a new reading' {
-    $data = New-TempDir; $proj = New-TempDir
-    $rl = Join-Path $data 'ratelimits.json'
-    $out = Invoke-PlanReading $data $proj "Start-Sleep -Milliseconds 500; Set-Content -LiteralPath '$rl' -Value '{}'"
-    Assert-True ($out -like '*updated*') "output: $out"
-    Assert-True (Test-Path (Join-Path $data 'plan-reading.json')) 'last run recorded'
+Test-Case 'usage text: a missing or changed line is named and gives no value; a window that has not started is no error' {
+    $now = [DateTime]::new(2027, 3, 1, 12, 0, 0, [DateTimeKind]::Utc)
+    $week = 'Current week (all models): 34% used · resets Mar 6, 9am (UTC)'
+    $session = 'Current session: 12% used · resets 3pm (UTC)'
+    $u = ConvertFrom-UsageText $week $now
+    Assert-Equal ($u.unreadable -join ',') 'Current session' 'session line missing'; Assert-Near $u.sevenDay.usedPct 34 'the week is still read'
+    $u = ConvertFrom-UsageText '' $now
+    Assert-Equal ($u.unreadable -join ',') 'Current session,Current week (all models)' 'no text'
+    foreach ($bad in 'Current session: 88% left · resets 3pm (UTC)', 'Current session: 12% used · renews 3pm (UTC)', 'Current session: 12% used · resets soon',
+        'Current session: 12% used · resets Mar 4, 9am (UTC)', 'Current session: 12% used · resets 3pm (No/Such_Zone)', 'Current session: 12% used') {
+        $u = ConvertFrom-UsageText "$bad`n$week" $now
+        Assert-Equal ($u.unreadable -join ',') 'Current session' "not read: $bad"; Assert-Equal $u.fiveHour $null "no value: $bad"
+    }
+    $u = ConvertFrom-UsageText "$session`n$week`nCurrent week (Fable): a lot" $now
+    Assert-Equal ($u.unreadable -join ',') 'Current week (Fable)' 'a changed model line is named'
+    $u = ConvertFrom-UsageText "Current session: 0% used`n$week" $now
+    Assert-Equal @($u.unreadable).Count 0 '0 % and no reset time: no open window'; Assert-Equal $u.fiveHour $null 'and no value'
+}
+
+Test-Case 'usage text: reset times at a year change, and times with no date' {
+    $dec = [DateTime]::new(2026, 12, 30, 12, 0, 0, [DateTimeKind]::Utc); $jan = [DateTime]::new(2027, 1, 1, 0, 5, 0, [DateTimeKind]::Utc)
+    Assert-Equal (ConvertFrom-ResetText 'Jan 2, 9am' 'UTC' $dec) (Get-Ms 2027 1 2 9) 'next year'
+    Assert-Equal (ConvertFrom-ResetText 'Dec 31, 9:30pm' 'UTC' $dec) (Get-Ms 2026 12 31 21 30) 'this year'
+    Assert-Equal (ConvertFrom-ResetText 'Dec 31, 11:59pm' 'UTC' $jan) (Get-Ms 2026 12 31 23 59) 'just past, last year'
+    # Oslo is in the new year one hour before UTC.
+    Assert-Equal (ConvertFrom-ResetText 'Jan 1, 2am' 'Europe/Oslo' ([DateTime]::new(2026, 12, 31, 23, 30, 0, [DateTimeKind]::Utc))) (Get-Ms 2027 1 1 1) 'the year of the time zone'
+    Assert-Equal (ConvertFrom-ResetText '3am' 'UTC' $dec) (Get-Ms 2026 12 31 3) 'time only: tomorrow'
+    Assert-Equal (ConvertFrom-ResetText '12am' 'UTC' $jan) (Get-Ms 2027 1 1) 'time only: a few minutes ago stays today'
+    Assert-Equal (ConvertFrom-ResetText 'in 2 hours' 'UTC' $dec) 0 'another form'
+}
+
+Test-Case 'reading rule: /usage renews an agreeing %, takes a higher or lower one, and keeps the exact reset time' {
+    $end = 1900000000123L; $text = 1900000000000L   # the exact time and the one from the text
+    $m = Merge-UsageWindow (New-PlanWindow 40.4 $end) @{ usedPct = 40; resetsAt = $text } $null 5000
+    Assert-Near $m.window.usedPct 40.4 'agrees: the exact % stays'; Assert-Equal $m.window.capturedAt 5000 'with a new time'
+    Assert-Equal $m.changed $false 'no change'; Assert-Equal $m.window.resetsAt $end 'exact reset time'
+    $m = Merge-UsageWindow (New-PlanWindow 40.4 $end) @{ usedPct = 42; resetsAt = $text } $null 5000
+    Assert-Near $m.window.usedPct 42 'higher'; Assert-Equal $m.changed $true 'changed'; Assert-Equal $m.before $null 'no fall'; Assert-Equal $m.window.resetsAt $end 'still the exact time'
+    $m = Merge-UsageWindow (New-PlanWindow 40.4 $end 1000) @{ usedPct = 3; resetsAt = $text } $null 5000
+    Assert-Near $m.window.usedPct 3 'lower: a limit reset'; Assert-Near $m.before.usedPct 40.4 'the reading before it is kept'; Assert-Equal $m.before.capturedAt 1000 'with its time'
+    $m2 = Merge-UsageWindow $m.window @{ usedPct = 1; resetsAt = $text } $m.before 6000
+    Assert-Near $m2.before.usedPct 40.4 'a second fall keeps the highest'
+    $m2 = Merge-UsageWindow $m.window @{ usedPct = 41; resetsAt = $text } $m.before 6000
+    Assert-Equal $m2.before $null 'over once /usage passes it'
+    $m2 = Merge-UsageWindow $m.window @{ usedPct = 0; resetsAt = $text + 7 * $MS_DAY } $m.before 6000
+    Assert-Equal $m2.before $null 'over in a new window'; Assert-Equal $m2.window.resetsAt ($text + 7 * $MS_DAY) 'the later window wins'
+    $m = Merge-UsageWindow (New-PlanWindow 40.4 $end) @{ usedPct = 90; resetsAt = $text - 7 * $MS_DAY } $null 5000
+    Assert-Near $m.window.usedPct 40.4 'an earlier window changes nothing'
+    $m = Merge-UsageWindow (New-PlanWindow 40.4 $end) $null $null 5000
+    Assert-Equal $m.window.capturedAt 1000 'a line that was not read changes nothing'
+}
+
+Test-Case 'reading rule: the status line only raises a %, and cannot bring back one from before a fall' {
+    $end = 1900000000123L; $text = 1900000000000L
+    $new = New-PlanWindow 40.4 $end 5000
+    Assert-Near (Select-StatusLineWindow (New-PlanWindow 40 $text) $new $null).usedPct 40.4 'a more exact, higher % replaces a rounded one'
+    Assert-Near (Select-StatusLineWindow (New-PlanWindow 41 $text) $new $null).usedPct 41 'a lower % does not'
+    $before = New-PlanWindow 60 $end
+    Assert-Near (Select-StatusLineWindow (New-PlanWindow 3 $end) $new $before).usedPct 3 'after a fall: could be an old reading'
+    Assert-Near (Select-StatusLineWindow (New-PlanWindow 3 $end) (New-PlanWindow 61 $end) $before).usedPct 61 'above the % before the fall: new'
+    Assert-Near (Select-StatusLineWindow (New-PlanWindow 3 $end) (New-PlanWindow 2 ($end + 5 * $MS_HOUR)) $before).usedPct 2 'a later window: new'
+}
+
+Test-Case 'plan reading: all limits come from one /usage run, in the format other tools read' {
+    $data = New-TempDir
+    $five = Get-UtcMinute 3; $week = Get-UtcMinute 50
+    $cmd = Get-UsageCommand "Current session: 12% used · 2h of 5h · resets $(Get-ResetText $five)", "Current week (all models): 34% used · day 5 of 7 · resets $(Get-ResetText $week)",
+        "Current week (Fable): 45% used · resets $(Get-ResetText $week)", 'Current week (Other model): 7.5% used'
+    $out = Invoke-PlanReading $data $cmd
+    Assert-Equal $out 'updated: 5-hour 12%; week 34%; per model: Fable 45%, Other model 7.5%' 'output'
+    $r = Get-Reading $data
+    Assert-Equal (@($r.PSObject.Properties.Name) -join ',') 'capturedAt,fiveHour,sevenDay' 'fields'
+    Assert-Equal (@($r.fiveHour.PSObject.Properties.Name) -join ',') 'usedPct,resetsAt,capturedAt' 'window fields'
+    Assert-Near $r.fiveHour.usedPct 12 'five %'; Assert-Equal $r.fiveHour.resetsAt (ConvertTo-Ms $five) 'five reset in Unix ms'
+    Assert-Near $r.sevenDay.usedPct 34 'week %'; Assert-Equal $r.sevenDay.resetsAt (ConvertTo-Ms $week) 'week reset'
+    $m = Get-Content -Raw (Join-Path $data 'ratelimits-models.json') | ConvertFrom-Json
+    Assert-Equal @($m.windows).Count 2 'model windows'; Assert-Equal $m.windows[0].resetsAt (ConvertTo-Ms $week) 'model reset'
     Assert-True ((Get-Content -Raw (Join-Path $data 'plan-reading.log')) -like '*updated*') 'result logged'
+    # The same again: only the time is new, and the history has no second line.
+    $out = Invoke-PlanReading $data $cmd
+    Assert-True ($out -like 'unchanged: *') "output: $out"
+    Assert-True ((Get-Reading $data).capturedAt -gt $r.capturedAt) 'time renewed'
+    Assert-Equal @(Get-Content (Join-Path $data 'ratelimits-history.jsonl')).Count 1 'one line in the history'
+    Assert-Equal @(Get-ChildItem $data -Filter '*.tmp').Count 0 'no temp files left'
 }
 
-Test-Case 'plan reading: skips when there was no Claude activity since the last run' {
-    $data = New-TempDir; $proj = New-TempDir
-    $old = Join-Path $proj 'p\s.jsonl'; [void](New-Item -ItemType File -Force $old)
-    (Get-Item $old).LastWriteTimeUtc = [DateTime]::UtcNow.AddHours(-2)
-    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddHours(-1))
-    $marker = Join-Path $data 'ran.txt'
-    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$marker' -Value x"
-    Assert-True ($out -like '*skipped*') "output: $out"
-    Start-Sleep -Milliseconds 500
-    Assert-True (-not (Test-Path $marker)) 'command not started'
+Test-Case 'plan reading: a % that fell is stored, and a status line that repeats the old one does not bring it back' {
+    $data = New-TempDir
+    $week = Get-UtcMinute 50; $weekMs = ConvertTo-Ms $week
+    $line = @{ rate_limits = @{ seven_day = @{ used_percentage = 60.4; resets_at = $weekMs / 1000 } } } | ConvertTo-Json -Compress -Depth 5
+    $status = Join-Path $RepoRoot 'tools\statusline.ps1'
+    $line | pwsh -NoProfile -File $status -DataDir $data | Out-Null
+    $cmd = { param($Pct) Get-UsageCommand 'Current session: 0% used', "Current week (all models): $Pct% used · resets $(Get-ResetText $week)" }
+    Assert-True ((Invoke-PlanReading $data (& $cmd 60)) -like 'unchanged: *') 'agrees'
+    Assert-Near (Get-Reading $data).sevenDay.usedPct 60.4 'the decimals stay'
+    Assert-True ((Invoke-PlanReading $data (& $cmd 5)) -like 'updated: *') 'fell'
+    Assert-Near (Get-Reading $data).sevenDay.usedPct 5 'lower % stored'
+    $m = Get-Content -Raw (Join-Path $data 'ratelimits-models.json') | ConvertFrom-Json
+    Assert-Near $m.before.sevenDay.usedPct 60.4 'the reading before the fall, for the reset note'
+    $line | pwsh -NoProfile -File $status -DataDir $data | Out-Null
+    Assert-Near (Get-Reading $data).sevenDay.usedPct 5 'the repeated old % is refused'
+    $hist = @(Get-Content (Join-Path $data 'ratelimits-history.jsonl') | ConvertFrom-Json)
+    Assert-Equal (@($hist | ForEach-Object { ([double]$_.sevenDay.usedPct).ToString([cultureinfo]::InvariantCulture) }) -join ',') '60.4,5' 'history: both readings, once'
 }
 
-Test-Case 'plan reading: runs after new activity and kills a command that hangs' {
-    $data = New-TempDir; $proj = New-TempDir
-    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddHours(-1))
-    $act = Join-Path $proj 'p\s.jsonl'; [void](New-Item -ItemType File -Force $act)   # written now: newer than the last run
-    (Get-Item $act).CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-30)            # an older session, not this run's
-    $pidFile = Join-Path $data 'pid.txt'
-    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$pidFile' -Value `$PID; Start-Sleep 60" 3
-    Assert-True ($out -like '*stuck*') "output: $out"
-    $childPid = [int](Get-Content $pidFile)
-    Assert-True ($null -eq (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) 'hung command killed'
-}
-
-Test-Case 'plan reading: a session that escaped the process tree is killed too' {
-    $data = New-TempDir; $proj = New-TempDir
-    $marker = 'plan reading marker ' + [guid]::NewGuid().ToString('N')
-    $pidFile = Join-Path $data 'stray.txt'
-    # The stray is started through WMI, so it is not a child of the hidden session and taskkill /T misses it.
-    $stray = Get-HeadlessCommandLine "-NoProfile -Command Start-Sleep 60; '$marker'"
-    $cmd = "`$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '$($stray.Replace("'", "''"))' }; " +
-        "Set-Content -LiteralPath '$pidFile' -Value `$r.ProcessId; Start-Sleep 60; `"$marker`""
-    # A process with the marker that started before the run is not touched.
-    $old = Start-Headless '-NoProfile', '-Command', "`"Start-Sleep 90; '$marker'`""
-    try {
-        Start-Sleep -Milliseconds 1500
-        $out = Invoke-PlanReading $data $proj $cmd 6 -Force
-        Assert-True ($out -like '*stuck*') "output: $out"
-        $strayPid = [int](Get-Content $pidFile)
-        Assert-True ($strayPid -gt 0) 'stray was started'
-        Start-Sleep -Milliseconds 500
-        Assert-True ($null -eq (Get-Process -Id $strayPid -ErrorAction SilentlyContinue)) 'stray session killed'
-        Assert-True ($out -like "*leftover*$strayPid*") "kill logged: $out"
-        Assert-True ($null -ne (Get-Process -Id $old.Id -ErrorAction SilentlyContinue)) 'older process with the same text kept'
-    }
-    finally { Stop-Tree $old.Id }
-}
-
-Test-Case 'plan reading: a short or space-free quoted text never sweeps other processes' {
-    $data = New-TempDir; $proj = New-TempDir
-    $pidFile = Join-Path $data 'other.txt'
-    $tag = 'x' + [guid]::NewGuid().ToString('N')
-    $other = Get-HeadlessCommandLine "-NoProfile -Command Start-Sleep 30; '$tag'"
-    $cmd = "`$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '$($other.Replace("'", "''"))' }; " +
-        "Set-Content -LiteralPath '$pidFile' -Value `$r.ProcessId; Start-Sleep 60; `"$tag`""
-    $out = Invoke-PlanReading $data $proj $cmd 6 -Force
-    $otherPid = [int](Get-Content $pidFile)
-    try {
-        Assert-True ($otherPid -gt 0) 'other process started'
-        Assert-True ($null -ne (Get-Process -Id $otherPid -ErrorAction SilentlyContinue)) 'space-free text: no sweep'
-        Assert-True ($out -notlike '*leftover*') "nothing logged: $out"
-    }
-    finally { Stop-Tree $otherPid }
-}
-
-Test-Case 'plan reading: stuck runs are counted; the first stuck time is kept; a reading clears them' {
-    $data = New-TempDir; $proj = New-TempDir
-    $out = Invoke-PlanReading $data $proj 'Start-Sleep 60' 2
-    Assert-True ($out -like '*stuck*') "run 1: $out"
+Test-Case 'plan reading: text that cannot be read changes nothing, and runs in a row are counted' {
+    $data = New-TempDir
+    $week = Get-UtcMinute 50
+    $good = "Current session: 12% used · resets $(Get-ResetText (Get-UtcMinute 3))", "Current week (all models): 34% used · resets $(Get-ResetText $week)", "Current week (Fable): 45% used · resets $(Get-ResetText $week)"
+    [void](Invoke-PlanReading $data (Get-UsageCommand $good))
+    $files = 'ratelimits.json', 'ratelimits-models.json', 'ratelimits-history.jsonl'
+    $snap = { ($files | ForEach-Object { Get-Content -Raw (Join-Path $data $_) }) -join '|' }
+    $old = & $snap
+    $out = Invoke-PlanReading $data (Get-UsageCommand 'Session limit: 13 percent', 'Weekly limit: 35 percent')
+    Assert-Equal $out 'unreadable: cannot read Current session, Current week (all models)' 'changed text'
     $s1 = Get-PlanJobState $data
-    Assert-Equal ([int]$s1.stuckCount) 1 'count after run 1'; Assert-Equal $s1.lastResult 'stuck' 'result 1'
-    [void](Invoke-PlanReading $data $proj 'Start-Sleep 60' 2 -Force)
+    Assert-Equal $s1.lastResult 'unreadable' 'result'; Assert-Equal ([int]$s1.unreadableCount) 1 'count 1'
+    $out = Invoke-PlanReading $data "[Console]::Error.WriteLine('unknown option: made-up'); exit 1"
+    Assert-True ($out -like 'unreadable: *(no output: unknown option: made-up)') "an old version without the options: $out"
     $s2 = Get-PlanJobState $data
-    Assert-Equal ([int]$s2.stuckCount) 2 'count after run 2'; Assert-Equal ([long]$s2.stuckSince) ([long]$s1.stuckSince) 'first stuck time kept'
-    $rl = Join-Path $data 'ratelimits.json'
-    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$rl' -Value '{}'" 20 -Force
-    Assert-True ($out -like '*updated*') "run 3: $out"
+    Assert-Equal ([int]$s2.unreadableCount) 2 'count 2'; Assert-Equal ([long]$s2.unreadableSince) ([long]$s1.unreadableSince) 'the first time stays'
+    Assert-Equal (& $snap) $old 'no stored value changed'
+    # One line missing: the others are used, and the run still counts.
+    $out = Invoke-PlanReading $data (Get-UsageCommand "Current week (all models): 36% used · resets $(Get-ResetText $week)")
+    Assert-Equal $out 'unreadable: cannot read Current session; week 36%' 'the missing line is named'
+    $r = Get-Reading $data
+    Assert-Near $r.sevenDay.usedPct 36 'week updated'; Assert-Near $r.fiveHour.usedPct 12 '5-hour window kept'
+    Assert-Equal @((Get-Content -Raw (Join-Path $data 'ratelimits-models.json') | ConvertFrom-Json).windows).Count 1 'model windows kept'
+    [void](Invoke-PlanReading $data (Get-UsageCommand $good))
     $s3 = Get-PlanJobState $data
-    Assert-Equal ([int]$s3.stuckCount) 0 'cleared by a reading'; Assert-Equal ([long]$s3.stuckSince) 0 'since cleared'
+    Assert-Equal ([int]$s3.unreadableCount) 0 'cleared by a good run'; Assert-Equal ([long]$s3.unreadableSince) 0 'time cleared'
 }
 
-Test-Case 'plan reading: a session that sent its prompt but changed nothing is unchanged, not stuck' {
-    $data = New-TempDir; $proj = New-TempDir
-    $t = Join-Path $proj 'p\new.jsonl'
-    $out = Invoke-PlanReading $data $proj "New-Item -ItemType File -Force -Path '$t' | Out-Null; Start-Sleep 60" 3
-    Assert-True ($out -like '*unchanged*') "output: $out"
-    $s = Get-PlanJobState $data
-    Assert-Equal $s.lastResult 'unchanged' 'result'; Assert-Equal ([int]$s.stuckCount) 0 'not stuck'
+Test-Case 'plan reading: a command that hangs is stopped' {
+    $data = New-TempDir
+    $pidFile = Join-Path $data 'pid.txt'
+    $out = Invoke-PlanReading $data "Set-Content -LiteralPath '$pidFile' -Value `$PID; Start-Sleep 60" 5
+    Assert-True ($out -like 'unreadable: *no answer in 5s*') "output: $out"
+    Assert-True ($null -eq (Get-Process -Id ([int](Get-Content $pidFile)) -ErrorAction SilentlyContinue)) 'stopped'
 }
 
-Test-Case 'plan reading: the session runs in its own folder, and that folder does not count as activity' {
-    $data = New-TempDir; $proj = New-TempDir; $wd = Join-Path (New-TempDir) '.plan-reading'
-    $cwdFile = Join-Path $data 'cwd.txt'
-    $script = Join-Path $RepoRoot 'tools\Update-PlanReading.ps1'
-    $cmd = "Set-Content -LiteralPath '$cwdFile' -Value (Get-Location).Path"
-    [void](pwsh -NoProfile -File $script -DataDir $data -ProjectsDir $proj -WorkingDirectory $wd -UsageCommand exit -Command $cmd -TimeoutSeconds 3)
-    Assert-Equal ((Get-Content $cwdFile).Trim()) $wd 'session cwd'
-    # Only the plan reading folder's own transcripts changed since the last run: no real activity.
-    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddHours(-1))
-    $own = Join-Path $proj "$([CcDash.Store]::EncodeProjectDir($wd))\s.jsonl"; [void](New-Item -ItemType File -Force $own)
-    $out = (pwsh -NoProfile -File $script -DataDir $data -ProjectsDir $proj -WorkingDirectory $wd -UsageCommand exit -Command 'exit' -TimeoutSeconds 3 | Out-String).Trim()
-    Assert-True ($out -like '*skipped*') "output: $out"
-    # A neighbour folder whose name starts the same (.plan-reading-x) is real activity.
-    $near = Join-Path $proj "$([CcDash.Store]::EncodeProjectDir($wd + '-x'))\s.jsonl"; [void](New-Item -ItemType File -Force $near)
-    (Get-Item $near).CreationTimeUtc = [DateTime]::UtcNow.AddMinutes(-30)
-    $out = (pwsh -NoProfile -File $script -DataDir $data -ProjectsDir $proj -WorkingDirectory $wd -UsageCommand exit -Command 'exit' -TimeoutSeconds 3 | Out-String).Trim()
-    Assert-True ($out -notlike '*skipped*') "neighbour folder counts: $out"
-}
-
-Test-Case 'plan reading: the default command uses Haiku and skips the Chrome prompt' {
-    $src = Get-Content -Raw (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1')
-    Assert-True ($src -match "\[string\]\`$Command = 'claude --model haiku --no-chrome") 'default command'
-    # The prompt text finds stray processes: it must be one no other command is likely to contain.
-    Assert-True ($src -match '\[string\]\$Command = .*"Reply with just: ok \(dashboard plan reading\)"') 'unusual prompt text'
-}
-
-Test-Case 'plan reading: per-model weekly limits come from the /usage text' {
-    $data = New-TempDir; $proj = New-TempDir
-    $reset = [DateTime]::UtcNow.Date.AddDays(3).AddHours(17).AddMinutes(30)   # 3 days on, 5:30pm UTC
-    $text = @(
-        'Current session: 10% used · resets 11:10pm (UTC)'
-        'Current week (all models): 20% used · day 2 of 7 · resets Mar 3, 9am (UTC)'
-        "Current week (Fable): 45% used · resets $($reset.ToString('MMM d, h:mmtt', [Globalization.CultureInfo]::InvariantCulture).ToLowerInvariant()) (UTC)"
-        'Current week (Other model): 7.5% used'
-        "`e[1mCurrent week (Zoned): 5% used · resets Mar 3, 9am (No/Such_Zone)`e[0m"
-        'Some later line: 99% used'
-    ) -join "`n"
-    $txtFile = Join-Path $data 'usage.txt'; [IO.File]::WriteAllText($txtFile, $text, $Utf8)
-    $out = Invoke-PlanReading $data $proj 'exit' 3 -Force -UsageCommand "Get-Content -Raw -LiteralPath '$txtFile'"
-    Assert-True ($out -like '*per model: Fable 45%, Other model 7.5%, Zoned 5%*') "output: $out"
-    $rec = Get-Content -Raw (Join-Path $data 'ratelimits-models.json') | ConvertFrom-Json
-    Assert-Equal @($rec.windows).Count 3 'all-models and session lines left out; colour codes stripped'
-    Assert-Equal ([long]$rec.windows[2].resetsAt) 0 'unknown time zone: reset unknown, not guessed'
-    Assert-Equal $rec.windows[0].name 'Fable' 'name'; Assert-Equal ([double]$rec.windows[0].usedPct) 45 'pct'
-    Assert-Equal ([long]$rec.windows[0].resetsAt) ([DateTimeOffset]::new($reset).ToUnixTimeMilliseconds()) 'reset time in the named zone'
-    Assert-Equal ([long]$rec.windows[1].resetsAt) 0 'no reset text: 0'
-    Assert-Equal ([double]$rec.week.usedPct) 20 'the all-models weekly line is kept as week'
-    Assert-True ([long]$rec.week.resetsAt -gt 0) 'with its reset time'
-    Assert-True ($out -like '*; week 20%*') "logged: $out"
-    # Only the week line: the per-model windows stay, the week is new.
-    $out = Invoke-PlanReading $data $proj 'exit' 3 -Force -UsageCommand "'Current week (all models): 25% used · resets Mar 3, 9am (UTC)'"
-    $rec = Get-Content -Raw (Join-Path $data 'ratelimits-models.json') | ConvertFrom-Json
-    Assert-Equal @($rec.windows).Count 3 'per-model windows kept'; Assert-Equal ([double]$rec.week.usedPct) 25 'new week'
-    # No per-model line (or no output): the last reading stays and the log says so.
-    $before = Get-Content -Raw (Join-Path $data 'ratelimits-models.json')
-    $out = Invoke-PlanReading $data $proj 'exit' 3 -Force -UsageCommand "'nothing here'"
-    Assert-True ($out -like '*per model: no reading*') "output: $out"
-    Assert-Equal (Get-Content -Raw (Join-Path $data 'ratelimits-models.json')) $before 'last reading kept'
-}
-
-Test-Case 'plan reading: the default /usage command is the local claude -p /usage' {
-    $src = Get-Content -Raw (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1')
-    Assert-True ($src -match "\[string\]\`$UsageCommand = 'claude -p /usage'") 'default usage command'
-}
-
-Test-Case 'plan reading: without -ProjectsDir it looks in CLAUDE_CONFIG_DIR' {
-    $data = New-TempDir; $claude = New-TempDir; $wd = New-TempDir
-    $f = Join-Path $claude 'projects\p\s.jsonl'; [void](New-Item -ItemType File -Force $f)
-    (Get-Item $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-2)
-    Set-LastRun $data ([DateTimeOffset]::UtcNow.AddDays(-1))
+# The default command, with a stand-in claude first on PATH.
+Test-Case 'plan reading: it starts claude once, only for /usage, in the folder the dashboard hides' {
+    $data = New-TempDir; $bin = New-TempDir; $wd = Join-Path (New-TempDir) '.plan-reading'
+    [IO.File]::WriteAllText((Join-Path $bin 'claude.cmd'), "@echo %*>>`"$bin\args.txt`"`r`n@cd>`"$bin\cwd.txt`"`r`n@echo Current session: 0%% used`r`n", $Utf8)
     $psi = [Diagnostics.ProcessStartInfo]::new('pwsh')
-    foreach ($a in '-NoProfile', '-File', (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1'), '-DataDir', $data, '-WorkingDirectory', $wd, '-Command', 'exit', '-UsageCommand', 'exit', '-TimeoutSeconds', '3') { $psi.ArgumentList.Add($a) }
-    $psi.Environment['CLAUDE_CONFIG_DIR'] = $claude   # for the child only: tests run side by side in this process
+    foreach ($a in '-NoProfile', '-File', (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1'), '-DataDir', $data, '-WorkingDirectory', $wd) { $psi.ArgumentList.Add($a) }
+    $psi.Environment['PATH'] = "$bin;$env:PATH"   # for the child only
     $psi.RedirectStandardOutput = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $p = [Diagnostics.Process]::Start($psi); $out = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
-    Assert-True ($out -like '*skipped*') "no activity there since the last run: $out"
+    Assert-Equal (@(Get-Content (Join-Path $bin 'args.txt')).Trim() -join '|') '--safe-mode --no-session-persistence -p /usage' "one start, no prompt, no model. Output: $out"
+    Assert-Equal (Get-Content (Join-Path $bin 'cwd.txt')).Trim() $wd 'working folder'
+    $src = Get-Content -Raw (Join-Path $RepoRoot 'tools\Update-PlanReading.ps1')
+    Assert-True ($src -notmatch '(?i)haiku|--model|Start-Process|conhost') 'nothing left of the hidden session'
+    # Both sides use the same folder by default.
+    Assert-True ($src -match "\`$WorkingDirectory = \(Join-Path \(Split-Path -Parent \`$PSScriptRoot\) '\.plan-reading'\)") 'default folder of the script'
+    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'Start-Dashboard.ps1')) -match "planReadingDir = Join-Path \`$root '\.plan-reading'") 'folder the dashboard hides'
 }
 
 Test-Case 'plan reading: a run that starts while another is going is skipped' {
-    $data = New-TempDir; $proj = New-TempDir
+    $data = New-TempDir
     $marker = Join-Path $data 'ran.txt'
     $lock = [IO.File]::Open((Join-Path $data 'plan-reading.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
-        $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$marker' -Value x" 3 -Force
+        $out = Invoke-PlanReading $data "Set-Content -LiteralPath '$marker' -Value x"
         Assert-True ($out -like '*skipped*another*') "output: $out"
         Assert-True (-not (Test-Path $marker)) 'command not started'
     }
     finally { $lock.Dispose() }
-    $rl = Join-Path $data 'ratelimits.json'
-    $out = Invoke-PlanReading $data $proj "Set-Content -LiteralPath '$rl' -Value '{}'" 20 -Force
-    Assert-True ($out -like '*updated*') "runs again once the lock is free: $out"
+    [void](Invoke-PlanReading $data "Set-Content -LiteralPath '$marker' -Value x")
+    Assert-True (Test-Path $marker) 'runs again once the lock is free'
 }
 
 Test-Case 'ingest: transcripts from the plan reading folder are hidden' {
@@ -2889,21 +2899,42 @@ Test-Case 'live: a running plan reading session is not listed' {
     Assert-SetEqual $ids @('S1', 'NX') 'the plan reading session is hidden, a neighbour folder is not'
 }
 
-Test-Case 'live: plan reading job shows as stuck after two stuck runs in a row' {
+Test-Case 'live: sessions in the plugins\data folder of the Claude Code folder are not listed' {
+    $e = New-TestEnv
+    $pd = Join-Path $e.ClaudeDir 'plugins\data'
+    Write-LiveSession $e 'a.json' $PID 'S1' 'busy'
+    Write-LiveSession $e 'b.json' $PID 'P1' 'busy' -Cwd $pd
+    Write-LiveSession $e 'c.json' $PID 'P2' 'busy' -Cwd ($pd.ToUpperInvariant().Replace('\', '/') + '/made-up/run')
+    Write-LiveSession $e 'd.json' $PID 'P3' 'busy' -Cwd ($pd + '\')
+    Write-LiveSession $e 'e.json' $PID 'N1' 'busy' -Cwd ($pd + '-old')
+    Write-LiveSession $e 'f.json' $PID 'N2' 'busy' -Cwd (Join-Path $e.ClaudeDir 'plugins')
+    Write-LiveSession $e 'g.json' $PID 'N3' 'busy' -Cwd 'C:\work\plugins\data'
+    $ids = @([CcDash.Analytics]::new((New-LoadedStore $e)).ReadLiveSessions() | ForEach-Object Sid)
+    Assert-SetEqual $ids @('S1', 'N1', 'N2', 'N3') 'the folder and what is below it are hidden, others are not'
+    # A Claude folder written with forward slashes and one at the end.
+    $e.Cfg.ClaudeDir = $e.ClaudeDir.Replace('\', '/') + '/'
+    $ids = @([CcDash.Analytics]::new((New-LoadedStore $e)).ReadLiveSessions() | ForEach-Object Sid)
+    Assert-SetEqual $ids @('S1', 'N1', 'N2', 'N3') 'the spelling of the Claude folder does not matter'
+}
+
+Test-Case 'live: plan reading job shows as unreadable after two unreadable runs in a row' {
     $e = New-TestEnv
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     $since = (Get-NowMs) - 2 * $MS_HOUR
     $state = Join-Path $e.DataDir 'plan-reading.json'
     [void][IO.Directory]::CreateDirectory($e.DataDir)
-    [IO.File]::WriteAllText($state, (@{ lastRunEnd = 1; lastResult = 'stuck'; stuckCount = 1; stuckSince = $since } | ConvertTo-Json -Compress), $Utf8)
+    [IO.File]::WriteAllText($state, (@{ lastRunEnd = 1; lastResult = 'unreadable'; unreadableCount = 1; unreadableSince = $since } | ConvertTo-Json -Compress), $Utf8)
     $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
-    Assert-Equal $r.planJob.stuck $false 'one stuck run is not enough'
-    [IO.File]::WriteAllText($state, (@{ lastRunEnd = 1; lastResult = 'stuck'; stuckCount = 2; stuckSince = $since } | ConvertTo-Json -Compress), $Utf8)
+    Assert-Equal $r.planJob.unreadable $false 'one run is not enough'
+    [IO.File]::WriteAllText($state, (@{ lastRunEnd = 1; lastResult = 'unreadable'; unreadableCount = 2; unreadableSince = $since } | ConvertTo-Json -Compress), $Utf8)
     $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
-    Assert-Equal $r.planJob.stuck $true 'stuck'; Assert-Equal ([long]$r.planJob.since) $since 'since'; Assert-Equal ([int]$r.planJob.runs) 2 'runs'
+    Assert-Equal $r.planJob.unreadable $true 'unreadable'; Assert-Equal ([long]$r.planJob.since) $since 'since'; Assert-Equal ([int]$r.planJob.runs) 2 'runs'
+    # The state file of an older version: its session is gone, so its warning is too.
+    [IO.File]::WriteAllText($state, (@{ lastRunEnd = 1; lastResult = 'stuck'; stuckCount = 5; stuckSince = $since } | ConvertTo-Json -Compress), $Utf8)
+    Assert-Equal (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).planJob.unreadable $false 'old state: no warning'
     Remove-Item $state
     $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())
-    Assert-Equal $r.planJob.stuck $false 'no job state: not stuck'
+    Assert-Equal $r.planJob.unreadable $false 'no job state: no warning'
 }
 
 # ---------------------------------------------------------------- browser choice
