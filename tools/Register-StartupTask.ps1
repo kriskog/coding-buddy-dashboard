@@ -6,6 +6,8 @@
     The task runs as the current user with limited rights, so no admin rights are needed.
     It starts Start-Dashboard.ps1 -NoBrowser 30 seconds after logon and has no time limit.
     If the task exists already, it is replaced.
+    With HTTPS on in the config, -Start and -Restart first check its parts. When the dashboard would not start, they
+    change nothing, print the reason and the command that repairs it, and end with exit code 1.
 .PARAMETER Unregister
     Stops the dashboard and removes the task.
 .PARAMETER Start
@@ -39,6 +41,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $script = if ($DashboardScript) { [IO.Path]::GetFullPath($DashboardScript) } else { Join-Path $root 'Start-Dashboard.ps1' }
 . (Join-Path $PSScriptRoot 'Instance.ps1')
+. (Join-Path $PSScriptRoot 'Https.ps1')
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $script }
 
 # Stop-ScheduledTask is not enough: the task runs conhost --headless, and the pwsh it starts survives the stop.
@@ -59,6 +62,23 @@ function Stop-Dashboard {
         Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue   # already gone: nothing to wait for
     }
     return $procs.Count
+}
+
+# The task runs in a hidden console, so nobody would see why the dashboard does not start.
+if (($Start -or $Restart) -and -not ($Stop -or $Unregister)) {
+    $cfg = @{}
+    foreach ($name in 'config.json', 'config.local.json') {
+        $p = Join-Path (Split-Path -Parent $script) $name
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        try { $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable } catch { throw "$p is not valid JSON, so the dashboard cannot start: $($_.Exception.Message)" }
+        foreach ($k in $c.Keys) { $cfg[$k] = $c[$k] }
+    }
+    $problem = @(Get-HttpsStartProblem $cfg)
+    if ($problem.Count) {
+        $problem | ForEach-Object { Write-Host $_ }
+        Write-Host 'Nothing was started or stopped.'
+        exit 1
+    }
 }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

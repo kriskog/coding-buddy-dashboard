@@ -39,8 +39,9 @@
     of the dashboard on this computer are only reported (see -RemoveHttpsLeftovers).
 .PARAMETER RemoveHttpsLeftovers
     With -Uninstall or -Https: also removes the HTTPS parts of the dashboard that the config of this folder does not
-    name: a certificate binding with its reservations on any other port, and certificates that no port uses. Another
-    copy of the dashboard under your account loses its HTTPS with this. The parts of other accounts always stay.
+    name: each certificate binding of the dashboard, on all ports, with its certificate and reservations. With
+    -Uninstall, also reservations without a binding on the port of this folder, and certificates that no port uses.
+    Another copy of the dashboard under your account loses its HTTPS with this. The parts of other accounts always stay.
 .PARAMETER TaskName
     Name of the logon task; the plan reading task gets the same name plus ' - plan reading'. Default: 'Coding Buddy
     Dashboard (<your user name>)', because all users of a computer share one list of task names. Tasks that an older
@@ -50,8 +51,8 @@
     asks for them, or prints the command when it cannot ask.
 .PARAMETER Https
     Serves the dashboard on https://localhost:<port>/ only. Makes a certificate for the name localhost in the computer's
-    certificate store and trusted roots, binds it to the port, and reserves the address for your account (the name
-    localhost and the loopback addresses 127.0.0.1 and [::1]). Needs
+    certificate store and trusted roots, binds it to the port, and reserves three addresses for your account (the
+    name localhost and the loopback addresses 127.0.0.1 and [::1]). Needs
     administrator rights once: it asks for them, or prints the command when it cannot ask. The access token is
     replaced, so sign in again with tools\Open-Dashboard.ps1. -Uninstall removes it all.
 .EXAMPLE
@@ -123,6 +124,7 @@ $httpsNamed = $httpsOn -or $savedThumb -or $cfg.ContainsKey('https')
 function Get-HttpsMovedPort([int]$Current) { @(Get-HttpsLeftover $Current $true | Where-Object { $savedThumb -and $_.Thumbprint -eq $savedThumb } | ForEach-Object Port) }
 function Get-HttpsLeftoverPort([int]$Current, [bool]$Named) { @(Get-HttpsLeftover $Current $Named | Where-Object { -not $savedThumb -or $_.Thumbprint -ne $savedThumb } | ForEach-Object Port) }
 $leftoverCommand = "pwsh -File `"$(Join-Path $root 'Setup.ps1')`" -Uninstall -RemoveHttpsLeftovers"
+$leftoverNote = 'That command is a full uninstall: it also stops the dashboard of this folder and removes its scheduled tasks and status line entry, and it removes the HTTPS parts of every copy of the dashboard under your account, on all ports.'
 $localPath = Join-Path $root 'config.local.json'
 function Get-Url { "$(if ($httpsOn) { 'https' } else { 'http' })://localhost:$activePort/" }
 $url = Get-Url
@@ -353,15 +355,20 @@ if ($Check) {
     # Not in the config, but on the computer: a setup that was not finished, or the dashboard of another copy or account.
     elseif (Get-HttpsBoundThumbprint $activePort) {
         if ((Get-DashReserved $activePort $mySid) -eq 'other') { Write-State 'OPTION' "Port $activePort has the HTTPS certificate of a dashboard of another account. Choose another port for this one (-Port)." }
-        else { Write-State 'OPTION' "Port $activePort has the dashboard's HTTPS certificate, but HTTPS is not on in the config of this folder, so the dashboard uses plain HTTP. -Https turns it on. If no other copy of the dashboard uses the certificate, this removes it with its binding and the reservations: $leftoverCommand" }
+        else { Write-State 'OPTION' "Port $activePort has the dashboard's HTTPS certificate, but HTTPS is not on in the config of this folder, so the dashboard uses plain HTTP. -Https turns it on. If no other copy of the dashboard uses the certificate, you can remove it with (administrator rights): $leftoverCommand. $leftoverNote" }
     }
-    else { Write-State 'OPTION' 'The dashboard uses plain HTTP: while it does not run, another account on this computer can pose as it (-Https; README, HTTPS)' }
+    else {
+        # Reserved, but nothing is bound: a setup that was stopped between the two steps.
+        $own = @(Get-HttpsOwnUrl $activePort)
+        if ($own.Count) { Write-State 'OPTION' "Reserved for your account, but port $activePort has no certificate of the dashboard: $($own -join ', '). A setup that was not finished leaves this. -Https finishes it. To remove the reservations instead (administrator rights): $leftoverCommand. $leftoverNote" }
+        Write-State 'OPTION' 'The dashboard uses plain HTTP: while it does not run, another account on this computer can pose as it (-Https; README, HTTPS)'
+    }
     $moved = @(Get-HttpsMovedPort $activePort)
     if ($moved.Count) { Write-State 'OPTION' "Port $($moved -join ', ') still has the saved HTTPS certificate, with its binding and reservations: the port was changed without setup. -Https removes these parts (administrator rights)." }
     $rest = @(Get-HttpsLeftoverPort $activePort $true)
-    if ($rest.Count) { Write-State 'OPTION' "Port $($rest -join ', ') has HTTPS parts of the dashboard that the config of this folder does not name: another copy of the dashboard under your account, or an older setup. If no copy uses them, -RemoveHttpsLeftovers removes them, with -Https or with -Uninstall (administrator rights)." }
+    if ($rest.Count) { Write-State 'OPTION' "Port $($rest -join ', ') has HTTPS parts of the dashboard that the config of this folder does not name: another copy of the dashboard under your account, or an older setup. If no copy uses them, -RemoveHttpsLeftovers removes them, on all ports (administrator rights): with -Https, which keeps HTTPS for this folder, or with -Uninstall, which is a full uninstall." }
     $stray = @(Get-HttpsStrayCert)
-    if ($stray.Count) { Write-State 'OPTION' "$($stray.Count) certificate(s) '$script:HttpsSubject' that no port uses are in the computer's certificate stores. $(if ($httpsNamed) { '-Uninstall' } else { '-Uninstall -RemoveHttpsLeftovers' }) removes them (administrator rights)." }
+    if ($stray.Count) { Write-State 'OPTION' "$($stray.Count) certificate(s) '$script:HttpsSubject' that no port uses are in the computer's certificate stores. $(if ($httpsNamed) { '-Uninstall' } else { '-Uninstall -RemoveHttpsLeftovers' }) removes them, as part of a full uninstall (administrator rights)." }
     $reading = Join-Path $dataDir 'ratelimits.json'
     if (Test-Path -LiteralPath $reading) { Write-State 'OK' "Last plan reading: $((Get-Item -LiteralPath $reading).LastWriteTime.ToString('yyyy-MM-dd HH:mm'))" }
     else { Write-State 'OPTION' 'No plan reading yet: it comes with the first run of the plan reading task, or with the first reply in a terminal session of Claude Code' }
@@ -393,35 +400,49 @@ if ($Uninstall) {
     try {
         if ($httpsNamed -or $RemoveHttpsLeftovers) {
             $remove = @{ Port = $savedPort; Sid = $mySid; OldThumbprint = $savedThumb; Remove = $true; All = [bool]$RemoveHttpsLeftovers }
+            # What the step as administrator still has to remove, in words.
             $pending = {
-                -not (Test-HttpsRemoved $savedPort $savedThumb) -or @(Get-HttpsStrayCert).Count -or @(Get-HttpsMovedPort $savedPort).Count -or
-                ($RemoveHttpsLeftovers -and @(Get-HttpsLeftoverPort $savedPort $true).Count)
+                (Get-HttpsRemains $savedPort $savedThumb).Removable
+                $n = @(Get-HttpsStrayCert | Where-Object { $_ -ne $savedThumb }).Count
+                if ($n) { "$n certificate(s) '$script:HttpsSubject' that no port uses" }
+                $ports = @(Get-HttpsMovedPort $savedPort) + @(if ($RemoveHttpsLeftovers) { Get-HttpsLeftoverPort $savedPort $true })
+                if ($ports.Count) { "the certificate binding of the dashboard on port $($ports -join ', '), with its certificate and reservations" }
             }
-            if (& $pending) {
+            if (@(& $pending).Count) {
                 $risk = Get-FolderRisk
                 if ($risk) { Write-Warning "The HTTPS parts are not removed by setup itself: $risk $riskNote" }
                 else { Invoke-Elevated (Get-HttpsElevatedCommand @remove -Compact) }
             }
-            $done = Test-HttpsRemoved $savedPort $savedThumb
-            if ($done) {
+            $saved = Get-HttpsRemains $savedPort $savedThumb
+            $done = -not $saved.Removable.Count
+            if ($done -and $httpsNamed -and $saved.Stays.Count) {
+                # Plain HTTP, but the config still names the parts: a later uninstall must find them.
+                $local = Read-Settings $localPath
+                if ($null -ne $local -and $local.ContainsKey('https')) { $local['https'] = [Text.Json.Nodes.JsonValue]::Create($false); Write-Json $localPath $local }
+                Write-Warning "Not removed: $($saved.Stays -join ', and '). An address of the port is reserved for another account, or another program uses the certificate, so setup leaves this alone. If it is the dashboard of that account, there is nothing to do. If it is yours, run Setup.ps1 -Uninstall again when that reservation is gone (netsh http show urlacl): the config of this folder still names the parts. The dashboard uses plain HTTP now."
+            }
+            elseif ($done) {
                 # Back to plain HTTP, as before -Https.
                 $local = Read-Settings $localPath
                 if ($null -ne $local -and ($local.ContainsKey('https') -or $local.ContainsKey('httpsThumbprint'))) { [void]$local.Remove('https'); [void]$local.Remove('httpsThumbprint'); Write-Json $localPath $local }
                 if ($httpsNamed) { Write-Host "Removed the HTTPS certificate, its binding to port $savedPort and the reservations of $(Get-HttpsUrlText $savedPort). The dashboard uses plain HTTP again." }
             }
-            if (& $pending) {
-                Write-Warning "HTTPS parts are still on this computer: a certificate '$script:HttpsSubject' (in the computer's personal store and trusted roots), its binding to a port, or the reservations of $(Get-HttpsUrlText $savedPort). Removing them needs administrator rights."
+            $left = @(& $pending)
+            if ($left.Count) {
+                Write-Warning "HTTPS parts are still on this computer: $($left -join '; '). Removing them needs administrator rights."
                 Write-ElevatedCommand (Get-HttpsElevatedCommand @remove)
-                Write-Host "Then run Setup.ps1 -Uninstall$(if ($RemoveHttpsLeftovers) { ' -RemoveHttpsLeftovers' }) again.$(if (-not $done) { ' Until then the dashboard stays on HTTPS, and does not start without these parts.' })"
+                Write-Host "Then run Setup.ps1 -Uninstall$(if ($RemoveHttpsLeftovers) { ' -RemoveHttpsLeftovers' }) again.$(if (-not $done -and $httpsOn) { ' Until then the dashboard stays on HTTPS, and does not start without these parts.' })"
             }
-            elseif ($RemoveHttpsLeftovers) { Write-Host 'No HTTPS parts of the dashboard are left under your account.' }
+            elseif ($RemoveHttpsLeftovers) { Write-Host 'No HTTPS parts of the dashboard are left that setup can find and remove under your account. Reservations without a certificate on other ports are not looked for: netsh http show urlacl lists them.' }
         }
         if (-not $RemoveHttpsLeftovers) {
             $ports = @(Get-HttpsLeftoverPort $savedPort $httpsNamed)
             $stray = if ($httpsNamed) { 0 } else { @(Get-HttpsStrayCert).Count }
-            $found = @(if ($ports.Count) { "a certificate binding of the dashboard on port $($ports -join ', '), with its reservations" }; if ($stray) { "$stray certificate(s) '$script:HttpsSubject' that no port uses" }) -join ', and '
+            # Reservations without a binding: a setup that was stopped between the two steps.
+            $own = if ($httpsNamed -or $savedPort -in $ports) { @() } else { @(Get-HttpsOwnUrl $savedPort) }
+            $found = @(if ($ports.Count) { "a certificate binding of the dashboard on port $($ports -join ', '), with its reservations" }; if ($own.Count) { "the reservation for your account of $($own -join ', ')" }; if ($stray) { "$stray certificate(s) '$script:HttpsSubject' that no port uses" }) -join ', and '
             if ($found) {
-                Write-Warning "Not removed, because the config of this folder does not name it: $found. Another copy of the dashboard under your account can use it. If none does, remove it with (administrator rights): $leftoverCommand"
+                Write-Warning "Not removed, because the config of this folder does not name it: $found. Another copy of the dashboard under your account can use it. If none does, remove it with (administrator rights): $leftoverCommand. $leftoverNote"
             }
         }
     }
@@ -478,7 +499,7 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
     else { $Https = Read-YesNo 'Serve the dashboard over HTTPS, so no other account on this computer can pose as it? (asks for administrator rights once)' }
 }
 $portChanged = $activePort -ne $savedPort
-# With HTTPS on, the certificate binding and the reservation move with the port.
+# With HTTPS on, the certificate binding and the reservations move with the port.
 if ($httpsOn -and $portChanged) { $Https = $true }
 # What -Https has to do: nothing ('ok'), take over parts that are complete already ('adopt': the printed command was
 # run by hand), or the step as administrator ('make').
@@ -630,6 +651,7 @@ if ($StatusLine) {
 
 if ($StartAtLogon) {
     & (Join-Path $root 'tools\Register-StartupTask.ps1') -Start -TaskName $TaskName
+    if (-not $?) { exit 1 }   # HTTPS is not complete: the script said what to do
     # The first start compiles the core and reads all transcripts.
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
     $up = $false

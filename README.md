@@ -184,7 +184,7 @@ git -C "$HOME\coding-buddy-dashboard" pull
 pwsh -File "$HOME\coding-buddy-dashboard\tools\Register-StartupTask.ps1" -Restart
 ```
 
-The derived store in `data\` stays. The first start after an update from version 1.0.1 or older reads all transcripts once more, to add notebook edits and some file edits that the old version did not count. Sessions whose transcript is gone keep the counts they had. With HTTPS on, the first start after an update from version 1.1.0 fails with "not all of the addresses … are reserved": run `pwsh -File .\Setup.ps1 -Https` once (see [HTTPS](#https)). If you start the dashboard by hand, press Ctrl+C and start it again instead of the second command. For an update from a zip, see [`SETUP.md`](SETUP.md#update).
+The derived store in `data\` stays. The first start after an update from version 1.0.1 or older reads all transcripts once more, to add notebook edits and some file edits that the old version did not count. Sessions whose transcript is gone keep the counts they had. If you start the dashboard by hand, press Ctrl+C in its window and start it again, instead of the second command above. With HTTPS on, after an update from version 1.1.0 the second command starts nothing and says that not all of the addresses are reserved: run `pwsh -File .\Setup.ps1 -Https` once (see [HTTPS](#https)). For an update from a zip, see [`SETUP.md`](SETUP.md#update).
 
 ### Uninstall
 
@@ -455,7 +455,10 @@ Removal goes by owner, not only by port:
 
 - A port where one of the three addresses is reserved for another account belongs to that account. Setup never removes the binding or the certificate there, also not as administrator.
 - Uninstall removes the parts that the config of this folder names: those of the saved port, and those of any other port that has the saved certificate bound. When the config names no HTTPS, it removes no HTTPS part and asks for no rights.
-- Other parts of the dashboard under your account can belong to a second copy of the dashboard, or to a setup that was not finished. `Setup.ps1 -Check` and `Setup.ps1 -Uninstall` report them, and uninstall prints the command that removes them: `pwsh -File .\Setup.ps1 -Uninstall -RemoveHttpsLeftovers`. `Setup.ps1 -Https -RemoveHttpsLeftovers` removes them and keeps HTTPS for this folder. Both remove the dashboard's bindings on all other ports with their reservations and certificates, so a second copy under your account loses its HTTPS.
+- If the binding or the certificate that the config names stays for that reason, uninstall says so. The dashboard then uses plain HTTP, and the config keeps the thumbprint, so a later uninstall can find the parts.
+- A certificate that any port still uses is never removed.
+- Other parts of the dashboard under your account can belong to a second copy of the dashboard, or to a setup that was not finished. `Setup.ps1 -Check` and `Setup.ps1 -Uninstall` report these: bindings on all ports, reservations without a binding on the port of this folder, and certificates that no port uses. They do not look for reservations without a binding on other ports: `netsh http show urlacl` lists those, and `netsh http delete urlacl url=…` removes one, as administrator.
+- `pwsh -File .\Setup.ps1 -Uninstall -RemoveHttpsLeftovers` removes the parts that are reported. It is a full uninstall of this folder too. `Setup.ps1 -Https -RemoveHttpsLeftovers` keeps HTTPS for this folder, and removes the bindings on all other ports with their reservations and certificates, but not certificates that no port uses. With both, a second copy under your account loses its HTTPS.
 
 The demo (`tools\Start-Demo.ps1`) always uses plain HTTP.
 

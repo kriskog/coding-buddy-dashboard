@@ -71,7 +71,7 @@ With a zip: unblock it as in step 2 and extract it to a temporary folder. Stop t
 
 Without the logon task there is nothing to restart: press Ctrl+C in the dashboard's window, and start it by hand again.
 
-With HTTPS on, an update from version 1.1.0 needs one more step, with administrator rights: `pwsh -File .\Setup.ps1 -Https`. That version reserved one address, and the dashboard now starts only with all three. `Setup.ps1 -Check` says so. The user then signs in once with `tools\Open-Dashboard.ps1`.
+With HTTPS on, an update from version 1.1.0 needs one more step, with administrator rights: `pwsh -File .\Setup.ps1 -Https`. That version reserved one address, and the dashboard now starts only with all three. The restart command and `Setup.ps1 -Check` say so. The user then signs in once with `tools\Open-Dashboard.ps1`.
 
 ## Remove
 

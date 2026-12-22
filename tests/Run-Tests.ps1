@@ -3913,6 +3913,32 @@ function New-TestCert {
     $now = [DateTimeOffset]::Now
     $req.CreateSelfSigned($now.AddDays(-1), $now.AddDays($Days))
 }
+# One binding and one reservation, as netsh prints them.
+function Get-BindingText([int]$Port, [string]$Hash, [string]$AppId = '{b7c1d7f4-5a0e-4b0f-9d53-6c1a2e8f4a31}') {
+    "    IP:port                      : 0.0.0.0:$Port`n    Certificate Hash             : $($Hash.ToLowerInvariant())`n    Application ID               : $AppId`n    Certificate Store Name       : MY`n`n"
+}
+function Get-ReservationText([string]$Url, [string]$Sid) {
+    "    Reserved URL            : $Url`n        User: EXAMPLE-PC\someone`n            Listen: Yes`n            Delegate: No`n            SDDL: D:(A;;GX;;;$Sid)`n`n"
+}
+# Makes a copy of the dashboard read stand-in lists instead of the bindings, reservations and certificate stores of
+# this computer. Its tools\Https.ps1 gets two functions at the end, which replace the real ones.
+function Set-HttpsStandIn([string]$App, [string]$Bindings, [string]$Reservations, [object[]]$Certs = @()) {
+    $dir = Join-Path $App 'stand-in'; $https = Join-Path $App 'tools\Https.ps1'; $mark = '# --- stand-in ---'
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse }
+    [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir 'sslcert.txt'), "`nSSL Certificate bindings:`n-------------------------`n`n$Bindings", $Utf8)
+    [IO.File]::WriteAllText((Join-Path $dir 'urlacl.txt'), "`nURL Reservations:`n-----------------`n`n$(Get-ReservationText 'http://+:80/Temporary_Listen_Addresses/' 'WD')$Reservations", $Utf8)
+    foreach ($c in $Certs) { [IO.File]::WriteAllBytes((Join-Path $dir "$($c.Thumbprint).cer"), $c.RawData) }
+    $text = [IO.File]::ReadAllText($https)
+    if (-not $text.Contains($mark)) {
+        [IO.File]::WriteAllText($https, $text + @"
+
+$mark
+function Show-DashHttp([string[]]`$What) { `$global:LASTEXITCODE = 0; [IO.File]::ReadAllText('$dir\' + `$What[0] + '.txt') }
+function Get-HttpsStoreCert { Get-ChildItem -LiteralPath '$dir' -Filter *.cer | ForEach-Object { [Security.Cryptography.X509Certificates.X509Certificate2]::new(`$_.FullName) } }
+"@, $Utf8)
+    }
+}
 Test-Case 'https: the elevated command is exactly the checked values plus fixed text, and bad input is refused' {
     . (Join-Path $RepoRoot 'tools\Https.ps1')
     $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; $thumb = 'ab' * 20
@@ -3955,6 +3981,12 @@ Test-Case 'https: the elevated command is exactly the checked values plus fixed 
     # Other ports: only those that have the saved certificate bound, or all of the dashboard's with $all. Never the current one.
     Assert-True ($fixed.Contains('if ([int]$n -ne $port -and ($all -or ($oldThumb -and $hash -eq $oldThumb))) { Remove-DashHttps ([int]$n) $hash }')) 'which other ports are cleaned'
     Assert-True ($fixed.LastIndexOf('Remove-DashElsewhere') -gt $bind) 'and in the make step only when the new parts work'
+    # A certificate that a port still uses stays: with a copied config, the saved one can be another account's.
+    $rc = $fixed.Substring((& $at 'function Remove-DashCert('), (& $at 'function Remove-DashHttps(') - (& $at 'function Remove-DashCert('))
+    Assert-True ($rc.Contains('foreach ($t in Select-DashUnbound $Thumbs $bindings |')) 'only unbound certificates are removed'
+    Assert-Equal ([regex]::Matches($fixed, 'Remove-Item').Count) ([regex]::Matches($rc, 'Remove-Item').Count) 'and no other place removes one'
+    Assert-True ($rm.IndexOf('http delete sslcert') -lt $rm.IndexOf('Remove-DashCert $thumbs')) 'the binding of an own old part goes first, so its certificate goes too'
+    Assert-True ($fixed.Contains("`$exe = Join-Path ([Environment]::SystemDirectory) 'netsh.exe'") -and $fixed -notmatch '(?m)&\s*netsh|^\s*netsh') 'netsh is called by its full path'
     # For one command line: the same commands without comments and indentation.
     $compact = Get-HttpsElevatedCommand -Port 8790 -Sid $sid -OldPort 8787 -OldThumbprint $thumb -Compact
     [void][Management.Automation.Language.Parser]::ParseInput($compact, [ref]$null, [ref]$errors)
@@ -3974,6 +4006,28 @@ Test-Case 'https: the elevated command is exactly the checked values plus fixed 
     foreach ($bad in 'xyz', ('g' * 40), ('a' * 39), ('a' * 41), (('a' * 39) + "'"), (('a' * 40) + "`n")) {
         Assert-True (& $refused @{ Port = 8787; Sid = $sid; OldThumbprint = $bad }) "thumbprint refused: $bad"
     }
+}
+Test-Case 'https: a certificate that any port still uses is not removed' {
+    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    $theirs = 'AB' * 20; $ours = 'CD' * 20
+    # The saved thumbprint came from a copied config: port 8787 of another account still has that certificate.
+    $text = Get-BindingText 8787 $theirs
+    Assert-SetEqual @(Select-DashUnbound @($ours, $theirs, '', 'xyz', $ours) $text) @($ours) 'the bound one stays, and only thumbprints count'
+    Assert-SetEqual @(Select-DashUnbound @($theirs.ToLowerInvariant()) $text) @() 'upper and lower case are the same'
+    Assert-SetEqual @(Select-DashUnbound @($theirs) (Get-BindingText 8788 $theirs '{11111111-2222-3333-4444-555555555555}')) @() 'a binding of another program counts too'
+    Assert-SetEqual @(Select-DashUnbound @($ours, $theirs) "The system cannot find the file specified.`n") @($ours, $theirs) 'no binding at all'
+    # The function of the elevated text itself, with stand-ins for the certificate stores.
+    $ast = [Management.Automation.Language.Parser]::ParseInput($script:HttpsElevatedBody, [ref]$null, [ref]$null)
+    $def = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-DashCert' }, $true).Extent.Text
+    $code = "param(`$text, `$subject)`n" + $script:HttpsShared + "`n" + $def + @'
+
+function Show-DashHttp { $text }
+function Get-Item([string]$LiteralPath) { [pscustomobject]@{ Subject = $subject } }
+function Remove-Item([string]$LiteralPath, [switch]$DeleteKey) { "$LiteralPath key=$DeleteKey" }
+'@
+    $gone = @(& ([scriptblock]::Create($code + "`nRemove-DashCert @('$ours', '$theirs') ''")) $text $script:HttpsSubject)
+    Assert-SetEqual $gone @("Cert:\LocalMachine\My\$ours key=True", "Cert:\LocalMachine\Root\$ours key=False") 'only our own old certificate goes'
+    Assert-Equal @(& ([scriptblock]::Create($code + "`nRemove-DashCert @('$ours') '$ours'")) $text $script:HttpsSubject).Count 0 'the new certificate is kept'
 }
 Test-Case 'https: the binding, the reservation and the state are read from stand-in inputs' {
     . (Join-Path $RepoRoot 'tools\Https.ps1')
@@ -4049,13 +4103,23 @@ URL Reservations:
     Assert-Equal @(Find-DashOtherReservation $three 8791).Count 0 'our own three addresses are not "another reservation"'
     Assert-SetEqual @(Find-DashOtherReservation ($three + (& $entry 'https://127.0.0.1:8791/sub/' $sid) + (& $entry 'http://127.0.0.1:8791/' $sid) + (& $entry 'https://127.0.0.2:8791/' $sid) + (& $entry 'https://[::]:8791/' $sid)) 8791) @(
         'https://127.0.0.1:8791/sub/', 'http://127.0.0.1:8791/', 'https://127.0.0.2:8791/', 'https://[::]:8791/') 'every other one on the port still is: a subpath, plain http, other addresses'
-    # Removal: nothing of ours may be left, and a port of another account does not count.
-    Assert-Equal (Resolve-HttpsRemoved @('', '', '') $null $false) $true 'nothing there'
-    Assert-Equal (Resolve-HttpsRemoved @('', 'ours', '') $null $false) $false 'one reservation of ours is left'
-    Assert-Equal (Resolve-HttpsRemoved @('', '', '') $thumb $false) $false 'a binding is left'
-    Assert-Equal (Resolve-HttpsRemoved @('', '', '') $null $true) $false 'the certificate is left'
-    Assert-Equal (Resolve-HttpsRemoved @('other', '', '') $thumb $true) $true 'the port of another account: its binding is not ours to remove'
-    Assert-Equal (Resolve-HttpsRemoved @('other', 'ours', '') $thumb $false) $false 'but a reservation of ours there is'
+    # http.sys also takes an IP address after the port. Such an address is never one of the three.
+    $bound = (& $entry 'https://localhost:8791:127.0.0.1/' $sid) + (& $entry 'https://+:8791:[::1]/sub/' $sid) + (& $entry 'https://[::1]:8791:[::1]/' $sid) + (& $entry 'https://localhost:18791:127.0.0.1/' $sid) + (& $entry 'https://[2001:db8::8791]:80/' $sid)
+    Assert-SetEqual @(Find-DashOtherReservation ($three + $bound) 8791) @('https://localhost:8791:127.0.0.1/', 'https://+:8791:[::1]/sub/', 'https://[::1]:8791:[::1]/') 'host, port and IP address: found for the right port'
+    Assert-SetEqual @(Find-DashOtherReservation (& $entry 'https://localhost:8791:127.0.0.1/' $sid) 8791) @('https://localhost:8791:127.0.0.1/') 'also when it is the only one in the list'
+    # What is left: what the step as administrator can remove, and what it leaves alone.
+    $remains = { param([string[]]$States, $Bound, [bool]$Cert, [bool]$Kept) $r = Resolve-HttpsRemains 8791 $thumb $States $Bound $Cert $Kept; "remove: $($r.Removable -join '; ') | stays: $($r.Stays -join '; ')" }
+    $b = "the certificate binding of port 8791 (certificate $thumb)"; $c = "the certificate $thumb in the computer's certificate stores"
+    Assert-Equal (& $remains @('', '', '') $null $false $false) 'remove:  | stays: ' 'nothing there'
+    Assert-Equal (& $remains @('ours', '', 'ours') $null $false $false) 'remove: the reservation for your account of https://localhost:8791/, https://[::1]:8791/ | stays: ' 'only reservations'
+    Assert-Equal (& $remains @('', '', '') $thumb $true $false) "remove: $b; $c | stays: " 'binding and certificate'
+    Assert-Equal (& $remains @('', 'other', '') $thumb $true $true) "remove:  | stays: $b; $c" 'an address of another account: both stay, and are named'
+    Assert-Equal (& $remains @('ours', 'other', '') $thumb $true $true) "remove: the reservation for your account of https://localhost:8791/ | stays: $b; $c" 'but a reservation of ours there goes'
+    Assert-Equal (& $remains @('other', 'other', 'other') $null $true $false) "remove: $c | stays: " 'a certificate that no port uses goes'
+    Assert-Equal (Test-HttpsCertKept $thumb (Get-BindingText 8787 $thumb) @{ 8787 = 'other' }) $true 'in use on a port of another account'
+    Assert-Equal (Test-HttpsCertKept $thumb (Get-BindingText 8787 $thumb) @{ 8787 = 'ours' }) $false 'in use on a port of ours: it goes with the binding'
+    Assert-Equal (Test-HttpsCertKept $thumb (Get-BindingText 8787 $thumb '{11111111-2222-3333-4444-555555555555}') @{}) $true 'in use by another program'
+    Assert-Equal (Test-HttpsCertKept $thumb (Get-BindingText 8787 ('CD' * 20)) @{}) $false 'not in use'
     # Parts that the config does not name: bindings of the dashboard on ports that are not another account's.
     $two = $bindings + "`n    IP:port                      : 0.0.0.0:8795`n    Certificate Hash             : $('ef' * 20)`n    Application ID               : $app`n`n" +
         "    IP:port                      : 0.0.0.0:8796`n    Certificate Hash             : $('12' * 20)`n    Application ID               : $app`n`n"
@@ -4232,16 +4296,13 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OPTION The dashboard uses plain HTTP*-Https*') $r.text
     $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 0 $r.text
     Assert-True ($r.text -like "*opened as administrator*`$port = $port `$sid = 'S-1-*New-SelfSignedCertificate*HTTPS was not set up*Setup.ps1 -Https again*") $r.text
-    Assert-True ($r.text -like "*`$remove = `$false `$all = `$false *https://127.0.0.1:`$Port/*") "other ports are left alone, and the loopback addresses are reserved too: $($r.text)"
+    Assert-True ($r.text -like "*`$remove = `$false `$all = `$false *https://127.0.0.1:`$Port/*") "the printed command leaves other ports alone, and its text has the loopback addresses: $($r.text)"
     # A config that names no HTTPS: uninstall removes no HTTPS part and asks for no rights. What it finds, it only reports.
     $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 0 $r.text
     Assert-True ($r.text -like '*Done.*' -and $r.text -notlike '*opened as administrator*' -and $r.text -notlike '*New-SelfSignedCertificate*' -and $r.text -notlike '*Removed the HTTPS certificate*') $r.text
     Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
-    # The switch for those parts is explicit, and works only with -Uninstall or -Https. With nothing there, it has nothing to do;
-    # with parts of another copy on this computer, it prints the command (this process cannot ask for the rights).
+    # The switch for those parts is explicit, and works only with -Uninstall or -Https. The test with stand-in lists covers -Uninstall.
     $r = Invoke-Setup $app $dir @('-RemoveHttpsLeftovers'); Assert-True ($r.code -eq 1 -and $r.text -like '*-RemoveHttpsLeftovers works only with -Uninstall or -Https*') $r.text
-    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); Assert-Equal $r.code 0 $r.text
-    Assert-True ($r.text -like '*No HTTPS parts of the dashboard are left*' -or $r.text -like "*`$remove = `$true `$all = `$true *Setup.ps1 -Uninstall -RemoveHttpsLeftovers again*") $r.text
     $r = Invoke-Setup $app $dir @('-Https', '-RemoveHttpsLeftovers'); Assert-Equal $r.code 0 $r.text
     Assert-True ($r.text -like "*`$remove = `$false `$all = `$true *HTTPS was not set up*") $r.text
     Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
@@ -4282,6 +4343,110 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     Assert-True ($r.text -like '*-Https was not started*tools\Https.ps1*-ProtectFolder first*does not undo a change*read the command*' -and $r.text -notlike '*New-SelfSignedCertificate*') $r.text
     $r = Invoke-Setup $app $dir @('-Https', '-ProtectFolder'); Assert-Equal $r.code 0 $r.text
     Assert-True ($r.text -like '*Only you, SYSTEM*New-SelfSignedCertificate*HTTPS was not set up*') "with the folder closed first, setup goes on: $($r.text)"
+}
+Test-Case 'https: check and uninstall name every part that is there, from stand-in lists' {
+    if (Test-Elevated) { Skip-Test 'this process has administrator rights: setup would run the command, not print it' }
+    $dir = New-TempDir; $port = 8791; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'
+    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    $cert = New-TestCert; $cert2 = New-TestCert; $saved = $cert.Thumbprint; $second = $cert2.Thumbprint
+    $all = { param([int]$P, [string]$Sid) (Get-DashUrl $P | ForEach-Object { Get-ReservationText $_ $Sid }) -join '' }
+    $has = { param($R, [string[]]$Parts) foreach ($x in $Parts) { Assert-True $R.text.Contains($x) "has '$x': $($R.text)" } }
+    $not = { param($R, [string[]]$Parts) foreach ($x in $Parts) { Assert-True (-not $R.text.Contains($x)) "does not have '$x': $($R.text)" } }
+    $wide = "`$remove = `$true `$all = `$true"; $narrow = "`$remove = `$true `$all = `$false"; $full = 'That command is a full uninstall'
+
+    # Nothing there.
+    Set-HttpsStandIn $app '' ''
+    $r = Invoke-Setup $app $dir @('-Check'); & $has $r 'OPTION The dashboard uses plain HTTP'; & $not $r 'Reserved for your account', 'HTTPS parts', $full
+    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); & $has $r 'No HTTPS parts of the dashboard are left'; & $not $r $wide, 'Not removed'
+
+    # A setup that was stopped after the reservations: nothing is bound, and the config names no HTTPS.
+    $before = [IO.File]::ReadAllText($f)
+    Set-HttpsStandIn $app '' (& $all $port $me)
+    $r = Invoke-Setup $app $dir @('-Check')
+    & $has $r "OPTION Reserved for your account, but port $port has no certificate of the dashboard: https://localhost:$port/, https://127.0.0.1:$port/, https://[::1]:$port/.", '-Uninstall -RemoveHttpsLeftovers', $full, 'OPTION The dashboard uses plain HTTP'
+    $r = Invoke-Setup $app $dir @('-Uninstall')
+    & $has $r "Not removed, because the config of this folder does not name it: the reservation for your account of https://localhost:$port/, https://127.0.0.1:$port/, https://[::1]:$port/.", $full, 'on all ports'
+    & $not $r $wide, $narrow
+    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); Assert-Equal $r.code 0 $r.text
+    & $has $r 'HTTPS parts are still on this computer: the reservation for your account', $wide, 'Setup.ps1 -Uninstall -RemoveHttpsLeftovers again'
+    & $not $r 'No HTTPS parts of the dashboard are left', 'stays on HTTPS'
+    Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
+    # The same reservations for another account are not ours to report.
+    Set-HttpsStandIn $app '' (& $all $port $other)
+    $r = Invoke-Setup $app $dir @('-Check'); & $not $r 'Reserved for your account'
+    $r = Invoke-Setup $app $dir @('-Uninstall'); & $not $r 'Not removed'
+
+    # All parts there, but not in the config; and one certificate that no port uses.
+    Set-HttpsStandIn $app (Get-BindingText $port $saved) (& $all $port $me) @($cert, $cert2)
+    $r = Invoke-Setup $app $dir @('-Check')
+    & $has $r "OPTION Port $port has the dashboard's HTTPS certificate, but HTTPS is not on in the config of this folder", $full, "OPTION 1 certificate(s) 'CN=Coding Buddy Dashboard localhost' that no port uses"
+    $r = Invoke-Setup $app $dir @('-Uninstall'); & $has $r "a certificate binding of the dashboard on port $port, with its reservations, and 1 certificate(s)"; & $not $r $wide, $narrow, 'the reservation for your account'
+    Set-HttpsStandIn $app (Get-BindingText $port $saved) (& $all $port $other) @($cert)
+    $r = Invoke-Setup $app $dir @('-Check'); & $has $r "OPTION Port $port has the HTTPS certificate of a dashboard of another account"
+
+    # The config names the saved certificate. It is bound to another port (the port was changed by hand), another port
+    # has another certificate of the dashboard (a leftover), and a third belongs to another account.
+    $on = @{ port = $port; https = $true; httpsThumbprint = $saved } | ConvertTo-Json
+    [IO.File]::WriteAllText($f, $on, $Utf8)
+    Set-HttpsStandIn $app ((Get-BindingText 8792 $saved) + (Get-BindingText 8793 $second) + (Get-BindingText 8794 ('EF' * 20))) ((& $all 8792 $me) + (& $all 8793 $me) + (& $all 8794 $other)) @($cert, $cert2)
+    $r = Invoke-Setup $app $dir @('-Check'); Assert-Equal $r.code 1 'not complete'
+    & $has $r "MISSING HTTPS is on, but port $port has no certificate binding", 'OPTION Port 8792 still has the saved HTTPS certificate', 'OPTION Port 8793 has HTTPS parts of the dashboard that the config of this folder does not name'; & $not $r '8794'
+    $r = Invoke-Setup $app $dir @('-Uninstall')
+    & $has $r $narrow, 'on port 8792, with its certificate and reservations', 'stays on HTTPS', 'Not removed, because the config of this folder does not name it: a certificate binding of the dashboard on port 8793'; & $not $r 'Removed the HTTPS certificate', '8794'
+    Assert-Equal ([IO.File]::ReadAllText($f)) $on 'the config still names the parts'
+    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); & $has $r $wide, 'on port 8792, 8793, with its certificate and reservations'; & $not $r 'Not removed', '8794'
+
+    # One of the three addresses is another account's: the binding and the certificate stay, and uninstall says so.
+    Set-HttpsStandIn $app (Get-BindingText $port $saved) (Get-ReservationText "https://127.0.0.1:$port/" $other) @($cert)
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 0 $r.text
+    & $has $r "Not removed: the certificate binding of port $port (certificate $saved), and the certificate $saved in the computer's certificate stores."; & $not $r 'Removed the HTTPS certificate', $narrow
+    $c = Get-Content -Raw $f | ConvertFrom-Json; Assert-Equal $c.https $false 'plain HTTP'; Assert-Equal $c.httpsThumbprint $saved 'the thumbprint stays, for a later uninstall'
+    # That reservation is gone: the same command now removes the parts, and then cleans the config.
+    Set-HttpsStandIn $app (Get-BindingText $port $saved) '' @($cert)
+    $r = Invoke-Setup $app $dir @('-Uninstall'); & $has $r $narrow, "HTTPS parts are still on this computer: the certificate binding of port $port"; & $not $r 'stays on HTTPS'
+    Set-HttpsStandIn $app '' ''
+    $r = Invoke-Setup $app $dir @('-Uninstall'); & $has $r 'Removed the HTTPS certificate'
+    Assert-SetEqual (Get-Content -Raw $f | ConvertFrom-Json).PSObject.Properties.Name @('port') 'nothing of HTTPS in the config'
+}
+Test-Case 'startup task: with HTTPS not complete, -Restart and -Start start nothing and say what to do' {
+    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    $port = 8791; $cert = New-TestCert; $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $app = New-AppCopy @{ port = $port; https = $true; httpsThumbprint = $cert.Thumbprint }; $f = Join-Path $app 'config.local.json'
+    $task = "ccdash-test-$([guid]::NewGuid().ToString('N'))"
+    $run = { param([string]$Switch)
+        $out = (pwsh -NoProfile -File (Join-Path $app 'tools\Register-StartupTask.ps1') $Switch -TaskName $task *>&1 | Out-String) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' '
+        @{ code = $LASTEXITCODE; text = $out } }
+    try {
+        # As version 1.1.0 left it: only the name is reserved.
+        Set-HttpsStandIn $app (Get-BindingText $port $cert.Thumbprint) (Get-ReservationText "https://localhost:$port/" $me) @($cert)
+        $check = (Invoke-Setup $app (New-TempDir) @('-Check')).text
+        foreach ($switch in '-Restart', '-Start') {
+            $r = & $run $switch; Assert-Equal $r.code 1 "$switch : $($r.text)"
+            Assert-True ($r.text -like '*HTTPS is on, but not all of the addresses*To repair it, run: pwsh -File .\Setup.ps1 -Https *' -and $r.text -notlike '*Started the task*' -and $r.text -notlike '*Registered*') "$switch : $($r.text)"
+            Assert-True $check.Contains(($r.text -split ' To repair it')[0].Trim()) "the same text as -Check: $($r.text)"
+        }
+        Assert-True ($null -eq (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) 'no task was made'
+        Assert-True (-not (Test-Path (Join-Path $app 'data'))) 'and no dashboard ran'
+        $r = & $run '-Stop'; Assert-True ($r.code -eq 0 -and $r.text -like '*was not running*') "-Stop does not look at HTTPS: $($r.text)"
+        # Setup stops there too, and does not wait for a dashboard that cannot come.
+        $r = Invoke-Setup $app (New-TempDir) @('-StartAtLogon', '-NoBrowser'); Assert-Equal $r.code 1 $r.text
+        Assert-True ($r.text -like '*not all of the addresses*To repair it*' -and $r.text -notlike '*does not answer*') $r.text
+        # Another reservation: -Https would refuse, so it is not named as the repair.
+        Set-HttpsStandIn $app (Get-BindingText $port $cert.Thumbprint) (((Get-DashUrl $port | ForEach-Object { Get-ReservationText $_ $me }) -join '') + (Get-ReservationText "https://+:$port/" 'WD')) @($cert)
+        $r = & $run '-Restart'; Assert-True ($r.code -eq 1 -and $r.text -like '*another address reservation*Choose another port*' -and $r.text -notlike '*To repair it*') $r.text
+        # Complete parts, and HTTPS off: it goes on, to the message about the task that is not there.
+        Set-HttpsStandIn $app (Get-BindingText $port $cert.Thumbprint) ((Get-DashUrl $port | ForEach-Object { Get-ReservationText $_ $me }) -join '') @($cert)
+        $r = & $run '-Restart'; Assert-True ($r.text -like '*No task named*') "complete: $($r.text)"
+        [IO.File]::WriteAllText($f, "{ `"port`": $port }", $Utf8); Set-HttpsStandIn $app '' ''
+        $r = & $run '-Restart'; Assert-True ($r.text -like '*No task named*') "HTTPS off: $($r.text)"
+        # A value that the dashboard refuses.
+        [IO.File]::WriteAllText($f, "{ `"port`": $port, `"https`": `"true`" }", $Utf8)
+        $r = & $run '-Restart'; Assert-True ($r.code -eq 1 -and $r.text -like '*must be true or false*') $r.text
+    }
+    finally {
+        foreach ($n in $task, 'ccdash-test-none') { Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }
+    }
 }
 Test-Case 'https: the folder check also holds when the test process has administrator rights' {
     # Refused before anything is asked of Windows, so this changes nothing on any computer.
@@ -4377,10 +4542,14 @@ Test-Case 'https: end to end with administrator rights: setup, the dashboard ove
         Assert-Equal (Invoke-WebRequest "https://localhost:$port/" -TimeoutSec 10).Content $index 'the page over HTTPS'
         $plain = try { (Invoke-WebRequest "http://localhost:$port/" -TimeoutSec 10).Content } catch { '' }
         Assert-True ($plain -cne $index) 'plain HTTP on the port is not the dashboard'
-        # The loopback addresses are held, and never served: the certificate is not for them, and the host check refuses them.
+        # The loopback addresses are held, and never served: the certificate is not for them, and the host check of the
+        # dashboard answers 403. No answer, or a 400 of http.sys, means that the dashboard does not hold the address.
+        # Only a computer without IPv6 may give no answer for [::1].
         foreach ($u in @(Get-DashUrl $port)[1, 2]) {
             $ip = try { Invoke-WebRequest $u -TimeoutSec 10 -SkipCertificateCheck -SkipHttpErrorCheck } catch { $null }
-            Assert-True (-not $ip -or ($ip.StatusCode -ne 200 -and $ip.Content -cne $index)) "not the page: $u"
+            if (-not $ip -and $u -like '*::1*' -and -not [Net.Sockets.Socket]::OSSupportsIPv6) { continue }
+            Assert-True ($null -ne $ip) "the dashboard answers on $u"
+            Assert-Equal "$([int]$ip.StatusCode) $($ip.Content)" '403 Forbidden' "the refusal of the dashboard: $u"
         }
         Stop-Tree $p.Id; $p.WaitForExit(10000) | Out-Null; $p = $null
         Assert-True ($out.Result -like "*Dashboard on https://localhost:$port/*") 'the dashboard names its address'
@@ -4402,7 +4571,7 @@ Test-Case 'https: end to end with administrator rights: setup, the dashboard ove
     }
     finally {
         if ($p) { Stop-Tree $p.Id }
-        # Also when an assertion failed half way: remove what is there on both ports, found by the port and the saved
+        # Also when an assertion failed half way: remove what is there on the three ports, found by the port and the saved
         # or bound certificate.
         foreach ($x in $port1, $port2, $port3) {
             try {
