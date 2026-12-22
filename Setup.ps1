@@ -521,6 +521,8 @@ elseif ($httpsTodo) {
         if (Test-InstanceRunning $dataDir) {
             & (Join-Path $root 'tools\Register-StartupTask.ps1') -Stop -TaskName $TaskName
             $stopped = $true
+            # The stopped processes need a moment to end and to let go of the lock.
+            for ($i = 0; $i -lt 50 -and (Test-InstanceRunning $dataDir); $i++) { Start-Sleep -Milliseconds 200 }
             if (Test-InstanceRunning $dataDir) { throw 'The dashboard could not be stopped, so -Https was not started. Stop it, then run this again.' }
         }
         Invoke-Elevated (Get-HttpsElevatedCommand @install -Compact)
