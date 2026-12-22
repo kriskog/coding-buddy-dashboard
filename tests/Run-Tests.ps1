@@ -2211,6 +2211,142 @@ Test-Case 'diff: diffEnabled=false and UNC paths are skipped' {
     $r = ConvertTo-Plain ($an.DiffForCwd('\\server\share\repo'))
     Assert-Equal $r.repo $false 'unc repo=false'
     Assert-True ($r.reason -like 'Network path*') "unc reason: $($r.reason)"
+    # Off means off, also for the changes from the transcript and for a trusted folder.
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-EditResultLine -Uuid 'off1' -Ts $T0 -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('+x'))) }))
+    [void]$s.Scan()
+    $e.Cfg.DiffEnabled = $false
+    foreach ($trusted in $false, $true) {
+        if ($trusted) { $e.Cfg.GitDiffFolders.Add('C:\work') }
+        $r = ConvertTo-Plain ($an.Diff('S1'))
+        Assert-True ($r.reason -like '*diffEnabled: false*') "off, trusted=$trusted : $($r.reason)"
+        Assert-True ($null -eq $r.PSObject.Properties['files']) "no files, trusted=$trusted"
+    }
+}
+
+Test-Case 'config: gitDiffFolders is empty by default, and covers a folder and the folders below it' {
+    Assert-Equal ([CcDash.Config]::FromJson('{}').GitDiffFolders.Count) 0 'default'
+    Assert-Equal ([CcDash.Config]::FromJson('{}').GitDiffAllowed('C:\work')) $false 'nothing is trusted by default'
+    Assert-Equal @((Get-Content -Raw (Join-Path $RepoRoot 'config.json') | ConvertFrom-Json).gitDiffFolders).Count 0 'shared config'
+    $c = [CcDash.Config]::FromJson('{"gitDiffFolders":["C:\\work\\alpha\\", "D:/repos", "relative", "", 5, null]}')
+    Assert-Equal $c.GitDiffFolders.Count 2 'only full paths count'
+    foreach ($yes in 'C:\work\alpha', 'c:\WORK\Alpha\', 'C:/work/alpha/sub', 'C:\work\beta\..\alpha\x', 'D:\repos\a\b') { Assert-Equal $c.GitDiffAllowed($yes) $true "covered: $yes" }
+    foreach ($no in 'C:\work', 'C:\work\alphabet', 'C:\work\alpha\..\beta', 'D:\', 'alpha', '', $null) { Assert-Equal $c.GitDiffAllowed($no) $false "not covered: $no" }
+    Assert-Equal ([CcDash.Config]::FromJson('{"gitDiffFolders":"C:\\work"}').GitDiffFolders.Count) 0 'not a list'
+}
+
+function Get-FailedEditLine([string]$Uuid, [long]$Ts, $Result) {
+    New-UserLine -Uuid $Uuid -Ts $Ts -ToolUseResult $Result -Content @(@{ type = 'tool_result'; tool_use_id = 'toolu_x'; content = 'failed'; is_error = $true })
+}
+function Get-ChangedFile($Diff, [string]$Path) { @($Diff.files | Where-Object path -EQ $Path)[0] }
+
+Test-Case 'changes: the files of a session come from its transcript, latest first, with the counts of the details' {
+    $e = New-TestEnv
+    $nb = '{"cells":[{"id":"c0","source":["keep"]},{"id":"c1","source":["import os\n","x = 1\n","print(x)"]}]}'
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-AssistantLine -Ts $T0 -MsgId 'ch1'),
+        (New-EditResultLine -Uuid 'ch-a' -Ts ($T0 + 1000) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @(' far', ' near', '-old', '+new', ' after', ' far2'))) }),
+        (New-EditResultLine -Uuid 'ch-n' -Ts ($T0 + 2000) -Result @{ notebook_path = 'D:\other\n.ipynb'; cell_id = 'c1'; edit_mode = 'replace'; new_source = "import os`nx = 2`nprint(x)"; original_file = $nb }),
+        # A MultiEdit: two hunks.
+        (New-EditResultLine -Uuid 'ch-m' -Ts ($T0 + 3000) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('-one', '+1')), (New-Patch @('+two'))) }),
+        (New-EditResultLine -Uuid 'ch-w' -Ts ($T0 + 5000) -Result @{ type = 'create'; filePath = 'C:\work\alpha\b\new.txt'; content = "first`nsecond`n"; structuredPatch = @() }),
+        # Not changes of this session: failed calls, and a line copied from another session.
+        (Get-FailedEditLine 'ch-f1' ($T0 + 6000) 'Error: String to replace not found in file.'),
+        (Get-FailedEditLine 'ch-f2' ($T0 + 6100) @{ filePath = 'C:\work\alpha\failed.txt'; structuredPatch = @((New-Patch @('+never'))) }),
+        (New-EditResultLine -Sid 'OLD' -Uuid 'ch-o' -Ts ($T0 + 6200) -Result @{ filePath = 'C:\work\alpha\other.txt'; structuredPatch = @((New-Patch @('+theirs'))) })
+    )
+    Add-Lines (Get-SubagentPath $e 'S1') @((New-EditResultLine -Uuid 'ch-s' -Sid 'S1' -Side -Ts ($T0 + 7000) -Result @{ type = 'update'; filePath = 'C:\work\alpha\sub.txt'; structuredPatch = @((New-Patch @('-x', '+y'))) }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Diff('S1'))
+    Assert-Equal $r.source 'transcript' 'source'; Assert-Equal $r.reason $null 'no reason'
+    Assert-Equal (@($r.files).path -join ' | ') 'sub.txt | b\new.txt | a.txt | D:\other\n.ipynb' 'order and paths'
+    $a = Get-ChangedFile $r 'a.txt'
+    Assert-Equal @($a.hunks).Count 3 'a.txt hunks'; Assert-Equal $a.edits 2 'a.txt edits'
+    Assert-Equal ($a.hunks[0].lines -join '|') ' near|-old|+new| after' 'one line of context'
+    Assert-Equal ($a.hunks[2].lines -join '|') '+two' 'second hunk of the MultiEdit'
+    Assert-Equal "$($a.add)/$($a.del)" '3/2' 'a.txt counts'; Assert-Equal $a.ts ($T0 + 3000) 'a.txt time'; Assert-Equal $a.tag $null 'an edit has no tag'
+    $w = Get-ChangedFile $r 'b\new.txt'
+    Assert-Equal ($w.hunks[0].lines -join '|') '+first|+second' 'a new file is all added lines'; Assert-Equal $w.tag 'new file' 'tag'
+    Assert-Equal (Get-ChangedFile $r 'sub.txt').tag 'replaced' 'tag of a file that was there'
+    $n = Get-ChangedFile $r 'D:\other\n.ipynb'
+    Assert-Equal ($n.hunks[0].lines -join '|') ' import os|-x = 1|+x = 2| print(x)' 'equal lines of the cell are no change'
+    $d = ConvertTo-Plain ($an.Session('S1'))
+    Assert-Equal $r.fileTotal $d.filesEdited 'files as in the details'
+    Assert-Equal $r.add $d.linesAdded 'added as in the details'; Assert-Equal $r.del $d.linesRemoved 'removed as in the details'
+    Assert-Equal "$($r.add)/$($r.del)" '7/4' 'totals'; Assert-Equal $r.shortened $false 'complete'
+}
+Test-Case 'changes: secrets are masked, also in removed lines and over more lines, and no text goes into the store' {
+    $e = New-TestEnv
+    $begin = '-----BEGIN ' + 'PRIVATE KEY-----'; $end = '-----END ' + 'PRIVATE KEY-----'
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-EditResultLine -Uuid 'se1' -Ts $T0 -Result @{ filePath = 'C:\work\alpha\a.env'; structuredPatch = @((New-Patch @(' plain-context', '-DB_PASSWORD=hunter2', '+DB_PASSWORD=hunter3', '+plain-text'))) }),
+        (New-EditResultLine -Uuid 'se2' -Ts ($T0 + 1000) -Result @{ type = 'create'; filePath = 'C:\work\alpha\k.pem'; content = "$begin`nmade-up-body-1`nmade-up-body-2`n$end`nafter`n" })
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
+    Assert-Equal ((Get-ChangedFile $r 'a.env').hunks[0].lines -join '|') ' plain-context|-DB_PASSWORD=[redacted]|+DB_PASSWORD=[redacted]|+plain-text' 'values masked, signs kept'
+    Assert-Equal ((Get-ChangedFile $r 'k.pem').hunks[0].lines -join '|') '+[redacted]|+after' 'the key is masked as a block'
+    foreach ($f in [IO.Directory]::GetFiles($e.DataDir, '*', 'AllDirectories')) {
+        Assert-True ([IO.File]::ReadAllText($f) -notmatch 'hunter|made-up-body|plain-') "no file text in $([IO.Path]::GetFileName($f))"
+    }
+}
+Test-Case 'changes: long answers are shortened and say so, and the counts stay complete' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $lines = foreach ($i in 1..60) { New-EditResultLine -Uuid "lo$i" -Ts ($T0 + $i * 1000) -Result @{ type = 'create'; filePath = "C:\work\alpha\f$i.txt"; content = (1..100 | ForEach-Object { "line $_" }) -join "`n" } }
+    Add-Lines $f $lines
+    Add-Lines $f @((New-EditResultLine -Uuid 'lo-big' -Ts ($T0 + 100000) -Result @{ type = 'create'; filePath = 'C:\work\alpha\big.txt'; content = ('x' * 5000) + "`n" + ((1..4999 | ForEach-Object { "row $_" }) -join "`n") }))
+    # Many small edits of one file: the latest ones stay.
+    Add-Lines $f @(1..700 | ForEach-Object { New-EditResultLine -Uuid "sm$_" -Ts ($T0 + 200000 + $_) -Result @{ filePath = 'C:\work\alpha\small.txt'; structuredPatch = @((New-Patch @("+edit $_"))) } })
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
+    Assert-Equal $r.shortened $true 'shortened'; Assert-Equal $r.fileTotal 62 'all files counted'; Assert-Equal @($r.files).Count 50 'file cap'
+    Assert-Equal $r.add (6000 + 5000 + 700) 'all lines counted'
+    $shown = 0; foreach ($x in $r.files) { foreach ($k in $x.hunks) { $shown += @($k.lines).Count } }
+    Assert-Equal $shown 2000 'cap of the whole answer'
+    $big = Get-ChangedFile $r 'big.txt'
+    Assert-Equal @($big.hunks[0].lines).Count 300 'cap per file'; Assert-Equal $big.shortened $true 'big.txt says so'; Assert-Equal $big.add 5000 'big.txt count'
+    Assert-True ($big.hunks[0].lines[0].Length -le 1001) 'long line cut'
+    $small = Get-ChangedFile $r 'small.txt'
+    Assert-Equal @($small.hunks).Count 300 'latest edits'; Assert-Equal $small.hunks[-1].lines[0] '+edit 700' 'the latest is last'; Assert-Equal $small.edits 700 'all edits counted'
+    Assert-Equal (Get-ChangedFile $r 'f60.txt').shortened $false 'a file that fits is complete'
+}
+Test-Case 'changes: no changes, an unknown session and a deleted transcript each give a clear answer' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'no1'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
+    Assert-Equal $r.reason $null 'no changes is no error'; Assert-Equal @($r.files).Count 0 'no files'; Assert-Equal $r.fileTotal 0 'zero'
+    Assert-True ((ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('nope'))).reason -like 'No transcript*') 'unknown session'
+    [IO.File]::Delete($f)
+    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
+    Assert-True ($r.reason -like 'The transcript of this session is gone*') "deleted: $($r.reason)"; Assert-Equal $r.source 'transcript' 'source'
+}
+Test-Case 'changes: the server starts no Git process unless a folder is in gitDiffFolders' {
+    $e = New-TestEnv; $repo = Join-Path $e.Root 'repo'; [void][IO.Directory]::CreateDirectory((Join-Path $repo '.git'))
+    [IO.File]::WriteAllText((Join-Path $repo '.git\HEAD'), "ref: refs/heads/feature`n", $Utf8)
+    Write-LiveSession $e "$PID.json" $PID 'S1' 'busy' '' $repo
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-AssistantLine -Ts $T0 -MsgId 'ng1' -Cwd $repo),
+        (New-EditResultLine -Uuid 'ng2' -Ts ($T0 + 1000) -Cwd $repo -Result @{ filePath = (Join-Path $repo 'a.txt'); structuredPatch = @((New-Patch @('+x'))) }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $before = [CcDash.Analytics]::GitRuns
+    $r = ConvertTo-Plain ($an.Diff('S1'))
+    Assert-Equal $r.source 'transcript' 'source'; Assert-Equal $r.files[0].path 'a.txt' 'change shown'
+    $row = (ConvertTo-Plain $an.Live()).sessions | Where-Object sid -EQ 'S1'
+    Assert-Equal $row.branch 'feature' 'the branch comes from the HEAD file'
+    [void]$an.Session('S1'); [void]$an.Feed(80); [void]$an.Projects(0, $T0 + $MS_DAY); [void]$an.Report($T0 - 1000, $T0 + $MS_HOUR, 0, $null, 'all')
+    Assert-True ((ConvertTo-Plain $an.DiffForCwd($repo)).reason -like '*gitDiffFolders*') 'the Git part refuses the folder itself too'
+    Assert-Equal ([CcDash.Analytics]::GitRuns) $before 'no Git process'
+    # The counter sees every start: one place in the server starts a process, and it counts there.
+    $src = ([IO.Directory]::GetFiles((Join-Path $RepoRoot 'src'), '*.cs') | ForEach-Object { [IO.File]::ReadAllText($_) }) -join "`n"
+    Assert-Equal ([regex]::Matches($src, 'Process\.Start\(|new Process\(|new ProcessStartInfo\(').Count) 2 'one start, with its start info'
+    Assert-True ($src -match 'Interlocked\.Increment\(ref _gitRuns\);\s*using var p = Process\.Start\(psi\);') 'counted right before the start'
+    # Control: with the folder in the list Git does run, so the count above means something.
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found; the control did not run' }
+    $e.Cfg.GitDiffFolders.Add($repo)
+    Assert-Equal (ConvertTo-Plain ($an.Diff('S1'))).source 'git' 'trusted: from Git'
+    Assert-True ([CcDash.Analytics]::GitRuns -gt $before) 'the counter counts'
 }
 
 Test-Case 'server: background scan reads new lines without a page request' {
@@ -2360,7 +2496,9 @@ Test-Case 'diff: git repo returns repo=true and the changed lines (redacted)' {
     Add-Lines (Get-TranscriptPath $e 'S-D') @((New-AssistantLine -Sid S-D -Ts $T0 -MsgId 'd1' -Cwd $repo))
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     $an = [CcDash.Analytics]::new($s)
+    $e.Cfg.GitDiffFolders.Add($repo)
     $r = ConvertTo-Plain ($an.Diff('S-D'))
+    Assert-Equal $r.source 'git' 'source'
     Assert-Equal $r.repo $true 'repo'
     Assert-Equal $r.cwd $repo 'cwd'
     Assert-True (-not [string]::IsNullOrWhiteSpace($r.branch)) 'branch'
@@ -2376,6 +2514,7 @@ Test-Case 'diff: git repo returns repo=true and the changed lines (redacted)' {
     # found through a live session as well
     $e2 = New-TestEnv
     Write-LiveSession $e2 "$PID.json" $PID 'LIVE-D' 'busy' '' $repo
+    $e2.Cfg.GitDiffFolders.Add($repo)
     $r2 = ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e2)).Diff('LIVE-D'))
     Assert-Equal $r2.repo $true 'repo via live session'
 }
@@ -2383,6 +2522,7 @@ Test-Case 'diff: non-repo, unknown session and missing directory return repo=fal
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
     $e = New-TestEnv
     $parent = New-TempDir
+    $e.Cfg.GitDiffFolders.Add($parent)
     $plain = Join-Path $parent 'plain'
     [void][IO.Directory]::CreateDirectory($plain)
     $old = $env:GIT_CEILING_DIRECTORIES
@@ -2435,6 +2575,7 @@ Test-Case 'diff: a filter from the repo config does not run' {
     $e = New-TestEnv
     $tmp = New-TempDir
     $repo = Join-Path $tmp 'repo'
+    $e.Cfg.GitDiffFolders.Add($repo)
     [void][IO.Directory]::CreateDirectory($repo)
     Invoke-Git $repo @('init', '-q')
     Invoke-Git $repo @('config', 'user.email', 'test@example.invalid')
@@ -2460,6 +2601,7 @@ Test-Case 'diff: a filter from the repo config does not run' {
 Test-Case 'git: filters with odd names, and filters of a submodule, do not run either' {
     foreach ($name in 'a=b', 'a b', 'sub', '') {
         $e = New-TestEnv; $tmp = New-TempDir; $repo = Join-Path $tmp 'repo'; $marker = Join-Path $tmp 'filter-ran'
+        $e.Cfg.GitDiffFolders.Add($repo)
         $work = if ($name -eq 'sub') { Join-Path $repo 'sub' } else { $repo }
         foreach ($d in @($repo, $work | Select-Object -Unique)) {
             [void][IO.Directory]::CreateDirectory($d)
@@ -2487,6 +2629,7 @@ Test-Case 'git: filters with odd names, and filters of a submodule, do not run e
 }
 Test-Case 'git: a filter name that is not UTF-8 stops the diff' {
     $e = New-TestEnv; $repo = Join-Path (New-TempDir) 'repo'; [void][IO.Directory]::CreateDirectory($repo); Invoke-Git $repo @('init', '-q')
+    $e.Cfg.GitDiffFolders.Add($repo)
     $latin = [Text.Encoding]::Latin1
     [IO.File]::AppendAllText((Join-Path $repo '.git\config'), "[filter `"x$([char]0xFF)`"]`n`tclean = cat`n", $latin)
     $r = ConvertTo-Plain ([CcDash.Analytics]::new((New-LoadedStore $e)).DiffForCwd($repo))
@@ -2506,7 +2649,8 @@ Test-Case 'git: the branch of a worktree comes from its own HEAD, and a repo kep
     [void][IO.Directory]::CreateDirectory($repo); Invoke-Git $repo @('init', '-q', '-b', 'main')
     Invoke-Git $repo @('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init')
     Invoke-Git $repo @('worktree', 'add', '-q', '-b', 'side', $wt)
-    $an = [CcDash.Analytics]::new((New-LoadedStore (New-TestEnv)))
+    $e = New-TestEnv; $e.Cfg.GitDiffFolders.Add($root)
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
     Assert-Equal $an.GitInfo($wt).Item2 'side' 'worktree branch'
     $share = Join-Path $root 'share'; [void][IO.Directory]::CreateDirectory($share)
     [IO.File]::WriteAllText((Join-Path $share '.git'), "gitdir: \\192.0.2.1\share\repo\.git`n", $Utf8)
@@ -3117,6 +3261,17 @@ Test-Case 'setup: no settings file yet, no choice without a console, claudeDir f
     $app2 = New-AppCopy @{ claudeDir = $dir }
     $r = Invoke-Setup $app2 (Join-Path $dir 'none') @('-StatusLine'); Assert-Equal $r.code 0 $r.text
     Assert-True ((Get-Content -Raw $f | ConvertFrom-Json).statusLine.command -like '*statusline.ps1*') 'file made there'
+}
+Test-Case 'setup: the check needs Git only for the folders in gitDiffFolders' {
+    $dir = New-TempDir; $old = $env:Path
+    # No git (and no claude) on this path.
+    try {
+        $env:Path = "$PSHOME;$env:SystemRoot\System32"
+        if (Get-Command git -ErrorAction SilentlyContinue) { Skip-Test 'git is in a system folder' }
+        $r = Invoke-Setup (New-AppCopy) $dir @('-Check'); Assert-True ($r.text -like '*OPTION git is not on PATH: nothing needs it now*') $r.text
+        $r = Invoke-Setup (New-AppCopy @{ gitDiffFolders = @('C:\work\alpha') }) $dir @('-Check'); Assert-True ($r.text -like '*OPTION git is not on PATH: the Git diff of the folders in gitDiffFolders needs it*') $r.text
+    }
+    finally { $env:Path = $old }
 }
 Test-Case 'setup: another program on the port is refused, and never taken for the dashboard' {
     $dir = New-TempDir; $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start()

@@ -25,7 +25,7 @@ Everything stays on the machine. The dashboard reads the transcripts Claude Code
 ## Requirements
 
 - Windows with PowerShell 7.2 or later (`pwsh`). No Node (only for the linter), no Python, no packages: the core is C# compiled at start-up with `Add-Type`.
-- Git on `PATH` for the live diff panel. This is optional.
+- Git is optional. It is used only to get and update the files, and for the folders you list in `gitDiffFolders` (see [Changes panel](#changes-panel)).
 - Claude Code on the same machine and user account. Other coding agents are not supported yet. The dashboard reads its transcripts from `~/.claude` (or `$env:CLAUDE_CONFIG_DIR`).
 
 ## Setup
@@ -199,9 +199,9 @@ The first start reads all transcripts. On a large history (hundreds of MB) that 
 - Sessions. Live sessions come from `~/.claude/sessions/<pid>.json` (only running processes), and the 30 latest sessions that ended in the last 7 days are listed too. For each session: status, model, output tokens/min, total tokens, estimated value and context size.
 - Resizable panels. Drag the gap between Sessions and the right column, between Changes and Activity, or above the bottom row (or focus the handle and use the arrow keys). A double-click resets it. Sizes are kept per browser; windows narrower than 1100 px have no handles.
 - Pinned sessions. "Pin" on a card keeps the session in the live list after it ends, with no time limit. If the chat goes on in a new transcript, the pin follows it. Pins are kept per browser.
-- Incognito sessions. Click a session, then "Incognito", to show it under your own name, project, folder, description and amount (an empty amount or folder is hidden). Untick a field to show its real value; "Show the real amount in reports" keeps the amount hidden only in the live view. It covers the chat and its forks on the cards, in the session panel, in the prompt cache list and in the reports. The diff, activity feed and edited files leave them out completely. "Also hide the real project" removes the project's rows from the reports, and its files and diffs, also for other sessions in it. Totals still include the session. The real data stays in the store and in the API; the page masks it, per browser. It is for screen sharing, not access control: anyone with the access token gets the real data.
+- Incognito sessions. Click a session, then "Incognito", to show it under your own name, project, folder, description and amount (an empty amount or folder is hidden). Untick a field to show its real value; "Show the real amount in reports" keeps the amount hidden only in the live view. It covers the chat and its forks on the cards, in the session panel, in the prompt cache list and in the reports. The Changes panel, activity feed and edited files leave them out completely. "Also hide the real project" removes the project's rows from the reports, and its files and diffs, also for other sessions in it. Totals still include the session. The real data stays in the store and in the API; the page masks it, per browser. It is for screen sharing, not access control: anyone with the access token gets the real data.
 - Forks and continued chats. A fork's transcript starts with a copy of its main session's history, and a chat that goes on in a new transcript (after a move to another folder, or when its context ran out) repeats the end of the old one. The dashboard finds that copy once per transcript and links the two; a fork with no copy is matched by its "<title> (fork)" name in the same project. It is a fork when both transcripts were used side by side, else a continuation. A fork keeps its own card with "fork of …" while it runs or is pinned; once ended, it folds into its main session's card ("+2 forks"). An ended older transcript folds into the card of the newest chat that continues it ("2 transcripts"), unless the older one is still running. In reports, forks and continued chats count as one session with their main session, and the session panel lists the links. Copied messages count once either way.
-- `git diff` for the selected session's working directory (read-only: `GIT_OPTIONAL_LOCKS=0`, no prompts, no hooks, no remote transports, network paths skipped). Set `diffEnabled: false` to turn it off.
+- Changes: what the selected session changed, file by file. See [Changes panel](#changes-panel).
 - Activity feed: prompts, replies and tool calls from the last 2 hours of the active sessions. The feed text is read from the transcript tail on each request and is never stored. Common secret formats are masked. Set `feedShowText: false` to show only the event types.
 - Token heat (output tokens/min), files touched today, and today's totals.
 
@@ -209,6 +209,29 @@ The first start reads all transcripts. On a large history (hundreds of MB) that 
 - One period, or two periods split at a point in time (for example "this week vs last week").
 - Raw tokens, weighted units and estimated value, each split into cache read / cache write / uncached input / output. Also sessions, steps, active hours, prompts, tool calls, lines changed, compactions and rates. Breakdowns by day, model, project and tool.
 - **Export HTML** writes a self-contained file with no scripts and a CSP that blocks all loading. It names your projects and the sessions in the report (their titles, up to 50), but leaves out the full folder paths. Read it before you share it.
+
+### Changes panel
+
+The panel shows the files that Claude changed in the session with its edit tools (`Edit`, `MultiEdit`, `Write` and `NotebookEdit`), subagents included. The file with the latest change comes first. It reads them from the session's transcript, and starts no other program for it.
+
+- It does not show other changes in the folder: your own edits, or files that a shell command wrote.
+- Each edit is shown as it was made. A later edit can have changed the same lines again.
+- Failed edits are left out. The line counts are the same as in the session's details.
+- Long lists are shortened: at most 50 files, 300 lines per file and 2,000 lines in all, the latest first. The panel says so when it leaves something out. The counts always cover everything.
+- Common secret formats are masked, as in the activity feed. The text is not kept in the store.
+- Claude Code deletes old transcripts. The panel then says that the transcript is gone.
+
+For folders you trust, the panel can show the Git diff of the folder and its untracked files instead. List them in `config.local.json`, with full paths, and restart the dashboard:
+
+```json
+{
+  "gitDiffFolders": ["C:\\work\\my-project"]
+}
+```
+
+This covers the sessions in these folders and in the folders below them. The list is empty by default, because Git trusts the folder it runs in: a repository made for it can run programs or contact a network share. So list only folders whose content you trust. The dashboard also takes care itself: it runs Git read-only (`GIT_OPTIONAL_LOCKS=0`), with no prompts, hooks, filters or remote transports, and skips network paths. Use Git 2.45 or later.
+
+The label in the panel says which one you see: "From the transcript" or "From Git". Set `diffEnabled: false` to turn the panel off.
 
 ## Numbers and how they are made
 
@@ -330,7 +353,7 @@ The store keeps token counts, timestamps, model names, project paths, tool names
 
 | | What |
 |---|---|
-| Reads | Transcripts in `~/.claude/projects`, the live session files in `~/.claude/sessions`, and the Git repositories your sessions work in (read-only, for the diff panel). Your excluded sessions list, if you set one |
+| Reads | Transcripts in `~/.claude/projects`, the live session files in `~/.claude/sessions`, and the `.git` files that name the branch in the folders your sessions work in. With `gitDiffFolders`: the Git repositories in those folders (read-only). Your excluded sessions list, if you set one |
 | Writes | `data\` (or your `dataDir`). In the browser: local storage for `localhost:8787` |
 | Writes, only if you set it up | `.plan-reading\`, the transcripts of the plan reading sessions in `~/.claude/projects`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files |
 
@@ -348,7 +371,8 @@ pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 - `data/` gets a private ACL (your user, SYSTEM and Administrators) at start-up, because the store holds the access token, project paths and file names. This replaces all permissions of the folder and of the files in it, also when you point `dataDir` to a folder of your own: use one that holds nothing else. If that fails, the dashboard does not start. A token that another account owned or could read is replaced, so you sign in again with `tools\Open-Dashboard.ps1`.
 - Only one dashboard can run per data directory (named mutex).
 - Every response has a CSP with `connect-src 'self'` and `default-src 'none'`, so the page cannot load or send anything off-host.
-- The server code opens no outbound sockets. The only child process it starts is local `git` (`rev-parse`, `diff`, `ls-files`, `config --get-regexp`), and none of those commands touch a remote. `Test-NoEgress.ps1 -Watch` checks this at runtime (it looks once a second, so it can miss a very short connection). For a repository whose Git config includes other files or names a network path, the dashboard runs no `git diff` at all.
+- The server code opens no outbound sockets. By default it starts no child process either. `Test-NoEgress.ps1 -Watch` checks the connections at runtime (it looks once a second, so it can miss a very short one).
+- Only for folders in `gitDiffFolders`, the server starts local `git` (`rev-parse`, `diff`, `ls-files`, `config`). None of those commands touch a remote. For a repository whose Git config includes other files or names a network path, it runs no `git diff` at all.
 - The optional plan reading task (`tools/Update-PlanReading.ps1`) is separate from the server and does reach the network: it starts a hidden Claude Code session (Haiku) with a one-line prompt, which goes to Anthropic and uses a little plan quota. It skips the run when there was no Claude Code activity since the last one. It reads no credentials itself; Claude Code uses its own login. Leave the task unregistered (or run `Register-PlanReadingTask.ps1 -Unregister`) to keep the setup fully offline.
 
 ### Close the port to the network

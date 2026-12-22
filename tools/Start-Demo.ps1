@@ -63,17 +63,31 @@ $projects = @(
     @{ name = 'ledger-cli'; test = 'python -m pytest -q'; files = @('ledger/cli.py', 'ledger/parse.py', 'ledger/report.py', 'tests/test_parse.py', 'pyproject.toml') }
     @{ name = 'docs-site'; test = 'hugo --quiet'; files = @('content/guide/install.md', 'content/guide/config.md', 'layouts/page.html', 'assets/site.css') }
 )
-# The file that the diff panel shows gets real code; the others are never on screen.
-$limitsBefore = @(
-    "import type { Bucket } from './types';",
-    '',
-    'const MAX_REQUESTS = 100;',
-    '',
-    '// TODO: the count never resets',
-    'export function allow(bucket: Bucket): boolean {',
-    '  bucket.count += 1;',
-    '  return bucket.count <= MAX_REQUESTS;',
-    '}')
+# What the sessions change, for the Changes panel. An edit has the old and the new lines, a new file has only new ones.
+$changes = @{
+    'orbit-api'    = @(
+        @{ file = 'src/limits.ts'; old = @('const MAX_REQUESTS = 100;'); new = @('export const WINDOW_MS = 60_000;', 'export const MAX_REQUESTS = 120;') }
+        @{ file = 'src/limits.ts'; old = @('export function allow(bucket: Bucket): boolean {', '  bucket.count += 1;')
+            new = @('export function allow(bucket: Bucket, now: number): boolean {', '  if (now - bucket.start >= WINDOW_MS) {', '    bucket.start = now;', '    bucket.count = 0;', '  }', '  bucket.count += 1;') }
+        @{ file = 'src/routes/tokens.ts'; old = @('  const body = await req.json();'); new = @("  if (!allow(bucketFor(req.ip), Date.now())) return res.status(429).end();", '  const body = await req.json();') }
+        @{ file = 'test/limits.test.ts'; new = @("import { allow } from '../src/limits';", '', "test('resets after the window', () => {", '  const b = { start: 0, count: 120 };', '  expect(allow(b, 1_000)).toBe(false);', '  expect(allow(b, 61_000)).toBe(true);', '});') }
+    )
+    'pixel-garden' = @(
+        @{ file = 'game/garden.gd'; old = @('    moisture[tile] = 1.0'); new = @('    moisture[tile] = min(moisture.get(tile, 0.0) + 0.4, 1.0)') }
+        @{ file = 'game/player.gd'; old = @('const SPEED = 80'); new = @('const SPEED = 96') }
+        @{ file = 'shaders/water.gdshader'; new = @('shader_type canvas_item;', '', 'uniform vec2 player;', '', 'void fragment() {', '    float d = distance(UV, player);', '    COLOR.rgb += 0.05 * sin(d * 40.0 - TIME * 3.0);', '}') }
+    )
+    'ledger-cli'   = @(
+        @{ file = 'ledger/parse.py'; old = @('    return Decimal(text)'); new = @('    text = text.strip().replace(".", "").replace(",", ".")', '    return Decimal(text)') }
+        @{ file = 'ledger/cli.py'; old = @('commands = {"import": run_import}'); new = @('commands = {', '    "import": run_import,', '    "report": run_report,', '}') }
+        @{ file = 'ledger/report.py'; new = @('from collections import defaultdict', '', '', 'def monthly(rows):', '    totals = defaultdict(int)', '    for row in rows:', '        totals[row.date.strftime("%Y-%m")] += row.amount', '    return dict(sorted(totals.items()))') }
+    )
+    'docs-site'    = @(
+        @{ file = 'content/guide/install.md'; old = @('Run the installer.'); new = @('1. Download the installer.', '2. Run it and accept the defaults.', '3. Open a new terminal.') }
+        @{ file = 'assets/site.css'; old = @('pre { overflow: hidden; }'); new = @('pre { overflow: auto; position: relative; }') }
+        @{ file = 'content/guide/config.md'; new = @('# Configuration', '', '| Key | Default |', '|---|---|', '| `theme` | `light` |', '| `search` | `true` |') }
+    )
+}
 foreach ($p in $projects) {
     $dir = Join-Path $repos $p.name
     $p.dir = $dir
@@ -81,7 +95,7 @@ foreach ($p in $projects) {
     foreach ($f in $p.files) {
         $path = Join-Path $dir $f
         New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
-        $lines = if ($f -eq 'src/limits.ts') { $limitsBefore } else { 1..(12 + $rnd.Next(30)) | ForEach-Object { "// $($p.name) $f line $_" } }
+        $lines = 1..(12 + $rnd.Next(30)) | ForEach-Object { "// $($p.name) $f line $_" }
         [IO.File]::WriteAllLines($path, [string[]]$lines)
     }
     git -C $dir init -q -b main
@@ -90,23 +104,7 @@ foreach ($p in $projects) {
     git -C $dir -c user.name=Demo -c user.email=demo@example.com -c commit.gpgsign=false commit -q -m 'Initial commit' 2>&1 | Out-Null
     if ($LASTEXITCODE) { throw "git commit failed in $dir. If you have global Git hooks, one of them can be the cause." }
 }
-# Uncommitted work for the diff panel.
-[IO.File]::WriteAllLines((Join-Path $repos 'orbit-api\src\limits.ts'), [string[]](@(
-    "import type { Bucket } from './types';",
-    '',
-    'export const WINDOW_MS = 60_000;',
-    'export const MAX_REQUESTS = 120;',
-    '',
-    '/** Counts a request and tells whether it is within the limit. */',
-    'export function allow(bucket: Bucket, now: number): boolean {',
-    '  if (now - bucket.start >= WINDOW_MS) {',
-    '    bucket.start = now;',
-    '    bucket.count = 0;',
-    '  }',
-    '  bucket.count += 1;',
-    '  return bucket.count <= MAX_REQUESTS;',
-    '}')))
-Add-Content -LiteralPath (Join-Path $repos 'orbit-api\test\limits.test.ts') -Value @('', "test('resets after the window', () => {", '  expect(allow(b, 61_000)).toBe(true);', '});')
+# Uncommitted work for the Git view: the demo config trusts this one folder.
 Add-Content -LiteralPath (Join-Path $repos 'pixel-garden\game\garden.gd') -Value @('', 'func water(tile: Vector2i) -> void:', '    moisture[tile] = min(moisture.get(tile, 0.0) + 0.4, 1.0)')
 
 # ---------- transcripts ----------
@@ -148,7 +146,14 @@ function Write-Session([string]$sid, $proj, [long]$start, [int]$steps, [string]$
         $tool = Get-Pick $tools
         $tid = 'toolu_' + [guid]::NewGuid().ToString('N').Substring(0, 20)
         $target = Join-Path $cwd (Get-Pick $proj.files)
+        $change = $null
+        if ($tool -eq 'Edit' -or $tool -eq 'Write') {
+            $change = Get-Pick @($changes[$proj.name] | Where-Object { [bool]$_.old -eq ($tool -eq 'Edit') })
+            $target = Join-Path $cwd $change.file.Replace('/', '\')
+        }
         $toolInput = switch ($tool) {
+            'Edit' { @{ file_path = $target; old_string = $change.old -join "`n"; new_string = $change.new -join "`n" } }
+            'Write' { @{ file_path = $target; content = ($change.new -join "`n") + "`n" } }
             'Bash' { @{ command = (Get-Pick @($proj.test, $proj.test, 'git status', 'git diff --stat')); description = 'Run the check' } }
             'Grep' { @{ pattern = (Get-Pick @('allow\(', 'moisture', 'parse_amount', 'TODO')) } }
             'Glob' { @{ pattern = '**/*' } }
@@ -165,12 +170,16 @@ function Write-Session([string]$sid, $proj, [long]$start, [int]$steps, [string]$
         $a.message = [ordered]@{ id = $msgId; model = $model; role = 'assistant'; content = $content; usage = (New-Usage $ctx $cold) }
         $out.Add((ConvertTo-Line $a))
         $ts += 1500 + $rnd.Next(5000)
-        if ($tool -eq 'Edit' -or $tool -eq 'Write') {
-            $n = 1 + $rnd.Next(8)
-            $lines = @(' context') + (1..$n | ForEach-Object { '-old line ' + $_ }) + (1..($n + $rnd.Next(10)) | ForEach-Object { '+new line ' + $_ })
+        if ($change) {
             $r = Join-Map ([ordered]@{ type = 'user'; uuid = [guid]::NewGuid().ToString(); timestamp = (Get-Iso $ts) }) $base
             $r.message = [ordered]@{ role = 'user'; content = @(@{ type = 'tool_result'; tool_use_id = $tid; content = 'ok' }) }
-            $r.toolUseResult = [ordered]@{ filePath = $target; structuredPatch = @(@{ oldStart = 1; oldLines = $n; newStart = 1; newLines = $n; lines = $lines }) }
+            $r.toolUseResult = if ($tool -eq 'Write') { [ordered]@{ type = 'create'; filePath = $target; content = $toolInput.content; structuredPatch = @() } }
+            else {
+                # A last line that stays the same is context.
+                $same = [int]($change.old[-1] -ceq $change.new[-1])
+                $lines = @($change.old | Select-Object -SkipLast $same | ForEach-Object { "-$_" }) + @($change.new | Select-Object -SkipLast $same | ForEach-Object { "+$_" }) + @($change.new | Select-Object -Last $same | ForEach-Object { " $_" })
+                [ordered]@{ filePath = $target; structuredPatch = @(@{ oldStart = 1; oldLines = $change.old.Count; newStart = 1; newLines = $change.new.Count; lines = $lines }) }
+            }
             $out.Add((ConvertTo-Line $r))
         }
         $ctx += 900 + $rnd.Next(4000)
@@ -251,7 +260,9 @@ try {
 
     # ---------- server ----------
     $cfg = [ordered]@{ port = $Port; claudeDir = $claude; dataDir = $data; wwwDir = (Join-Path $repo 'www'); pricingPath = (Join-Path $repo 'pricing.json')
-        feedShowText = $true; activeGapMinutes = 5; backgroundScanMinutes = 0; fableWeight = 2.5 }
+        feedShowText = $true; activeGapMinutes = 5; backgroundScanMinutes = 0; fableWeight = 2.5
+        # One folder shows the Git diff. The others show the changes from the transcripts, as by default.
+        gitDiffFolders = @((Join-Path $repos 'pixel-garden')) }
     $config = [CcDash.Config]::FromJson(($cfg | ConvertTo-Json -Depth 5))
     $store = [CcDash.Store]::new($config, [CcDash.Pricing]::Load($config.PricingPath))
     $store.Load(); [void]$store.Scan()
@@ -267,6 +278,7 @@ try {
         $sid = $session.sid; $cwd = $session.proj.dir; [long]$ctx = $session.ctx
         $rnd = [Random]::new($using:Seed + 1)
         $tools = 'Read', 'Edit', 'Bash', 'Grep', 'Edit'
+        $limit = 120; $target = Join-Path $cwd 'src\limits.ts'
         while ($true) {
             Start-Sleep -Milliseconds (1800 + $rnd.Next(2500))
             $ts = [DateTimeOffset]::UtcNow.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture)
@@ -276,7 +288,8 @@ try {
             $toolInput = switch ($tool) {
                 'Bash' { @{ command = 'npm test' } }
                 'Grep' { @{ pattern = 'allow\(' } }
-                default { @{ file_path = (Join-Path $cwd 'src\limits.ts') } }
+                'Edit' { @{ file_path = $target; old_string = "export const MAX_REQUESTS = $limit;"; new_string = "export const MAX_REQUESTS = $($limit + 10);" } }
+                default { @{ file_path = $target } }
             }
             $line = [ordered]@{ type = 'assistant'; uuid = [guid]::NewGuid().ToString(); timestamp = $ts; sessionId = $sid; cwd = $cwd; gitBranch = 'main'; entrypoint = 'cli'; isSidechain = $false
                 requestId = 'req_' + $m.Substring(4, 20)
@@ -285,6 +298,13 @@ try {
                     usage = [ordered]@{ input_tokens = 40; cache_creation_input_tokens = 1500; cache_creation = [ordered]@{ ephemeral_5m_input_tokens = 0; ephemeral_1h_input_tokens = 1500 }
                         cache_read_input_tokens = $ctx; output_tokens = 400 + $rnd.Next(3500); speed = 'standard' } } }
             [IO.File]::AppendAllText($session.file, (($line | ConvertTo-Json -Compress -Depth 20) + "`n"))
+            if ($tool -eq 'Edit') {
+                $line = [ordered]@{ type = 'user'; uuid = [guid]::NewGuid().ToString(); timestamp = $ts; sessionId = $sid; cwd = $cwd; gitBranch = 'main'; entrypoint = 'cli'; isSidechain = $false
+                    message = [ordered]@{ role = 'user'; content = @(@{ type = 'tool_result'; tool_use_id = 'toolu_' + $m.Substring(4, 20); content = 'ok' }) }
+                    toolUseResult = [ordered]@{ filePath = $target; structuredPatch = @(@{ oldStart = 3; oldLines = 1; newStart = 3; newLines = 1; lines = @("-$($toolInput.old_string)", "+$($toolInput.new_string)") }) } }
+                [IO.File]::AppendAllText($session.file, (($line | ConvertTo-Json -Compress -Depth 20) + "`n"))
+                $limit += 10
+            }
         }
     }
     $server.Run()
