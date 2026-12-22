@@ -5,9 +5,12 @@
 # Three things on the computer belong to this feature, and need administrator rights to make or remove:
 # - a certificate for the name localhost, in the computer's personal store and (public part) in its trusted roots,
 # - the binding of that certificate to the port in http.sys, marked with a fixed application id,
-# - the reservation of https://localhost:<port>/ for the user, so no other account can listen there.
+# - the reservation of https://localhost:<port>/, https://127.0.0.1:<port>/ and https://[::1]:<port>/ for the user, so
+#   no other account can listen there. The two loopback addresses are reserved too, because http.sys lets every
+#   account listen on a loopback address that has no reservation, and a reservation for one host does not cover another.
 # Any other reservation for the port (a wildcard host, a subpath, plain http) is refused everywhere: http.sys could
 # send requests behind the certificate to the account that it names.
+# A port belongs to the account that its addresses are reserved for. A port of another account is never changed.
 
 $script:HttpsSubject = 'CN=Coding Buddy Dashboard localhost'
 $script:HttpsAppId = '{b7c1d7f4-5a0e-4b0f-9d53-6c1a2e8f4a31}'
@@ -26,14 +29,24 @@ function Find-DashBinding([string]$Text, [int]$Port, [string]$AppId) {
     if ($block.IndexOf($AppId, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return 'other' }
     $h.Value.ToUpperInvariant()
 }
+# In that text: every binding of the dashboard, as '<port> <hash>'.
+function Find-DashBindingAll([string]$Text, [string]$AppId) {
+    foreach ($block in ($Text -split '\r?\n\s*\r?\n')) {
+        $m = [regex]::Match($block, '(?<![\d.])0\.0\.0\.0:(\d{4,5})\s')
+        $h = [regex]::Match($block, '\b[0-9A-Fa-f]{40}\b')
+        if ($m.Success -and $h.Success -and $block.IndexOf($AppId, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $m.Groups[1].Value + ' ' + $h.Value.ToUpperInvariant() }
+    }
+}
 # All certificate hashes in that text, in upper case.
 function Find-DashBoundHash([string]$Text) {
     [regex]::Matches($Text, '\b[0-9A-Fa-f]{40}\b') | ForEach-Object { $_.Value.ToUpperInvariant() }
 }
+# The three addresses of a port that belong to this feature: the name, and the two loopback addresses.
+function Get-DashUrl([int]$Port) { "https://localhost:$Port/"; "https://127.0.0.1:$Port/"; "https://[::1]:$Port/" }
 # In the text of 'netsh http show urlacl': 'ours' when the address is reserved for this account and no other,
 # 'other' for another reservation, or nothing.
-function Find-DashReservation([string]$Text, [int]$Port, [string]$Sid) {
-    $m = [regex]::Match($Text, [regex]::Escape("https://localhost:$Port/") + '\s', 'IgnoreCase')
+function Find-DashReservation([string]$Text, [string]$Url, [string]$Sid) {
+    $m = [regex]::Match($Text, '(?<!\S)' + [regex]::Escape($Url) + '\s', 'IgnoreCase')
     if (-not $m.Success) { return }
     $s = [regex]::Match($Text.Substring($m.Index), 'D:(\([^()\s]+\))+')
     if (-not $s.Success) { return 'other' }
@@ -42,22 +55,34 @@ function Find-DashReservation([string]$Text, [int]$Port, [string]$Sid) {
     if ($aces.Count -eq 1 -and "$($aces[0].AceType)" -eq 'AccessAllowed' -and $aces[0].AccessMask -eq 0x20000000 -and "$($aces[0].SecurityIdentifier)" -eq $Sid) { 'ours' } else { 'other' }
 }
 # In the text of all reservations: every reserved address on a port, http or https, any host name (also + and *)
-# and any path, but not https://localhost:<port>/ itself. '?' when the text names no address at all: Windows
+# and any path, but not the three addresses of this feature. '?' when the text names no address at all: Windows
 # always has some, so the list was not read.
 function Find-DashOtherReservation([string]$Text, [int]$Port) {
     $urls = @([regex]::Matches($Text, '(?i)https?://[^\s/]+:\d+/\S*') | ForEach-Object { $_.Value })
     if (-not $urls.Count) { return '?' }
+    $own = @(Get-DashUrl $Port)
     foreach ($u in $urls) {
-        if ($u -match '(?i)\Ahttps?://[^/]+:(\d+)/' -and $Matches[1] -eq "$Port" -and $u -ne "https://localhost:$Port/") { $u }
+        if ($u -match '(?i)\Ahttps?://[^/]+:(\d+)/' -and $Matches[1] -eq "$Port" -and $own -notcontains $u) { $u }
     }
+}
+# The three addresses together, from the state of each: 'ours' when all are reserved for this account alone, 'other'
+# when one has another reservation (the port is another account's), 'part' when only some are ours and the rest are
+# free (version 1.1.0 reserved only the name), or nothing.
+function Resolve-DashReserved([string[]]$States) {
+    if ($States -contains 'other') { return 'other' }
+    $n = @($States | Where-Object { $_ -eq 'ours' }).Count
+    if ($n -and $n -eq $States.Count) { 'ours' } elseif ($n) { 'part' }
 }
 function Get-DashBinding([int]$Port, [string]$AppId) {
     $exe = Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
     Find-DashBinding (& $exe http show sslcert "ipport=0.0.0.0:$Port" | Out-String) $Port $AppId
 }
-function Get-DashReservation([int]$Port, [string]$Sid) {
+function Get-DashReservation([string]$Url, [string]$Sid) {
     $exe = Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
-    Find-DashReservation (& $exe http show urlacl "url=https://localhost:$Port/" | Out-String) $Port $Sid
+    Find-DashReservation (& $exe http show urlacl "url=$Url" | Out-String) $Url $Sid
+}
+function Get-DashReserved([int]$Port, [string]$Sid) {
+    Resolve-DashReserved @(Get-DashUrl $Port | ForEach-Object { "$(Get-DashReservation $_ $Sid)" })
 }
 function Get-DashOtherReservation([int]$Port) {
     $exe = Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
@@ -66,16 +91,18 @@ function Get-DashOtherReservation([int]$Port) {
 '@
 . ([scriptblock]::Create($script:HttpsShared))
 
-# The part that runs as administrator. It reads $port, $sid, $oldPort, $oldThumb, $remove, $subject and $appId, which
-# Get-HttpsElevatedCommand puts in front of it. It touches only what this feature made: a binding with the fixed
-# application id, a reservation for this account alone, and a certificate with the fixed subject.
-# The order closes the time in which another account could take the address: reserve it first (a reservation of ours
-# stays), then hold the address in this process while the certificate is bound, and remove old parts last.
+# The part that runs as administrator. It reads $port, $sid, $oldPort, $oldThumb, $remove, $all, $subject and $appId,
+# which Get-HttpsElevatedCommand puts in front of it. It touches only what this feature made: a binding with the fixed
+# application id, a reservation for this account alone, and a certificate with the fixed subject. And only on a port of
+# this account: where an address is reserved for another account, the binding and its certificate stay.
+# The order closes the time in which another account could take an address: reserve all three first (a reservation of
+# ours stays), then hold the address in this process while the certificate is bound, and remove old parts last.
 $script:HttpsElevatedBody = @'
 & {
     $ErrorActionPreference = 'Stop'
     $netsh = Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
-    $url = "https://localhost:$port/"
+    $urls = @(Get-DashUrl $port)
+    $url = $urls[0]
     function Remove-DashCert([string[]]$Thumbs, [string]$Keep) {
         foreach ($t in $Thumbs | Where-Object { $_ -match '^[0-9A-Fa-f]{40}$' -and $_ -ne $Keep } | Select-Object -Unique) {
             foreach ($store in 'My', 'Root') {
@@ -87,22 +114,39 @@ $script:HttpsElevatedBody = @'
         }
     }
     function Remove-DashHttps([int]$Port, [string]$Thumb) {
-        $bound = Get-DashBinding $Port $appId
-        $thumbs = @($Thumb)
-        if ($bound -and $bound -ne 'other') {
-            & $netsh http delete sslcert "ipport=0.0.0.0:$Port" | Out-Null
-            $thumbs += $bound
+        $own = @(Get-DashUrl $Port | Where-Object { (Get-DashReservation $_ $sid) -eq 'ours' })
+        $thumbs = @()
+        # A port with an address that is reserved for another account is that account's: its binding and certificate stay.
+        if ((Get-DashReserved $Port $sid) -ne 'other') {
+            $thumbs += $Thumb
+            $bound = Get-DashBinding $Port $appId
+            if ($bound -and $bound -ne 'other') {
+                & $netsh http delete sslcert "ipport=0.0.0.0:$Port" | Out-Null
+                $thumbs += $bound
+            }
         }
-        if ((Get-DashReservation $Port $sid) -eq 'ours') { & $netsh http delete urlacl "url=https://localhost:$Port/" | Out-Null }
+        foreach ($u in $own) { & $netsh http delete urlacl "url=$u" | Out-Null }
         Remove-DashCert $thumbs ''
+    }
+    # The parts on other ports than $port. After a port was changed by hand in the config, the old port still has
+    # them, and only the saved certificate names that port: so every port that has it bound. With $all, every port
+    # with a binding of the dashboard. Remove-DashHttps leaves the ports of other accounts alone.
+    function Remove-DashElsewhere {
+        $text = (& $netsh http show sslcert | Out-String)
+        if ($LASTEXITCODE -ne 0) { return }
+        foreach ($b in @(Find-DashBindingAll $text $appId)) {
+            $n, $hash = $b -split ' '
+            if ([int]$n -ne $port -and ($all -or ($oldThumb -and $hash -eq $oldThumb))) { Remove-DashHttps ([int]$n) $hash }
+        }
     }
     if ($remove) {
         if ($oldPort) { Remove-DashHttps $oldPort $oldThumb }
         Remove-DashHttps $port $oldThumb
+        Remove-DashElsewhere
         # Also certificates of this feature that no port uses: a run that stopped half way left them.
-        $all = (& $netsh http show sslcert | Out-String)
+        $bindings = (& $netsh http show sslcert | Out-String)
         if ($LASTEXITCODE -eq 0) {
-            $used = @(Find-DashBoundHash $all)
+            $used = @(Find-DashBoundHash $bindings)
             foreach ($store in 'My', 'Root') {
                 $stray = @(Get-ChildItem -LiteralPath "Cert:\LocalMachine\$store" | Where-Object { $_.Subject -eq $subject -and $used -notcontains $_.Thumbprint })
                 foreach ($c in $stray) { Remove-DashCert @($c.Thumbprint) '' }
@@ -115,16 +159,19 @@ $script:HttpsElevatedBody = @'
     $others = @(Get-DashOtherReservation $port)
     if ($others -contains '?') { throw 'The address reservations could not be read (netsh http show urlacl). Nothing was changed.' }
     if ($others.Count) { throw "Port $port has another address reservation: $($others -join ', '). The account that it names could listen behind the certificate. Nothing was changed. Look at it with: netsh http show urlacl. Choose another port, or delete it (netsh http delete urlacl url=...) if you know what made it." }
-    $reserved = Get-DashReservation $port $sid
-    if ($reserved -eq 'other') { throw "$url is reserved for another account. Nothing was changed. Look at it with: netsh http show urlacl url=$url. Choose another port." }
-    $made = $false
-    if ($reserved -ne 'ours') {
-        & $netsh http add urlacl "url=$url" "sddl=D:(A;;GX;;;$sid)" | Out-Null
-        if ($LASTEXITCODE -or (Get-DashReservation $port $sid) -ne 'ours') { throw "netsh did not reserve $url." }
-        $made = $true
+    foreach ($u in $urls) {
+        if ((Get-DashReservation $u $sid) -eq 'other') { throw "$u is reserved for another account. Nothing was changed. Look at it with: netsh http show urlacl url=$u. Choose another port." }
     }
-    $probe = $null; $cert = $null
+    $made = @(); $probe = $null; $cert = $null
     try {
+        # All three addresses, before the certificate is bound. On a failure, those that were made here go away again.
+        foreach ($u in $urls) {
+            if ((Get-DashReservation $u $sid) -ne 'ours') {
+                $made += $u
+                & $netsh http add urlacl "url=$u" "sddl=D:(A;;GX;;;$sid)" | Out-Null
+                if ($LASTEXITCODE -or (Get-DashReservation $u $sid) -ne 'ours') { throw "netsh did not reserve $u. No certificate was bound." }
+            }
+        }
         # A program that took the address before it was reserved would get the certificate. So nothing may listen
         # on the port now, and this process holds the address until the certificate is bound.
         $busy = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq $port })
@@ -158,13 +205,14 @@ $script:HttpsElevatedBody = @'
     }
     catch {
         if ($cert) { Remove-DashCert @($cert.Thumbprint) '' }
-        if ($made) { & $netsh http delete urlacl "url=$url" | Out-Null }
+        foreach ($u in $made) { & $netsh http delete urlacl "url=$u" | Out-Null }
         throw
     }
     finally { if ($probe) { $probe.Close() } }
     # Last, when the new parts work: the old certificate, and after a port change the parts of the old port.
     Remove-DashCert @("$bound", $oldThumb) $cert.Thumbprint
     if ($oldPort) { Remove-DashHttps $oldPort $oldThumb }
+    Remove-DashElsewhere
 }
 '@
 
@@ -190,11 +238,14 @@ function Get-HttpsSetting($Config) {
     A port whose binding and reservation go away too (after a port change). 0 = none.
 .PARAMETER OldThumbprint
     The certificate that setup saved before; it is removed. Empty = none.
+.PARAMETER All
+    Also removes the parts on every other port that has a binding of the dashboard and is not another account's.
+    Without it, only the other ports that have the certificate -OldThumbprint bound.
 .PARAMETER Compact
     Without comment lines and indentation: the same commands, short enough for one command line.
 #>
 function Get-HttpsElevatedCommand {
-    param([Parameter(Mandatory)]$Port, [Parameter(Mandatory)][string]$Sid, $OldPort = 0, [string]$OldThumbprint = '', [switch]$Remove, [switch]$Compact)
+    param([Parameter(Mandatory)]$Port, [Parameter(Mandatory)][string]$Sid, $OldPort = 0, [string]$OldThumbprint = '', [switch]$Remove, [switch]$All, [switch]$Compact)
     $p = ConvertTo-HttpsPort $Port
     $o = if ("$OldPort" -ceq '0' -or "$OldPort" -ceq '') { 0 } else { ConvertTo-HttpsPort $OldPort }
     # A user account: local or domain (S-1-5-21-...) or Microsoft Entra (S-1-12-1-...).
@@ -206,6 +257,7 @@ function Get-HttpsElevatedCommand {
         "`$oldPort = $o"
         "`$oldThumb = '$($OldThumbprint.ToUpperInvariant())'"
         "`$remove = `$$(if ($Remove) { 'true' } else { 'false' })"
+        "`$all = `$$(if ($All) { 'true' } else { 'false' })"
         "`$subject = '$script:HttpsSubject'"
         "`$appId = '$script:HttpsAppId'"
     )
@@ -227,7 +279,7 @@ function Get-HttpsCertProblem([Security.Cryptography.X509Certificates.X509Certif
 }
 
 # The state of the HTTPS parts from what was found. Bound: the hash of the dashboard's binding, 'other' or nothing.
-# Reserved: 'ours', 'other' or nothing. Cert: the certificate with the saved thumbprint, or nothing. Others: the other
+# Reserved: 'ours', 'other', 'part' or nothing, for the three addresses together (Resolve-DashReserved). Cert: the certificate with the saved thumbprint, or nothing. Others: the other
 # reserved addresses on the port ('?' when the list was not read).
 # 'ok', or 'expiring' (30 days ahead) and 'expired', or what is missing. With every other state, another account could
 # be behind the address, so the dashboard does not start.
@@ -238,6 +290,7 @@ function Resolve-HttpsState {
     if (-not $Cert) { return 'no-certificate' }
     if (Get-HttpsCertProblem $Cert) { return 'bad-certificate' }
     if (-not $Trusted) { return 'not-trusted' }
+    if ($Reserved -eq 'part') { return 'part-reservation' }
     if ($Reserved -ne 'ours') { return 'no-reservation' }
     if (@($Others | Where-Object { $_ }).Count) { return 'other-reservation' }
     if ($Cert.NotAfter -le $Now) { return 'expired' }
@@ -286,7 +339,7 @@ function Get-HttpsState([int]$Port, [string]$Thumbprint) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $cert = Get-HttpsCert 'My' $Thumbprint
     $others = @(Get-DashOtherReservation $Port)
-    $state = Resolve-HttpsState -Thumbprint $Thumbprint -Bound (Get-DashBinding $Port $script:HttpsAppId) -Reserved (Get-DashReservation $Port $sid) `
+    $state = Resolve-HttpsState -Thumbprint $Thumbprint -Bound (Get-DashBinding $Port $script:HttpsAppId) -Reserved (Get-DashReserved $Port $sid) `
         -Cert $cert -Trusted ([bool](Get-HttpsCert 'Root' $Thumbprint)) -Others $others
     [pscustomobject]@{ State = $state; NotAfter = $(if ($cert) { $cert.NotAfter }); Detail = ($others -join ', ') }
 }
@@ -294,8 +347,33 @@ function Get-HttpsState([int]$Port, [string]$Thumbprint) {
 # True when nothing of this feature is left for a port and a saved thumbprint.
 function Test-HttpsRemoved([int]$Port, [string]$Thumbprint) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    -not (Get-HttpsBoundThumbprint $Port) -and (Get-DashReservation $Port $sid) -ne 'ours' -and
-    -not (Get-HttpsOwnCert 'My' $Thumbprint) -and -not (Get-HttpsOwnCert 'Root' $Thumbprint)
+    $states = @(Get-DashUrl $Port | ForEach-Object { "$(Get-DashReservation $_ $sid)" })
+    Resolve-HttpsRemoved $states (Get-HttpsBoundThumbprint $Port) ([bool](Get-HttpsOwnCert 'My' $Thumbprint) -or [bool](Get-HttpsOwnCert 'Root' $Thumbprint))
+}
+# States: the state of each of the three addresses. None may be ours. Where one is another account's, the port is
+# that account's, and what is there is not this account's to remove: it does not count.
+function Resolve-HttpsRemoved([string[]]$States, $Bound, [bool]$Cert) {
+    if ($States -contains 'ours') { return $false }
+    if ($States -contains 'other') { return $true }
+    -not $Bound -and -not $Cert
+}
+# The ports with a binding of the dashboard that this account could remove (no address there is reserved for another
+# account), with the bound certificate. Not -Port when -Named: the config names that one. Nothing when the bindings
+# cannot be listed. -Text and -Reserved (port = state of its addresses) stand in for the questions to Windows.
+function Get-HttpsLeftover {
+    param([int]$Port, [bool]$Named, $Text = $null, [hashtable]$Reserved = $null)
+    if ($null -eq $Text) {
+        $exe = Join-Path ([Environment]::SystemDirectory) 'netsh.exe'
+        $Text = (& $exe http show sslcert | Out-String)
+        if ($LASTEXITCODE -ne 0) { return }
+    }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($b in @(Find-DashBindingAll $Text $script:HttpsAppId)) {
+        $n, $hash = $b -split ' '
+        if ($Named -and [int]$n -eq $Port) { continue }
+        $state = if ($null -ne $Reserved) { $Reserved[[int]$n] } else { Get-DashReserved ([int]$n) $sid }
+        if ($state -ne 'other') { [pscustomobject]@{ Port = [int]$n; Thumbprint = $hash } }
+    }
 }
 # A certificate counts as this feature's only with the fixed subject.
 function Get-HttpsOwnCert([string]$Store, [string]$Thumbprint) {
@@ -314,6 +392,8 @@ function Get-HttpsCheckLine([string]$State, [int]$Port, $NotAfter, [string]$Deta
     }
 }
 
+function Get-HttpsUrlText([int]$Port) { $u = @(Get-DashUrl $Port); "$($u[0]), $($u[1]) and $($u[2])" }
+
 # One state in words, for the check and for the message of a dashboard that does not start.
 function Get-HttpsStateText([string]$State, [int]$Port, $NotAfter, [string]$Detail = '') {
     $day = if ($NotAfter) { ([datetime]$NotAfter).ToString('yyyy-MM-dd') } else { '?' }
@@ -326,7 +406,8 @@ function Get-HttpsStateText([string]$State, [int]$Port, $NotAfter, [string]$Deta
         'no-certificate' { "the saved certificate is not in the computer's certificate store" }
         'bad-certificate' { 'the saved certificate is not as setup makes it' }
         'not-trusted' { "the certificate is not in the computer's trusted roots" }
-        'no-reservation' { "https://localhost:$Port/ is not reserved for your account alone" }
+        'no-reservation' { "the addresses $(Get-HttpsUrlText $Port) are not reserved for your account alone" }
+        'part-reservation' { "not all of the addresses $(Get-HttpsUrlText $Port) are reserved for your account, so another account could listen on the others (version 1.1.0 reserved only the first)" }
         'other-reservation' {
             if ($Detail -eq '?') { 'the address reservations of Windows could not be read (netsh http show urlacl)' }
             else { "port $Port has another address reservation ($Detail), so the account that it names could listen behind the certificate. Look at it with: netsh http show urlacl" }

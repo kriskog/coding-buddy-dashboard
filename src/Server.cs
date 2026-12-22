@@ -82,7 +82,21 @@ namespace CcDash
             _listener = new HttpListener();
             _listener.Prefixes.Add(BaseUrl);
             _listener.Start();
+            // With HTTPS, setup reserved the two loopback addresses for this account too. Hold them while the dashboard
+            // runs, so no other program has them. A request to them gets 403 (HostOk). Not fatal when Windows refuses:
+            // the reservations are the protection, and the start script checked them.
+            if (_cfg.Https)
+            {
+                foreach (var p in LoopbackPrefixes(_cfg.Port))
+                {
+                    try { _listener.Prefixes.Add(p); }
+                    catch (Exception ex) { Console.Error.WriteLine($"Could not hold {p}: {ex.Message}"); }
+                }
+            }
         }
+
+        /// <summary>The loopback addresses that http.sys lets any account listen on. Held with HTTPS only, never served.</summary>
+        public static string[] LoopbackPrefixes(int port) => new[] { $"https://127.0.0.1:{port}/", $"https://[::1]:{port}/" };
 
         public void Run()
         {
@@ -151,12 +165,8 @@ namespace CcDash
             _lastScan = DateTime.UtcNow;
         }
 
-        static bool HostOk(HttpListenerRequest req, int port)
-        {
-            // http.sys only routes Host "localhost:<port>" to this prefix; check anyway.
-            var host = (req.Headers["Host"] ?? "").ToLowerInvariant();
-            return host == $"localhost:{port}";
-        }
+        /// <summary>Only the name localhost with the port. With HTTPS, http.sys also routes requests for the two loopback addresses here: they get 403.</summary>
+        public static bool HostOk(string host, int port) => (host ?? "").ToLowerInvariant() == $"localhost:{port}";
 
         /// <summary>A request that names an origin must name the page's own: scheme, host and port. Browsers send none with a plain page load.</summary>
         public static bool OriginOk(string origin, string own) =>
@@ -175,7 +185,7 @@ namespace CcDash
         void Handle(HttpListenerContext ctx)
         {
             var req = ctx.Request;
-            if (!IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !HostOk(req, _cfg.Port) || !OriginOk(req.Headers["Origin"], Origin) ||
+            if (!IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !HostOk(req.Headers["Host"], _cfg.Port) || !OriginOk(req.Headers["Origin"], Origin) ||
                 (_cfg.Https && !req.IsSecureConnection)) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
             var path = req.Url.AbsolutePath;
             // Read-only, except the one route that records a plan limit reset: POST only, so a link or an image cannot do it.
