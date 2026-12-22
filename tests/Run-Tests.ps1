@@ -2669,6 +2669,83 @@ Test-Case 'redact: long underscore chains stay fast (no backtracking blow-up)' {
     $sw.Stop()
     Assert-True ($sw.ElapsedMilliseconds -lt 1000) "took $($sw.ElapsedMilliseconds) ms"
 }
+# The samples are built from pieces, so that no secret scanner takes them for real ones.
+Test-Case 'redact: a secret key inside the value of another key is masked' {
+    $v = 'Zq9' * 3; $pw = 'PASS' + 'WORD'; $tok = 'tok' + 'en'; $auth = 'Author' + 'ization'; $bearer = 'Bea' + 'rer'
+    $cases = @(
+        @(('$env:DB_' + $pw + "='$v'"), ('$env:DB_' + $pw + '=[redacted]')),
+        @("env: DB_$pw=$v", "env: DB_$pw=[redacted]"),
+        @("a: b: c: $tok=$v", "a: b: c: $tok=[redacted]"),
+        @("{`"env`":{`"DB_$pw`":`"$v`",`"x`":1}}", "{`"env`":{`"DB_$pw`":[redacted],`"x`":1}}"),
+        @("https://example.com/a?x=1&access_$tok=$v", "https://example.com/a?x=1&access_$tok=[redacted]"),
+        @("${auth}: $bearer $v", "${auth}: $bearer [redacted]"),
+        @("curl -H '${auth}: Basic $v' https://example.com", "curl -H '${auth}: Basic [redacted]' https://example.com"),
+        @("tool --$($pw.ToLower()) $v run", "tool --$($pw.ToLower()) [redacted] run"),
+        @("tool --db_$($pw.ToLower())=$v run", "tool --db_$($pw.ToLower())=[redacted] run"),
+        @("$($pw.ToLower()) := `"$v`"", "$($pw.ToLower()) := [redacted]")
+    )
+    foreach ($c in $cases) {
+        $r = [CcDash.Analytics]::Redact($c[0])
+        Assert-Equal $r $c[1] 'masked'
+        Assert-Equal ([CcDash.Analytics]::Redact($r)) $r 'idempotent'
+    }
+    foreach ($t in @('$env:PATH = ''C:\tools''', 'env: NODE_ENV=production', 'a: b: tokenizer=bpe', '{"env":{"max_tokens":4096}}', 'https://example.com/a?page=2&max_tokens=5',
+            "${auth}: see the docs", "${auth}: $bearer tokens are sent", ("${auth}: $bearer " + '$value'), 'tool --path x run', 'tool --max_tokens=5 run', 'count := 5')) {
+        Assert-Equal ([CcDash.Analytics]::Redact($t)) $t "unchanged: $t"
+    }
+}
+Test-Case 'redact: PGP private key blocks are masked, public ones are not' {
+    $body = "`nmade-up-body`n"
+    $private = '-----BEGIN PGP ' + 'PRIVATE KEY BLOCK-----' + $body + '-----END PGP ' + 'PRIVATE KEY BLOCK-----'
+    Assert-Equal ([CcDash.Analytics]::Redact("before $private after")) 'before [redacted] after' 'private'
+    $public = $private.Replace('PRIVATE', 'PUBLIC')
+    Assert-Equal ([CcDash.Analytics]::Redact($public)) $public 'public'
+}
+Test-Case 'redact: passphrases, encryption keys and cookies are masked, session ids are not' {
+    $v = 'Zq9' * 3
+    foreach ($k in @('passphrase: ', 'SSH_PASSPHRASE=', 'ENCRYPTION_KEY=', 'encryptionKey = ', 'encryption key: ', 'SESSION_COOKIE=', 'authCookie: ', 'sessionToken: ', 'tool --passphrase ')) {
+        Assert-Equal ([CcDash.Analytics]::Redact($k + $v)) ($k + '[redacted]') "masked: $k"
+    }
+    Assert-Equal ([CcDash.Analytics]::Redact("curl -H 'Cookie: a=$v; b=$v' https://example.com")) "curl -H 'Cookie: [redacted]' https://example.com" 'the whole cookie list'
+    foreach ($t in @("sessionId: $v", "session_id=$v", "sid=$v", 'cookieBanner: on', 'cookies: 5', 'Cookie settings are saved', 'passphrases: 3', 'The encryption key is stored elsewhere')) {
+        Assert-Equal ([CcDash.Analytics]::Redact($t)) $t "unchanged: $t"
+    }
+}
+Test-Case 'redact: a token as the user of a URL is masked, a normal user is not' {
+    $long = 'Ab1' * 8; $short = 'gl' + 'pat-' + 'Ab1'
+    foreach ($u in $long, $short) {
+        Assert-Equal ([CcDash.Analytics]::Redact("git clone https://$u@example.com/x.git")) 'git clone https://[redacted]@example.com/x.git' 'user only'
+        Assert-Equal ([CcDash.Analytics]::Redact("https://${u}:x@example.com/x.git")) 'https://[redacted]:[redacted]@example.com/x.git' 'user and password'
+    }
+    foreach ($t in @('ssh://git@example.com/x', 'https://some-user@example.com/x', 'https://a-long-host-name.example.com:8080/@scope/name', 'https://example.com/?mail=a.long.address.name@example.com')) {
+        Assert-Equal ([CcDash.Analytics]::Redact($t)) $t "unchanged: $t"
+    }
+}
+Test-Case 'redact: a long line with thousands of pairs is fast, and one with too many keys is hidden' {
+    $tok = 'tok' + 'en'; $v = 'Zq9' * 3
+    $pairs = 'a=b&' * 50000
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = [CcDash.Analytics]::Redact($pairs + "$tok=$v")
+    $sw.Stop()
+    Assert-True ($r -ceq ($pairs + "$tok=[redacted]")) 'the pairs stay, the secret at the end is masked'
+    Assert-True ($sw.ElapsedMilliseconds -lt 2000) "took $($sw.ElapsedMilliseconds) ms"
+    $r = [CcDash.Analytics]::Redact(('a=' * ([CcDash.Analytics]::RedactMaxKeys + 1)) + "b $tok=$v")
+    Assert-True ($r.StartsWith('[hidden: ') -and -not $r.Contains($v)) 'nothing is shown above the limit'
+}
+Test-Case 'live: secrets in the names of edited files are masked' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $key = 'pass' + 'word='; $v = 'Zq9' * 3
+    Add-Lines (Get-TranscriptPath $e 'TR') @((New-StdStepLine -Sid TR -Ts $now -MsgId trm),
+        (New-EditResultLine -Sid TR -Uuid tr1 -Ts $now -Result @{ filePath = "C:/work/alpha/$key$v"; structuredPatch = @((New-Patch @('+x'))) }),
+        (New-EditResultLine -Sid TR -Uuid tr2 -Ts $now -Result @{ filePath = 'C:\work\alpha\plain.txt'; structuredPatch = @((New-Patch @('+x'))) }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $live = [CcDash.Analytics]::new($s).Live()
+    $files = @((ConvertTo-Plain $live).touched)
+    Assert-SetEqual @($files.name) @("${key}[redacted]", 'plain.txt') 'names'
+    Assert-SetEqual @($files.file) @("C:\work\alpha\${key}[redacted]", 'C:\work\alpha\plain.txt') 'paths'
+    Assert-True (-not [CcDash.J]::ToJson($live).Contains($v)) 'no secret in the answer'
+}
 Test-Case 'diff: a filter from the repo config does not run' {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
     $e = New-TestEnv

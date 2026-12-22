@@ -855,7 +855,7 @@ namespace CcDash
                 .OrderByDescending(g => g.Max(x => x.Ts)).Take(30)
                 .Select(g => new
                 {
-                    file = g.Key, folder = FolderKey(g.Key, null), name = Path.GetFileName(g.Key), add = g.Sum(x => x.Add), del = g.Sum(x => x.Del),
+                    file = RedactPath(g.Key), folder = FolderKey(g.Key, null), name = RedactPath(Path.GetFileName(g.Key)), add = g.Sum(x => x.Add), del = g.Sum(x => x.Del),
                     ts = g.Max(x => x.Ts), roots = g.Select(x => RootCached(x.Sid)).Distinct().ToList(),
                     projectKey = Store.ProjectKey(S.ProjCwd(g.First().Sid, S.Sessions.TryGetValue(g.First().Sid, out var mk) ? mk.Cwd : null)),
                     project = S.ProjectLabel(S.ProjCwd(g.First().Sid, S.Sessions.TryGetValue(g.First().Sid, out var mm) ? mm.Cwd : null))
@@ -1097,7 +1097,7 @@ namespace CcDash
             Rx(@"\bAKIA[0-9A-Z]{16}\b"),
             Rx(@"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
             Rx(@"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
-            Rx(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"),
+            Rx(@"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)"),
             Rx(@"\bsk-(?:proj-|live_|test_)?[A-Za-z0-9_\-]{20,}"),
             Rx(@"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
             Rx(@"\bAIza[0-9A-Za-z_\-]{30,}"),
@@ -1105,15 +1105,20 @@ namespace CcDash
             Rx(@"\bnpm_[A-Za-z0-9]{30,}"),
         };
         // key = value / key: value / "key": "value" (JSON, also escaped inside a JSON string) / key=value;
-        // The key is one identifier (atomic, max 64 chars, starts only at an identifier boundary), so the match
-        // is linear. KeyIsSecret then decides on the words of the key: PGPASSWORD, adminPassword, DB_PASSWORD,
-        // accessToken, AWS_SECRET_ACCESS_KEY and api-key match; max_tokens and tokenizer do not.
-        static readonly Regex AssignSecret = Rx(
-            @"(?<![A-Za-z0-9_.\-])(\\?[""']?)((?>[A-Za-z$][A-Za-z0-9_.\-]{0,63}))(?![A-Za-z0-9_.\-])(\\?[""']?\s*[:=]\s*)" +
-            @"(\\""(?:[^""\\]|\\(?!""))*\\""|""(?:[^""\\]|\\.)*""|'[^']*'|[^\s;,""'\\]+)");
+        // The key is one identifier (atomic, max 64 chars, starts only at an identifier boundary, up to two dashes
+        // or dots before it), so the match is linear. KeyIsSecret then decides on the words of the key: PGPASSWORD,
+        // adminPassword, DB_PASSWORD, accessToken, AWS_SECRET_ACCESS_KEY and api-key match; max_tokens and tokenizer do not.
+        // The value is matched only after a secret key: MaskAssigned looks for more keys inside any other value.
+        static readonly Regex AssignKey = Rx(
+            @"(?<![A-Za-z0-9_.\-])[.\-]{0,2}((?>(?i:encryption[ ]key)|[A-Za-z$][A-Za-z0-9_.\-]{0,63}))(?![A-Za-z0-9_.\-])\\?[""']?\s*[:=]{1,3}>?\s*");
+        static readonly Regex AssignValue = Rx(
+            @"\G(?:\\""(?:[^""\\]|\\(?!""))*\\""|""(?:[^""\\]|\\.)*""|'[^']*'|[^\s;,""'\\]+)");
         static readonly Regex KeyWords = Rx(@"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+");
-        static readonly string[] SecretWordEnds = { "password", "passwd", "pwd", "secret", "token", "apikey", "accesskey", "accountkey", "sharedaccesskey", "privatekey" };
-        static readonly string[] SecretPairs = { "api key", "access key", "account key", "private key", "client secret", "shared access" };
+        static readonly string[] SecretWordEnds = { "password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "accesskey", "accountkey", "sharedaccesskey", "privatekey", "encryptionkey" };
+        static readonly string[] SecretPairs = { "api key", "access key", "account key", "private key", "encryption key", "client secret", "shared access" };
+        /// <summary>Keys checked in one text. A text with more is hidden. The largest diff (2 MB) stays below this in normal code.</summary>
+        public const int RedactMaxKeys = 100_000;
+        const string UncheckedText = "[hidden: text too large to check for secrets]";
 
         static bool KeyIsSecret(string key)
         {
@@ -1123,14 +1128,50 @@ namespace CcDash
                 foreach (var e in SecretWordEnds) if (words[i].EndsWith(e, StringComparison.Ordinal)) return true;
                 if (i + 1 < words.Count && Array.IndexOf(SecretPairs, words[i] + " " + words[i + 1]) >= 0) return true;
             }
-            return false;
+            // Only as the last word: SESSION_COOKIE holds a credential, cookieBanner does not.
+            return words.Count > 0 && words[words.Count - 1].EndsWith("cookie", StringComparison.Ordinal);
         }
 
+        /// <summary>
+        /// Masks the value of each secret key. After any other key the scan goes on at the start of its value, because the
+        /// real key can be in there: "$env:DB_PASSWORD=x", "https://host/?access_token=x". The scan only moves forward.
+        /// </summary>
+        static string MaskAssigned(string s)
+        {
+            StringBuilder sb = null;
+            int copied = 0, keys = 0;
+            var m = AssignKey.Match(s);
+            while (m.Success)
+            {
+                if (++keys > RedactMaxKeys) return UncheckedText;
+                int next = m.Index + m.Length;
+                if (KeyIsSecret(m.Groups[1].Value))
+                {
+                    var v = AssignValue.Match(s, next);
+                    if (v.Success)
+                    {
+                        sb ??= new StringBuilder(s.Length);
+                        sb.Append(s, copied, next - copied).Append("[redacted]");
+                        copied = next = v.Index + v.Length;
+                    }
+                }
+                m = AssignKey.Match(s, next);
+            }
+            return sb == null ? s : sb.Append(s, copied, s.Length - copied).ToString();
+        }
+
+        // The header name makes a short value certain enough. BearerToken takes a longer one anywhere.
+        static readonly Regex AuthHeader = Rx(@"(?i)(\bauthorization\\?[""']?\s*[:=]\s*\\?[""']?(?:bearer|basic|token)\s+)(?!(?:tokens?|auth|authentication)(?:\s|$))[^\s""',;\\$<{\[(][^\s""',;\\]*");
+        // Cookie: a=b; c=d. The whole list, up to a quote or the end of the line.
+        static readonly Regex CookieHeader = Rx(@"(?i)(\bcookie\\?[""']?\s*:\s*\\?[""']?)[^\s=;,""'\\]{1,128}=[^\r\n""'\\]*");
         static readonly Regex BearerToken = Rx(@"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{12,}=*");
         // Basic auth only for a base64 blob, so prose like "basic configuration" stays.
         static readonly Regex BasicAuth = Rx(@"(?i)\b(basic)\s+[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])");
         static readonly Regex UrlCreds = Rx(@"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@");
-        static readonly Regex FlagSecret = Rx(@"(?i)(--?(?:password|passwd|pwd|token|secret|api-key|apikey|client-secret)(?:=|\s+))(""[^""]*""|'[^']*'|\S+)");
+        // A token as the user of a URL: a long one, or one with a known prefix. Runs after UrlCreds. A "?" or "#" ends the
+        // host, so an e-mail address in a query is not a user.
+        static readonly Regex UrlUserToken = Rx(@"(://)(?:[^\s:/@?#""'<>\\()\[\]]{21,}|(?:sk-|[sr]k_|gh[pousr]_|github_pat_|glpat-|npm_|xox[abprs]-|AKIA|AIza|eyJ)[^\s:/@?#""'<>\\()\[\]]*)(?=(?::(?:\[redacted\])?)?@)");
+        static readonly Regex FlagSecret = Rx(@"(?i)(--?(?:password|passwd|passphrase|pwd|token|secret|api-key|apikey|access-key|secret-key|encryption-key|client-secret)(?:=|\s+))(""[^""]*""|'[^']*'|\S+)");
         // curl -u user:pw / --user user:pw, and sshpass -p pw gitleaks:allow (redaction pattern description)
         static readonly Regex UserPass = Rx(@"(?i)((?:\s|^)(?:-u|--user)(?:=|\s+)[""']?[^\s:""']+:)(""[^""]*""|'[^']*'|[^\s""']+)");
         static readonly Regex SshPass = Rx(@"(?i)(\bsshpass\s+-p\s*)(""[^""]*""|'[^']*'|\S+)");
@@ -1145,22 +1186,23 @@ namespace CcDash
             try
             {
                 foreach (var r in SecretPatterns) s = r.Replace(s, "[redacted]");
+                s = AuthHeader.Replace(s, "$1[redacted]");
+                s = CookieHeader.Replace(s, "$1[redacted]");
                 s = BearerToken.Replace(s, "$1 [redacted]");
                 s = BasicAuth.Replace(s, "$1 [redacted]");
                 s = UrlCreds.Replace(s, "$1:[redacted]@");
+                s = UrlUserToken.Replace(s, "$1[redacted]");
                 s = FlagSecret.Replace(s, "$1[redacted]");
                 s = UserPass.Replace(s, "$1[redacted]");
                 s = SshPass.Replace(s, "$1[redacted]");
                 s = MysqlPass.Replace(s, "$1[redacted]");
                 s = PlainSecureString.Replace(s, "$1[redacted]");
-                return AssignSecret.Replace(s, m => KeyIsSecret(m.Groups[2].Value)
-                    ? m.Groups[1].Value + m.Groups[2].Value + m.Groups[3].Value + "[redacted]"
-                    : m.Value);
+                return MaskAssigned(s);
             }
             catch (RegexMatchTimeoutException)
             {
                 // Fail closed: do not show text we could not check.
-                return "[hidden: text too large to check for secrets]";
+                return UncheckedText;
             }
         }
 
@@ -1466,7 +1508,7 @@ namespace CcDash
 
         /// <summary>
         /// Redacts a hunk, then keeps one line of context at each change. Lines further apart become hunks of their own.
-        /// The sign in front of a line would hide a key from the redaction ("-DB_PASSWORD=x" reads as one word), so
+        /// The sign in front of a line would change how the redaction reads it ("-password x" is a command line flag), so
         /// whitespace stands in for it.
         /// </summary>
         static List<List<string>> ShowHunk(List<string> hunk)
@@ -1490,8 +1532,8 @@ namespace CcDash
             return list;
         }
 
-        /// <summary>Redacts a path with backslashes: "C:/x/password=y" would read as one value of the key "C".</summary>
-        static string RedactPath(string path) => Redact(path.Replace('/', '\\'));
+        /// <summary>Redacts a path with backslashes: they end a value, and a slash does not ("password=y/a.txt" would lose the file name).</summary>
+        static string RedactPath(string path) => Redact(path?.Replace('/', '\\'));
 
         static string FileId(string file) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Store.ProjectKey(file)))).Substring(0, 16);
