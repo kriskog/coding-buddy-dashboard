@@ -184,7 +184,7 @@ git -C "$HOME\coding-buddy-dashboard" pull
 pwsh -File "$HOME\coding-buddy-dashboard\tools\Register-StartupTask.ps1" -Restart
 ```
 
-The derived store in `data\` stays. The first start after an update from version 1.0.1 or older reads all transcripts once more, to add notebook edits and some file edits that the old version did not count. Sessions whose transcript is gone keep the counts they had. If you start the dashboard by hand, press Ctrl+C and start it again instead of the second command. For an update from a zip, see [`SETUP.md`](SETUP.md#update).
+The derived store in `data\` stays. The first start after an update from version 1.0.1 or older reads all transcripts once more, to add notebook edits and some file edits that the old version did not count. Sessions whose transcript is gone keep the counts they had. With HTTPS on, the first start after an update from version 1.1.0 fails with "not all of the addresses … are reserved": run `pwsh -File .\Setup.ps1 -Https` once (see [HTTPS](#https)). If you start the dashboard by hand, press Ctrl+C and start it again instead of the second command. For an update from a zip, see [`SETUP.md`](SETUP.md#update).
 
 ### Uninstall
 
@@ -196,7 +196,7 @@ Skip the steps for parts you did not set up.
    pwsh -File .\Setup.ps1 -Uninstall
    ```
 
-   With HTTPS on, this also removes the certificate, its binding to the port and the reservation (see [HTTPS](#https)). Windows asks for administrator rights for that.
+   With HTTPS on, this also removes the certificate, its binding to the port and the reservations (see [HTTPS](#https)). Windows asks for administrator rights for that. HTTPS parts of the dashboard that the config of this folder does not name are only reported, with the command that removes them.
 
 2. Remove the pace check lines from `~/.claude/CLAUDE.md`, and any `settings.json.bak-…` files in `~/.claude` that `Setup.ps1` made before version 1.1.0 (they hold everything that `settings.json` held, also keys in `env`; `Setup.ps1 -Check` lists them).
 3. Remove the firewall rule (see [Close the port to the network](#close-the-port-to-the-network)).
@@ -208,7 +208,7 @@ Skip the steps for parts you did not set up.
 
 - **The page says "Not signed in".** Run `pwsh -File .\tools\Open-Dashboard.ps1` (add `-Browser <name>` for another browser). This happens in a new browser or browser profile, or after you clear site data.
 - **"Another dashboard already uses …"** An instance already runs for this data directory, usually the scheduled task. Stop it first with `pwsh -File .\tools\Register-StartupTask.ps1 -Stop`.
-- **The port is in use.** Run `pwsh -File .\Setup.ps1 -Port 8790` with a free port. It saves the port in `config.local.json` and restarts the dashboard if the logon task runs it. Then change the port in the firewall rule too, if you made one. The browser keeps pins, incognito names and panel sizes per port, so they start empty. With HTTPS on, Windows asks for administrator rights again: the certificate binding and the reservation move to the new port.
+- **The port is in use.** Run `pwsh -File .\Setup.ps1 -Port 8790` with a free port. It saves the port in `config.local.json` and restarts the dashboard if the logon task runs it. Then change the port in the firewall rule too, if you made one. The browser keeps pins, incognito names and panel sizes per port, so they start empty. With HTTPS on, Windows asks for administrator rights again: the certificate binding and the reservations move to the new port.
 - **"HTTPS is on in config.local.json, but …"** The dashboard does not start, because a part that `Setup.ps1 -Https` made is gone or was changed. Run `pwsh -File .\Setup.ps1 -Https` to repair it. `Setup.ps1 -Check` names the part.
 - **The browser warns about the certificate.** Do not continue to the page. Run `pwsh -File .\Setup.ps1 -Check`. A Firefox-based browser (Waterfox and others) must be restarted once after `Setup.ps1 -Https`; see [HTTPS](#https).
 - **Nothing happens at logon.** Check `Get-ScheduledTaskInfo` for `LastTaskResult`. Run the script by hand to see the error.
@@ -394,7 +394,7 @@ The store keeps token counts, timestamps, model names, project paths, tool names
 |---|---|
 | Reads | Transcripts in `~/.claude/projects`, the live session files in `~/.claude/sessions`, and the `.git` files that name the branch in the folders your sessions work in. With `gitDiffFolders`: the Git repositories in those folders (read-only). Your excluded sessions list, if you set one |
 | Writes | `data\` (or your `dataDir`). In the browser: local storage for `localhost:8787` |
-| Writes, only if you set it up | `.plan-reading\`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files. With `-Https`: one certificate in the computer's personal store and in its trusted roots, one certificate binding and one address reservation in Windows (http.sys) |
+| Writes, only if you set it up | `.plan-reading\`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files. With `-Https`: one certificate in the computer's personal store and in its trusted roots, one certificate binding and three address reservations in Windows (http.sys) |
 
 It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port, and the HTTPS setting with the certificate's thumbprint, in the dashboard's own `config.local.json`.
 
@@ -404,7 +404,7 @@ It does not read your Claude login. Only `Setup.ps1` changes your Claude Code se
 pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 ```
 
-- HTTP (or HTTPS, see [HTTPS](#https)) is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys, and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
+- HTTP (or HTTPS, see [HTTPS](#https)) is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys (with HTTPS on, the dashboard also holds the addresses `127.0.0.1` and `[::1]`, and a request with one of those as `Host` gets 403 from the dashboard), and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
 - `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>` (`https://` with HTTPS on); the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401. With plain HTTP there is one gap on a shared machine: while the dashboard does not run, another user can listen on its port, and an open dashboard tab or a bookmark then gives that user the token. `Setup.ps1 -Https` closes the gap (see [HTTPS](#https)). Without it, close the dashboard tabs before you stop the dashboard, or get a new token afterwards: stop the dashboard, delete `data\token`, start it, and run `tools\Open-Dashboard.ps1`. The token is in `data/token`.
 - A request that names an `Origin` other than the dashboard's own address gets 403.
 - The API is read-only except `/api/plan-reset`, which records a limit reset (see Limit resets). It takes only `POST` with the token header; a form or a page on another port cannot send that header without a CORS preflight, which the server does not answer.
@@ -419,37 +419,43 @@ pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 
 A port on `localhost` has no owner. While the dashboard does not run, another Windows account on the same computer can listen on its port. A dashboard tab that is still open then sends that program the access token, and a page from that program can read the token in the browser's storage. With HTTPS, the browser can tell the dashboard from such a program. This is for computers with more than one user. It is safe on every computer, and it is optional.
 
-What is tested: setup, the dashboard over HTTPS, a port change and uninstall, with administrator rights. What is not tested: an attempt by a second Windows account to listen on the address. The protection rests on documented Windows behaviour (the address reservation in http.sys), not on such a test. If you try it, please report what you find.
+What is tested: setup, the dashboard over HTTPS, a port change, the repair of a setup from version 1.1.0 and uninstall, with administrator rights. What is not tested: an attempt by a second Windows account to listen on one of the addresses. The protection rests on documented Windows behaviour (the address reservations in http.sys), not on such a test. If you try it, please report what you find.
 
 ```powershell
 pwsh -File .\Setup.ps1 -Https
 ```
 
-Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. The part that runs as administrator is a fixed text with five values in front of it: the port, your account's SID, the old port (after a port change), the old certificate's thumbprint, and whether to make or to remove. It runs no file from the dashboard folder. The fixed text itself comes from `tools\Https.ps1`, so setup refuses `-Https` while another account can change the files of the dashboard folder (run `Setup.ps1 -ProtectFolder` first) or can put another folder in its place (move the folder). That does not undo a change that someone already made: read the command that setup prints before you run it by hand. The dashboard must not run during this step. Setup stops the one that its logon task started, and starts it again afterwards. It does this, in this order:
+Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. The part that runs as administrator is a fixed text with six values in front of it: the port, your account's SID, the old port (after a port change), the old certificate's thumbprint, whether to make or to remove, and whether to remove the parts on all other ports too (`-RemoveHttpsLeftovers`). It runs no file from the dashboard folder. The fixed text itself comes from `tools\Https.ps1`, so setup refuses `-Https` while another account can change the files of the dashboard folder (run `Setup.ps1 -ProtectFolder` first) or can put another folder in its place (move the folder). That does not undo a change that someone already made: read the command that setup prints before you run it by hand. The dashboard must not run during this step. Setup stops the one that its logon task started, and starts it again afterwards. It does this, in this order:
 
 - It refuses when the port has any other address reservation, for `http` or `https`, with any host name (also `+` and `*`) or path: the account that such a reservation names could listen behind the certificate. The dashboard checks the same before each start, and `Setup.ps1 -Check` too. `netsh http show urlacl` shows the reservations.
-- It reserves `https://localhost:<port>/` for your account (`netsh http add urlacl`), unless it is reserved for you already. So the dashboard can listen there without administrator rights, and other accounts cannot.
+- It reserves three addresses for your account (`netsh http add urlacl`), unless they are reserved for you already: `https://localhost:<port>/`, `https://127.0.0.1:<port>/` and `https://[::1]:<port>/`. So the dashboard can listen there without administrator rights, and other accounts cannot. The two loopback addresses are part of it because Windows lets every account listen on a loopback address that has no reservation, and a reservation for the name does not cover them. It refuses when one of the three is reserved for another account. If a later step fails, it removes the reservations that it made.
 - It makes sure that no program listens on the port, and holds the address itself until the certificate is bound. If a program is there, it stops and binds nothing.
 
 - It makes a certificate for the name `localhost` only, valid for five years, with the subject `CN=Coding Buddy Dashboard localhost`. The certificate is for servers only and cannot sign other certificates. Its private key is in the computer's personal certificate store (`Cert:\LocalMachine\My`), where only SYSTEM and Administrators can use it, and it cannot be exported.
 - It adds the certificate, without the key, to the computer's trusted roots (`Cert:\LocalMachine\Root`), so Windows and the browsers accept it. It proves the name `localhost` and no other name.
 - It binds the certificate to the dashboard's port in http.sys (`netsh http add sslcert`), as the last step.
-- Then it removes the old certificate, and after a port change the parts of the old port.
+- Then it removes the old certificate, and after a port change the parts of the old port. If you changed the port by hand in `config.local.json`, the old port is the one that still has the saved certificate bound: its parts go too.
 
 What changes for you:
 
-- The dashboard serves `https://localhost:<port>/` only. Bookmarks to `http://` stop working.
+- The dashboard serves `https://localhost:<port>/` only. Bookmarks to `http://` stop working. While it runs, it also holds the two loopback addresses, and answers 403 there.
 - The access token is replaced with every new certificate: at the switch from `http://`, after a port change and after a renewal. Sign in once with `pwsh -File .\tools\Open-Dashboard.ps1`.
-- Before each start, the dashboard checks that the port has the certificate that setup saved (the thumbprint is in `config.local.json`), that Windows trusts it, that the address is reserved for you alone, and that the port has no other reservation. If not, it does not start, and names the command that repairs it.
+- Before each start, the dashboard checks that the port has the certificate that setup saved (the thumbprint is in `config.local.json`), that Windows trusts it, that all three addresses are reserved for you alone, and that the port has no other reservation. If not, it does not start, and names the command that repairs it. A setup from version 1.1.0 reserved only `https://localhost:<port>/`: run `Setup.ps1 -Https` once after the update. It makes a new certificate, so sign in again.
 - `"https"` in the config must be `true` or `false`. Any other value, such as `"true"` in quotes, is refused.
-- `Setup.ps1 -Port <number>` asks for administrator rights again, and moves the binding and the reservation to the new port. The old port keeps its parts until the new ones work.
+- `Setup.ps1 -Port <number>` asks for administrator rights again, and moves the binding and the reservations to the new port. The old port keeps its parts until the new ones work.
 - `Setup.ps1 -Check` tells you 30 days before the certificate expires. `Setup.ps1 -Https` then makes a new one and removes the old one.
 
 Browsers: Edge, Chrome and other Chromium browsers use the certificate store of Windows, so they accept the certificate. Firefox and browsers built on it (Waterfox, LibreWolf, Zen and others) have their own store, and read the Windows store only at start-up. So after `Setup.ps1 -Https`, close such a browser completely and start it again. If it still shows a warning for the dashboard, open `about:config` and make sure that `security.enterprise_roots.enabled` is `true`, then restart the browser once more. Do not continue past the warning: it is what tells you that a page is not the dashboard.
 
 If a browser warns about the certificate of `https://localhost:<port>/`, do not continue: another program can be on the port. Run `Setup.ps1 -Check`.
 
-To undo it, run `pwsh -File .\Setup.ps1 -Uninstall`. It removes the binding, the reservation and the certificate from both stores, and the dashboard uses plain HTTP again. This needs administrator rights too. When setup cannot ask for them, it prints the command and says what is left. Setup removes only what it made: a binding with its own application id, a reservation for your account alone, and certificates with its own subject (the saved one, the one bound to the port, and those that no port uses). It also looks when the config names no HTTPS, for a setup that was not finished; `Setup.ps1 -Check` reports such parts.
+To undo it, run `pwsh -File .\Setup.ps1 -Uninstall`. It removes the binding, the three reservations and the certificate from both stores, and the dashboard uses plain HTTP again. This needs administrator rights too. When setup cannot ask for them, it prints the command and says what is left. Setup removes only what it made: a binding with its own application id, reservations for your account alone, and certificates with its own subject (the saved one, the one bound to the port, and those that no port uses).
+
+Removal goes by owner, not only by port:
+
+- A port where one of the three addresses is reserved for another account belongs to that account. Setup never removes the binding or the certificate there, also not as administrator.
+- Uninstall removes the parts that the config of this folder names: those of the saved port, and those of any other port that has the saved certificate bound. When the config names no HTTPS, it removes no HTTPS part and asks for no rights.
+- Other parts of the dashboard under your account can belong to a second copy of the dashboard, or to a setup that was not finished. `Setup.ps1 -Check` and `Setup.ps1 -Uninstall` report them, and uninstall prints the command that removes them: `pwsh -File .\Setup.ps1 -Uninstall -RemoveHttpsLeftovers`. `Setup.ps1 -Https -RemoveHttpsLeftovers` removes them and keeps HTTPS for this folder. Both remove the dashboard's bindings on all other ports with their reservations and certificates, so a second copy under your account loses its HTTPS.
 
 The demo (`tools\Start-Demo.ps1`) always uses plain HTTP.
 

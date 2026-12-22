@@ -53,13 +53,22 @@ pwsh -NoProfile -File .\tests\Run-Tests.ps1
 pwsh -NoProfile -File .\tools\Lint.ps1
 ```
 
-- The tests need no extra tools. They work on throwaway copies in your temp folder and do not change your own setup. The full run takes a few minutes; `-Filter 'setup:*'` runs one group.
-- One test is the exception, and it does not run unless you ask for it: the HTTPS end-to-end test. It runs only in an elevated PowerShell with the environment variable `CBD_TEST_HTTPS` set to `1`. It makes a certificate for `localhost` in the computer's personal store and trusted roots, binds it to a free port, reserves that address, moves all of it to a second port, and removes it again. If the run is stopped half way, these parts stay on the computer. To remove them, run `pwsh -File .\Setup.ps1 -Uninstall` in a copy of the dashboard (it also removes certificates of this feature that no port uses), or delete them by hand: `netsh http show sslcert`, `netsh http show urlacl`, and the certificates with the subject `CN=Coding Buddy Dashboard localhost`. GitHub runs this test on its throwaway runner. To run it yourself: `$env:CBD_TEST_HTTPS = '1'; pwsh -NoProfile -File .\tests\Run-Tests.ps1 -Filter 'https:*'`
+- The tests need no extra tools. They work on throwaway copies in your temp folder, each with a free port of its own, and do not change your own setup. The full run takes a few minutes; `-Filter 'setup:*'` runs one group.
+- Run the tests in a normal PowerShell, not an elevated one. With administrator rights, a mistake in a test or in the code under test can change the computer. The only run that needs an elevated PowerShell is the HTTPS group, `-Filter 'https:*'`: never run the whole suite or another group elevated.
+- One test is the exception, and it does not run unless you ask for it: the HTTPS end-to-end test. It runs only in an elevated PowerShell with the environment variable `CBD_TEST_HTTPS` set to `1`. It makes a certificate for `localhost` in the computer's personal store and trusted roots, binds it to a free port, reserves the three addresses of that port, moves all of it to a second and a third port, and removes it again. It leaves the HTTPS parts of a dashboard that you set up on other ports alone. If the run is stopped half way, these parts stay on the computer. To remove them, run `pwsh -File .\Setup.ps1 -Uninstall` in a copy of the dashboard (it also removes certificates of this feature that no port uses), or delete them by hand: `netsh http show sslcert`, `netsh http show urlacl`, and the certificates with the subject `CN=Coding Buddy Dashboard localhost`. GitHub runs this test on its throwaway runner. To run it yourself: `$env:CBD_TEST_HTTPS = '1'; pwsh -NoProfile -File .\tests\Run-Tests.ps1 -Filter 'https:*'`
 - The linters are PSScriptAnalyzer and ESLint. `tools\Lint.ps1` says how to install them.
 - Add a test for what you change. The tests are in `tests\Run-Tests.ps1`, one `Test-Case` per behaviour.
 - Fix what the linters report in the code you changed. Do not reformat code you did not change.
 
 GitHub runs the same tests and linters on every pull request. For a pull request from outside the project, a maintainer starts that run by hand, so it can take a while before you see a result.
+
+## Reviewing a pull request
+
+The tests and the linters run the code of the pull request as you, with your rights. That is not only `src\` and the scripts: it is also `tests\`, `tools\` (`tools\Lint.ps1` is a script), `eslint.config.mjs`, `PSScriptAnalyzerSettings.psd1` and the workflow in `.github\workflows\`.
+
+- Read the whole diff first, these files included, before you run anything from the branch.
+- Never run it in an elevated PowerShell, also not the HTTPS group. GitHub's throwaway runner does that part.
+- For a pull request from outside the project, start the workflow run only after you read the diff.
 
 ## Rules for a change
 
