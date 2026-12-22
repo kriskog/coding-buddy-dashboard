@@ -387,6 +387,10 @@ Install-Module PSScriptAnalyzer -Scope CurrentUser
 npm install -g eslint
 ```
 
+## Contributing
+
+Bug fixes and ideas are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) before you open a pull request.
+
 ## Security
 
 To report a security problem in private, see [`SECURITY.md`](SECURITY.md).
