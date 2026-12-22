@@ -44,6 +44,6 @@ if (-not (Test-Path -LiteralPath $tokenPath)) { throw "No access token in $dataD
 if (-not (Test-InstanceRunning $dataDir $port)) { throw "The dashboard does not run on port $port. Start it first (Start-Dashboard.ps1 or the logon task). If it started just now, wait a moment and try again." }
 
 $token = (Get-Content -Raw -LiteralPath $tokenPath).Trim()
-$scheme = if ($cfg.https -eq $true) { 'https' } else { 'http' }   # as Start-Dashboard.ps1 serves it
+$scheme = if ($cfg.https -is [bool] -and $cfg.https) { 'https' } else { 'http' }   # as Start-Dashboard.ps1 serves it: only a JSON true
 Open-Url -Url "${scheme}://localhost:$port/#t=$token" -Browser $Browser
 Write-Host "Opened the dashboard in $(if ($exe) { Split-Path -Leaf $exe } else { 'the default browser' })."

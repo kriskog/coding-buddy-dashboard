@@ -28,6 +28,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Run the tests
+        # The runner is a throwaway computer with administrator rights, so the HTTPS end-to-end test may change it:
+        # a trusted root certificate, a certificate binding and an address reservation (CONTRIBUTING.md).
+        env:
+          CBD_TEST_HTTPS: '1'
         run: ./tests/Run-Tests.ps1
 
   lint:

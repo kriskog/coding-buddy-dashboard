@@ -423,25 +423,31 @@ A port on `localhost` has no owner. While the dashboard does not run, another Wi
 pwsh -File .\Setup.ps1 -Https
 ```
 
-Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. The part that runs as administrator is a fixed text with three values in it (the port, your account's SID, and the old certificate's thumbprint). It runs no file from the dashboard folder. It does this:
+Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. The part that runs as administrator is a fixed text with five values in front of it: the port, your account's SID, the old port (after a port change), the old certificate's thumbprint, and whether to make or to remove. It runs no file from the dashboard folder. The fixed text itself comes from `tools\Https.ps1`, so setup refuses `-Https` while another account can change the files of the dashboard folder (run `Setup.ps1 -ProtectFolder` first) or can put another folder in its place (move the folder). That does not undo a change that someone already made: read the command that setup prints before you run it by hand. The dashboard must not run during this step. Setup stops the one that its logon task started, and starts it again afterwards. It does this, in this order:
+
+- It refuses when the port has any other address reservation, for `http` or `https`, with any host name (also `+` and `*`) or path: the account that such a reservation names could listen behind the certificate. The dashboard checks the same before each start, and `Setup.ps1 -Check` too. `netsh http show urlacl` shows the reservations.
+- It reserves `https://localhost:<port>/` for your account (`netsh http add urlacl`), unless it is reserved for you already. So the dashboard can listen there without administrator rights, and other accounts cannot.
+- It makes sure that no program listens on the port, and holds the address itself until the certificate is bound. If a program is there, it stops and binds nothing.
 
 - It makes a certificate for the name `localhost` only, valid for five years, with the subject `CN=Coding Buddy Dashboard localhost`. The certificate is for servers only and cannot sign other certificates. Its private key is in the computer's personal certificate store (`Cert:\LocalMachine\My`), where only SYSTEM and Administrators can use it, and it cannot be exported.
 - It adds the certificate, without the key, to the computer's trusted roots (`Cert:\LocalMachine\Root`), so Windows and the browsers accept it. It proves the name `localhost` and no other name.
-- It binds the certificate to the dashboard's port in http.sys (`netsh http add sslcert`), and reserves `https://localhost:<port>/` for your account (`netsh http add urlacl`). So the dashboard can listen there without administrator rights, and other accounts cannot.
+- It binds the certificate to the dashboard's port in http.sys (`netsh http add sslcert`), as the last step.
+- Then it removes the old certificate, and after a port change the parts of the old port.
 
 What changes for you:
 
 - The dashboard serves `https://localhost:<port>/` only. Bookmarks to `http://` stop working.
-- The access token is replaced, because the old one is in the browser's storage for the `http://` address. Sign in once with `pwsh -File .\tools\Open-Dashboard.ps1`.
-- Before each start, the dashboard checks that the port has the certificate that setup saved (the thumbprint is in `config.local.json`), that Windows trusts it, and that the address is reserved for you alone. If not, it does not start, and names the command that repairs it.
-- `Setup.ps1 -Port <number>` asks for administrator rights again, and moves the binding and the reservation to the new port.
+- The access token is replaced with every new certificate: at the switch from `http://`, after a port change and after a renewal. Sign in once with `pwsh -File .\tools\Open-Dashboard.ps1`.
+- Before each start, the dashboard checks that the port has the certificate that setup saved (the thumbprint is in `config.local.json`), that Windows trusts it, that the address is reserved for you alone, and that the port has no other reservation. If not, it does not start, and names the command that repairs it.
+- `"https"` in the config must be `true` or `false`. Any other value, such as `"true"` in quotes, is refused.
+- `Setup.ps1 -Port <number>` asks for administrator rights again, and moves the binding and the reservation to the new port. The old port keeps its parts until the new ones work.
 - `Setup.ps1 -Check` tells you 30 days before the certificate expires. `Setup.ps1 -Https` then makes a new one and removes the old one.
 
 Browsers: Edge, Chrome and other Chromium browsers use the certificate store of Windows, so they accept the certificate. Firefox has its own store. It reads the Windows store only when its setting `security.enterprise_roots.enabled` is on (in `about:config`). If Firefox shows a warning for the dashboard, turn that setting on. Do not add an exception for the page.
 
 If a browser warns about the certificate of `https://localhost:<port>/`, do not continue: another program can be on the port. Run `Setup.ps1 -Check`.
 
-To undo it, run `pwsh -File .\Setup.ps1 -Uninstall`. It removes the binding, the reservation and the certificate from both stores, and the dashboard uses plain HTTP again. This needs administrator rights too. When setup cannot ask for them, it prints the command and says what is left. Setup removes only what it made: a binding with its own application id, a reservation for your account alone, and a certificate with the saved thumbprint and its own subject.
+To undo it, run `pwsh -File .\Setup.ps1 -Uninstall`. It removes the binding, the reservation and the certificate from both stores, and the dashboard uses plain HTTP again. This needs administrator rights too. When setup cannot ask for them, it prints the command and says what is left. Setup removes only what it made: a binding with its own application id, a reservation for your account alone, and certificates with its own subject (the saved one, the one bound to the port, and those that no port uses). It also looks when the config names no HTTPS, for a setup that was not finished; `Setup.ps1 -Check` reports such parts.
 
 The demo (`tools\Start-Demo.ps1`) always uses plain HTTP.
 

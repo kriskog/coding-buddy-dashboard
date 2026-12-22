@@ -59,7 +59,12 @@ namespace CcDash
                 else if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out var ps) && ps >= 1 && ps <= 65535) c.Port = ps;
                 else throw new ArgumentException("config: port must be a whole number from 1 to 65535");
             }
-            c.Https = r.TryGetProperty("https", out v) && v.ValueKind == JsonValueKind.True;
+            // Only true and false, as the scripts read it: "true" in quotes must not pass their HTTPS check and give plain HTTP here.
+            if (r.TryGetProperty("https", out v))
+            {
+                if (v.ValueKind != JsonValueKind.True && v.ValueKind != JsonValueKind.False) throw new ArgumentException("config: https must be true or false, without quotes");
+                c.Https = v.ValueKind == JsonValueKind.True;
+            }
             c.ClaudeDir = J.Str(r, "claudeDir") ?? "";
             c.DataDir = J.Str(r, "dataDir") ?? "";
             c.WwwDir = J.Str(r, "wwwDir") ?? "";

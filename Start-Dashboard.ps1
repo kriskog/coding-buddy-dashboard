@@ -31,6 +31,7 @@ if (Test-Path -LiteralPath $localPath) {
     $local = Get-Content -Raw -LiteralPath $localPath | ConvertFrom-Json -AsHashtable
     foreach ($k in $local.Keys) { if ($k -notlike '_*') { $cfg[$k] = $local[$k] } }
 }
+$savedPort = if ($cfg.port) { "$($cfg.port)" } else { '8787' }
 if ($Port) { $cfg.port = $Port }
 # ConvertFrom-Json turns ISO date strings into DateTime; keep the anchor as an exact UTC ISO string.
 if ($cfg.weeklyResetAnchorUtc -is [datetime]) {
@@ -51,16 +52,18 @@ if ($cfg.excludedSessionsPath) {
 
 # With HTTPS (Setup.ps1 -Https), the port must have the certificate that setup saved, and only this account may listen
 # there. Otherwise no start: the browser could not tell the dashboard from another program on the port.
-$repair = "pwsh -File `"$(Join-Path $root 'Setup.ps1')`" -Https"
-if ($cfg.https -eq $true) {
-    . (Join-Path $root 'tools\Https.ps1')
+. (Join-Path $root 'tools\Https.ps1')
+$cfg.https = Get-HttpsSetting $cfg   # true or false; any other value is refused, here and in the C# core
+if ($cfg.https) {
     $httpsPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
+    # The certificate belongs to the saved port: for another one, setup must move it.
+    $repair = "pwsh -File `"$(Join-Path $root 'Setup.ps1')`" -Https$(if ("$httpsPort" -ne $savedPort) { " -Port $httpsPort" })"
     $https = Get-HttpsState $httpsPort ([string]$cfg.httpsThumbprint)
-    $httpsText = Get-HttpsStateText $https.State $httpsPort $https.NotAfter
+    $httpsText = Get-HttpsStateText $https.State $httpsPort $https.NotAfter $https.Detail
     if ($https.State -eq 'expired') { Write-Warning "The HTTPS certificate is too old: $httpsText. The browser refuses it. To make a new one, run: $repair" }
+    elseif ($https.State -eq 'other-reservation') { throw "HTTPS is on in config.local.json, but $httpsText. The dashboard does not start. Choose another port (Setup.ps1 -Port <number>), or delete that reservation as administrator if you know what made it." }
     elseif ($https.State -notin 'ok', 'expiring') { throw "HTTPS is on in config.local.json, but $httpsText. The dashboard does not start. To repair it, run: $repair" }
 }
-else { $cfg.https = $false }   # only true turns it on
 
 New-Item -ItemType Directory -Force -Path $cfg.dataDir | Out-Null
 
