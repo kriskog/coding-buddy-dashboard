@@ -36,6 +36,7 @@ This changes nothing. `MISSING` lines must be fixed first; each one says how. `O
 | `-PlanReading` | Gets a new plan reading every hour | One scheduled task that starts a short Haiku session. It uses a little of the plan quota, and only when Claude Code was used in that hour. Needs `-StatusLine` for the 5-hour and weekly percentages |
 | `-ProtectFolder` | Lets only the user, SYSTEM and Administrators use this folder | Needed only when `-Check` says that other accounts can change the files. No admin rights, unless the folder was made as administrator: then the message has one command to run first. To undo it: `icacls <folder> /reset` |
 | `-Firewall` | Closes the dashboard's port to other computers | One Windows Firewall rule. Needs administrator rights: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run |
+| `-Https` | Serves the dashboard on `https://localhost:<port>/` only, so no other account on the computer can pose as it | For computers with more than one user; safe on every computer. It makes one certificate for the name `localhost` in the computer's certificate store and trusted roots, binds it to the port, and reserves the address for the user. Needs administrator rights once: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run; then run `Setup.ps1 -Https` again. Bookmarks to `http://` stop working, and the user signs in once with `tools\Open-Dashboard.ps1`. Firefox accepts the certificate only with its setting `security.enterprise_roots.enabled` on. The README section "HTTPS" has the details |
 
 For example, the first two:
 
@@ -43,7 +44,7 @@ For example, the first two:
 pwsh -File .\Setup.ps1 -StartAtLogon -StatusLine
 ```
 
-The dashboard uses port 8787. If that is taken, or the user wants another one, add `-Port <number>`. It is saved, so later runs keep it. To change the port later, run `Setup.ps1 -Port <number>` on its own.
+The dashboard uses port 8787. If that is taken, or the user wants another one, add `-Port <number>`. It is saved, so later runs keep it. To change the port later, run `Setup.ps1 -Port <number>` on its own. With HTTPS on, that needs administrator rights again.
 
 Without switches, `Setup.ps1` asks for the port and about each part. It asks about the folder only when other accounts can change it. The dashboard opens in the browser at the end (`-NoBrowser` turns that off).
 
@@ -80,4 +81,4 @@ Without the logon task there is nothing to restart: press Ctrl+C in the dashboar
 pwsh -File .\Setup.ps1 -Uninstall
 ```
 
-This stops the dashboard and removes the tasks and the status line entry. The README section "Uninstall" lists what is left.
+This stops the dashboard and removes the tasks and the status line entry. With HTTPS on, it also removes the certificate, its binding to the port and the reservation. That needs administrator rights: Windows asks for them, or setup prints the command and says what is left. The README section "Uninstall" lists what is left.

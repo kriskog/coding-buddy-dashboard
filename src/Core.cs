@@ -15,6 +15,8 @@ namespace CcDash
     public sealed class Config
     {
         public int Port = 8787;
+        /// <summary>Serve on https://localhost:port/ only (Setup.ps1 -Https made the certificate and bound it to the port).</summary>
+        public bool Https;
         public string ClaudeDir = "";
         public string DataDir = "";
         public string WwwDir = "";
@@ -54,6 +56,7 @@ namespace CcDash
                 else if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out var ps) && ps >= 1 && ps <= 65535) c.Port = ps;
                 else throw new ArgumentException("config: port must be a whole number from 1 to 65535");
             }
+            c.Https = r.TryGetProperty("https", out v) && v.ValueKind == JsonValueKind.True;
             c.ClaudeDir = J.Str(r, "claudeDir") ?? "";
             c.DataDir = J.Str(r, "dataDir") ?? "";
             c.WwwDir = J.Str(r, "wwwDir") ?? "";

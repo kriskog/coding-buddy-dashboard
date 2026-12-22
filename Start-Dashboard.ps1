@@ -4,7 +4,8 @@
     Starts the local Coding Buddy Dashboard.
 .DESCRIPTION
     Reads Claude Code transcripts from the local Claude directory, keeps a derived
-    store in ./data and serves the dashboard on http://localhost:<port>/.
+    store in ./data and serves the dashboard on http://localhost:<port>/, or on https://localhost:<port>/
+    after Setup.ps1 -Https.
     Nothing is sent off the machine: no telemetry, no CDN, no external fonts.
 .PARAMETER Port
     Overrides the port from config.json.
@@ -47,6 +48,19 @@ $cfg.planReadingDir = Join-Path $root '.plan-reading'
 if ($cfg.excludedSessionsPath) {
     $cfg.excludedSessionsPath = [IO.Path]::GetFullPath(($cfg.excludedSessionsPath -replace '^~(?=[\\/])', $HOME.Replace('$', '$$')), $root)
 }
+
+# With HTTPS (Setup.ps1 -Https), the port must have the certificate that setup saved, and only this account may listen
+# there. Otherwise no start: the browser could not tell the dashboard from another program on the port.
+$repair = "pwsh -File `"$(Join-Path $root 'Setup.ps1')`" -Https"
+if ($cfg.https -eq $true) {
+    . (Join-Path $root 'tools\Https.ps1')
+    $httpsPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
+    $https = Get-HttpsState $httpsPort ([string]$cfg.httpsThumbprint)
+    $httpsText = Get-HttpsStateText $https.State $httpsPort $https.NotAfter
+    if ($https.State -eq 'expired') { Write-Warning "The HTTPS certificate is too old: $httpsText. The browser refuses it. To make a new one, run: $repair" }
+    elseif ($https.State -notin 'ok', 'expiring') { throw "HTTPS is on in config.local.json, but $httpsText. The dashboard does not start. To repair it, run: $repair" }
+}
+else { $cfg.https = $false }   # only true turns it on
 
 New-Item -ItemType Directory -Force -Path $cfg.dataDir | Out-Null
 
@@ -93,7 +107,11 @@ Write-Host ("Store ready: {0:N0} steps, {1:N0} events, {2:N0} sessions ({3:N0} n
 
 $analytics = [CcDash.Analytics]::new($store)
 $server = [CcDash.Server]::new($store, $analytics)
-$server.Start()   # bind the port before the browser asks for it
+try { $server.Start() }   # bind the port before the browser asks for it
+catch {
+    if (-not $cfg.https) { throw }
+    throw "Windows did not let the dashboard listen on $($server.BaseUrl) ($($_.Exception.Message)). To repair it, run: $repair"
+}
 $listening = [Threading.Mutex]::new($false, (Get-InstanceMutexName $cfg.dataDir $config.Port))   # tells the open and setup scripts that the port is ours
 if (-not $NoBrowser -and $cfg.openBrowser -ne $false) {
     . (Join-Path $root 'tools\Browser.ps1')

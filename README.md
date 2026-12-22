@@ -20,7 +20,7 @@ It is an unofficial project. It is not made by, affiliated with or endorsed by A
 
 > **All dollar amounts are API list prices, not what you pay.** Every value in the dashboard (session value, window value, re-cache cost, report totals) is token count × the per-token API price in `pricing.json`. It shows what the same usage would cost if you paid for it per token through the Anthropic API. With a subscription you pay a fixed price. The values only tell you how heavy the usage is, and how much of the plan's usage windows it is likely to take.
 
-Everything stays on the machine. The dashboard reads the transcripts Claude Code already writes, keeps a small derived store in `./data`, and serves the UI on `http://localhost:8787` only. It has no telemetry, no CDN and no external fonts, and the dashboard itself never calls any API. PowerShell itself sends basic usage telemetry to Microsoft at start-up, unless you set the environment variable `POWERSHELL_TELEMETRY_OPTOUT` to `1` in Windows. One part of the dashboard uses the network, and it is optional: the plan reading task (setup step 5) runs Claude Code once an hour, which talks to Anthropic like any other session and uses a little of your plan quota.
+Everything stays on the machine. The dashboard reads the transcripts Claude Code already writes, keeps a small derived store in `./data`, and serves the UI on `http://localhost:8787` only (or on `https://localhost:8787`, see [HTTPS](#https)). It has no telemetry, no CDN and no external fonts, and the dashboard itself never calls any API. PowerShell itself sends basic usage telemetry to Microsoft at start-up, unless you set the environment variable `POWERSHELL_TELEMETRY_OPTOUT` to `1` in Windows. One part of the dashboard uses the network, and it is optional: the plan reading task (setup step 5) runs Claude Code once an hour, which talks to Anthropic like any other session and uses a little of your plan quota.
 
 ## Requirements
 
@@ -118,13 +118,15 @@ These steps do the same without `Setup.ps1`, and explain each part.
 
    `ratelimits.json` holds the latest reading: `capturedAt`, and `fiveHour` and `sevenDay`, each with `usedPct` (0 to 100) and `resetsAt`. All times are Unix ms. Claude reads only this file, never the access token. `ratelimits-history.jsonl` in the same folder has one line per earlier reading, so you can also compare the % before and after a task.
 
+9. Optional, for a computer with more than one user: serve the dashboard over HTTPS, with `pwsh -File .\Setup.ps1 -Https`. It needs administrator rights once. See [HTTPS](#https).
+
 After that, open the dashboard signed in. The scheduled task starts it without a browser, so use:
 
 ```powershell
 pwsh -File .\tools\Open-Dashboard.ps1
 ```
 
-It opens `http://localhost:8787/` with the token in the link, without printing the token. The page keeps the token, so after that a bookmark to `http://localhost:8787/` is enough in that browser. Run it again for each new browser or profile, and after a token rotation.
+It opens `http://localhost:8787/` with the token in the link, without printing the token. The page keeps the token, so after that a bookmark to `http://localhost:8787/` is enough in that browser. Run it again for each new browser or profile, and after a token rotation. With HTTPS on, the address is `https://localhost:8787/`.
 
 To pick the browser, add `-Browser edge`, `chrome`, `firefox`, `waterfox`, or the full path to a browser's `.exe` (for any other browser). To make a browser the default for this script and for `Start-Dashboard.ps1`, set `"browser"` in `config.local.json`, for example `"browser": "waterfox"`. Empty or `default` uses the system default browser.
 
@@ -175,6 +177,8 @@ Skip the steps for parts you did not set up.
    pwsh -File .\Setup.ps1 -Uninstall
    ```
 
+   With HTTPS on, this also removes the certificate, its binding to the port and the reservation (see [HTTPS](#https)). Windows asks for administrator rights for that.
+
 2. Remove the pace check lines from `~/.claude/CLAUDE.md`, and any `settings.json.bak-…` files in `~/.claude` that `Setup.ps1` made before version 1.0.2 (they hold everything that `settings.json` held, also keys in `env`; `Setup.ps1 -Check` lists them).
 3. Remove the firewall rule (see [Close the port to the network](#close-the-port-to-the-network)).
 4. In the browser, clear the site data for `localhost:8787` (access token, pins, incognito names, panel sizes).
@@ -185,7 +189,9 @@ Skip the steps for parts you did not set up.
 
 - **The page says "Not signed in".** Run `pwsh -File .\tools\Open-Dashboard.ps1` (add `-Browser <name>` for another browser). This happens in a new browser or browser profile, or after you clear site data.
 - **"Another dashboard already uses …"** An instance already runs for this data directory, usually the scheduled task. Stop it first with `pwsh -File .\tools\Register-StartupTask.ps1 -Stop`.
-- **The port is in use.** Run `pwsh -File .\Setup.ps1 -Port 8790` with a free port. It saves the port in `config.local.json` and restarts the dashboard if the logon task runs it. Then change the port in the firewall rule too, if you made one. The browser keeps pins, incognito names and panel sizes per port, so they start empty.
+- **The port is in use.** Run `pwsh -File .\Setup.ps1 -Port 8790` with a free port. It saves the port in `config.local.json` and restarts the dashboard if the logon task runs it. Then change the port in the firewall rule too, if you made one. The browser keeps pins, incognito names and panel sizes per port, so they start empty. With HTTPS on, Windows asks for administrator rights again: the certificate binding and the reservation move to the new port.
+- **"HTTPS is on in config.local.json, but …"** The dashboard does not start, because a part that `Setup.ps1 -Https` made is gone or was changed. Run `pwsh -File .\Setup.ps1 -Https` to repair it. `Setup.ps1 -Check` names the part.
+- **The browser warns about the certificate.** Do not continue to the page. Run `pwsh -File .\Setup.ps1 -Check`. For Firefox, see [HTTPS](#https).
 - **Nothing happens at logon.** Check `Get-ScheduledTaskInfo` for `LastTaskResult`. Run the script by hand to see the error.
 
 ### How the store is kept current
@@ -317,6 +323,7 @@ Calibrate again now and then. Usage outside Claude Code (for example claude.ai c
 | `tools/Register-StartupTask.ps1` | Registers or removes the logon task; `-Stop` and `-Restart` stop or restart the dashboard |
 | `tools/Open-Dashboard.ps1` | Opens the dashboard signed in, in the browser you pick |
 | `tools/Browser.ps1` | Browser lookup shared by the start and open scripts |
+| `tools/Https.ps1` | The optional HTTPS: the command that runs as administrator, and the check of its parts (used by `Setup.ps1` and `Start-Dashboard.ps1`) |
 | `tools/statusline.ps1` | Status line command that records the plan percentages |
 | `tools/Folder-Access.ps1` | Finds and removes the access of other accounts to this folder (used by `Setup.ps1`) |
 | `tools/Update-PlanReading.ps1` | Gets a plan reading from a short hidden CLI session |
@@ -332,9 +339,9 @@ The store keeps token counts, timestamps, model names, project paths, tool names
 |---|---|
 | Reads | Transcripts in `~/.claude/projects`, the live session files in `~/.claude/sessions`, and the Git repositories your sessions work in (read-only, for the diff panel). Your excluded sessions list, if you set one |
 | Writes | `data\` (or your `dataDir`). In the browser: local storage for `localhost:8787` |
-| Writes, only if you set it up | `.plan-reading\`, the transcripts of the plan reading sessions in `~/.claude/projects`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files |
+| Writes, only if you set it up | `.plan-reading\`, the transcripts of the plan reading sessions in `~/.claude/projects`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files. With `-Https`: one certificate in the computer's personal store and in its trusted roots, one certificate binding and one address reservation in Windows (http.sys) |
 
-It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port in the dashboard's own `config.local.json`.
+It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port, and the HTTPS setting with the certificate's thumbprint, in the dashboard's own `config.local.json`.
 
 ## Privacy checks
 
@@ -342,14 +349,45 @@ It does not read your Claude login. Only `Setup.ps1` changes your Claude Code se
 pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 ```
 
-- HTTP is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys, and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
-- `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>`; the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401. On a shared machine there is one gap: while the dashboard does not run, another user can listen on its port, and an open dashboard tab or a bookmark then gives that user the token. If that worries you, close the dashboard tabs before you stop it, or get a new token afterwards: stop the dashboard, delete `data\token`, start it, and run `tools\Open-Dashboard.ps1`. The token is in `data/token`.
+- HTTP (or HTTPS, see [HTTPS](#https)) is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys, and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
+- `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>`; the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401. With plain HTTP there is one gap on a shared machine: while the dashboard does not run, another user can listen on its port, and an open dashboard tab or a bookmark then gives that user the token. `Setup.ps1 -Https` closes the gap (see [HTTPS](#https)). Without it, close the dashboard tabs before you stop the dashboard, or get a new token afterwards: stop the dashboard, delete `data\token`, start it, and run `tools\Open-Dashboard.ps1`. The token is in `data/token`.
+- A request that names an `Origin` other than the dashboard's own address gets 403.
 - The API is read-only except `/api/plan-reset`, which records a limit reset (see Limit resets). It takes only `POST` with the token header; a form or a page on another port cannot send that header without a CORS preflight, which the server does not answer.
 - `data/` gets a private ACL (your user, SYSTEM and Administrators) at start-up, because the store holds the access token, project paths and file names. This replaces all permissions of the folder and of the files in it, also when you point `dataDir` to a folder of your own: use one that holds nothing else. If that fails, the dashboard does not start. A token that another account owned or could read is replaced, so you sign in again with `tools\Open-Dashboard.ps1`.
 - Only one dashboard can run per data directory (named mutex).
 - Every response has a CSP with `connect-src 'self'` and `default-src 'none'`, so the page cannot load or send anything off-host.
 - The server code opens no outbound sockets. The only child process it starts is local `git` (`rev-parse`, `diff`, `ls-files`, `config --get-regexp`), and none of those commands touch a remote. `Test-NoEgress.ps1 -Watch` checks this at runtime (it looks once a second, so it can miss a very short connection). For a repository whose Git config includes other files or names a network path, the dashboard runs no `git diff` at all.
 - The optional plan reading task (`tools/Update-PlanReading.ps1`) is separate from the server and does reach the network: it starts a hidden Claude Code session (Haiku) with a one-line prompt, which goes to Anthropic and uses a little plan quota. It skips the run when there was no Claude Code activity since the last one. It reads no credentials itself; Claude Code uses its own login. Leave the task unregistered (or run `Register-PlanReadingTask.ps1 -Unregister`) to keep the setup fully offline.
+
+### HTTPS
+
+A port on `localhost` has no owner. While the dashboard does not run, another Windows account on the same computer can listen on its port. A dashboard tab that is still open then sends that program the access token, and a page from that program can read the token in the browser's storage. With HTTPS, the browser can tell the dashboard from such a program. This is for computers with more than one user. It is safe on every computer, and it is optional.
+
+```powershell
+pwsh -File .\Setup.ps1 -Https
+```
+
+Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. The part that runs as administrator is a fixed text with three values in it (the port, your account's SID, and the old certificate's thumbprint). It runs no file from the dashboard folder. It does this:
+
+- It makes a certificate for the name `localhost` only, valid for five years, with the subject `CN=Coding Buddy Dashboard localhost`. The certificate is for servers only and cannot sign other certificates. Its private key is in the computer's personal certificate store (`Cert:\LocalMachine\My`), where only SYSTEM and Administrators can use it, and it cannot be exported.
+- It adds the certificate, without the key, to the computer's trusted roots (`Cert:\LocalMachine\Root`), so Windows and the browsers accept it. It proves the name `localhost` and no other name.
+- It binds the certificate to the dashboard's port in http.sys (`netsh http add sslcert`), and reserves `https://localhost:<port>/` for your account (`netsh http add urlacl`). So the dashboard can listen there without administrator rights, and other accounts cannot.
+
+What changes for you:
+
+- The dashboard serves `https://localhost:<port>/` only. Bookmarks to `http://` stop working.
+- The access token is replaced, because the old one is in the browser's storage for the `http://` address. Sign in once with `pwsh -File .\tools\Open-Dashboard.ps1`.
+- Before each start, the dashboard checks that the port has the certificate that setup saved (the thumbprint is in `config.local.json`), that Windows trusts it, and that the address is reserved for you alone. If not, it does not start, and names the command that repairs it.
+- `Setup.ps1 -Port <number>` asks for administrator rights again, and moves the binding and the reservation to the new port.
+- `Setup.ps1 -Check` tells you 30 days before the certificate expires. `Setup.ps1 -Https` then makes a new one and removes the old one.
+
+Browsers: Edge, Chrome and other Chromium browsers use the certificate store of Windows, so they accept the certificate. Firefox has its own store. It reads the Windows store only when its setting `security.enterprise_roots.enabled` is on (in `about:config`). If Firefox shows a warning for the dashboard, turn that setting on. Do not add an exception for the page.
+
+If a browser warns about the certificate of `https://localhost:<port>/`, do not continue: another program can be on the port. Run `Setup.ps1 -Check`.
+
+To undo it, run `pwsh -File .\Setup.ps1 -Uninstall`. It removes the binding, the reservation and the certificate from both stores, and the dashboard uses plain HTTP again. This needs administrator rights too. When setup cannot ask for them, it prints the command and says what is left. Setup removes only what it made: a binding with its own application id, a reservation for your account alone, and a certificate with the saved thumbprint and its own subject.
+
+The demo (`tools\Start-Demo.ps1`) always uses plain HTTP.
 
 ### Close the port to the network
 
