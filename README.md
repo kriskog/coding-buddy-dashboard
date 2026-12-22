@@ -419,6 +419,8 @@ pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 
 A port on `localhost` has no owner. While the dashboard does not run, another Windows account on the same computer can listen on its port. A dashboard tab that is still open then sends that program the access token, and a page from that program can read the token in the browser's storage. With HTTPS, the browser can tell the dashboard from such a program. This is for computers with more than one user. It is safe on every computer, and it is optional.
 
+What is tested: setup, the dashboard over HTTPS, a port change and uninstall, with administrator rights. What is not tested: an attempt by a second Windows account to listen on the address. The protection rests on documented Windows behaviour (the address reservation in http.sys), not on such a test. If you try it, please report what you find.
+
 ```powershell
 pwsh -File .\Setup.ps1 -Https
 ```
