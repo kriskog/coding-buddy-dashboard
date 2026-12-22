@@ -198,7 +198,7 @@ Skip the steps for parts you did not set up.
 
    With HTTPS on, this also removes the certificate, its binding to the port and the reservation (see [HTTPS](#https)). Windows asks for administrator rights for that.
 
-2. Remove the pace check lines from `~/.claude/CLAUDE.md`, and any `settings.json.bak-…` files in `~/.claude` that `Setup.ps1` made before version 1.0.2 (they hold everything that `settings.json` held, also keys in `env`; `Setup.ps1 -Check` lists them).
+2. Remove the pace check lines from `~/.claude/CLAUDE.md`, and any `settings.json.bak-…` files in `~/.claude` that `Setup.ps1` made before version 1.1.0 (they hold everything that `settings.json` held, also keys in `env`; `Setup.ps1 -Check` lists them).
 3. Remove the firewall rule (see [Close the port to the network](#close-the-port-to-the-network)).
 4. In the browser, clear the site data for `localhost:8787` (access token, pins, incognito names, panel sizes).
 5. Delete the dashboard folder. It holds the store (`data\`), so this also deletes the counts. If you set another `dataDir`, delete that folder too.

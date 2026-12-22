@@ -159,7 +159,7 @@ function Write-Settings($Node) {
     [void][IO.Directory]::CreateDirectory($claudeDir)
     Write-Json $settingsPath $Node
 }
-# Backups from versions before 1.0.2.
+# Backups from versions before 1.1.0.
 function Get-OldBackup { @(Get-ChildItem -LiteralPath $claudeDir -File -Filter 'settings.json.bak-*' -ErrorAction SilentlyContinue | Where-Object Name -Match '^settings\.json\.bak-\d{8}-\d{6}-\d{3}$') }
 function Get-OldBackupText {
     $n = (Get-OldBackup).Count
