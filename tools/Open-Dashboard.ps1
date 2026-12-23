@@ -1,8 +1,8 @@
-#Requires -Version 7.2
 <#
 .SYNOPSIS
     Opens the running dashboard in a browser, signed in with the access token.
 .DESCRIPTION
+    From Explorer, double-click Sign-In.cmd in this folder: it runs this script and keeps the window open on an error.
     Use it when the dashboard runs from the logon task (no browser opens then), after a token rotation,
     or for another browser. The token goes into the URL fragment, which never reaches a server; the page keeps it
     in local storage and removes it from the address bar. The script does not print the token.
@@ -18,6 +18,22 @@
 #>
 [CmdletBinding()]
 param([string]$Browser, [switch]$ResolveOnly)
+# "Run with PowerShell" in Explorer starts Windows PowerShell 5. So there is no #Requires line here: the script goes on in
+# PowerShell 7, and keeps the window open when that fails, or else the message is gone at once.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $pwsh = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pwsh) {
+        $pass = @(); if ($PSBoundParameters.ContainsKey('Browser')) { $pass += '-Browser', $Browser }; if ($ResolveOnly) { $pass += '-ResolveOnly' }
+        & $pwsh.Source -NoProfile -File $PSCommandPath @pass
+        $code = $LASTEXITCODE
+    }
+    else {
+        Write-Host 'This needs PowerShell 7, and the pwsh command was not found. Install it with: winget install Microsoft.PowerShell'
+        $code = 1
+    }
+    if ($code -ne 0) { try { [void](Read-Host 'Press Enter to close') } catch { Write-Verbose 'no console to wait on' } }
+    exit $code
+}
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'Browser.ps1')

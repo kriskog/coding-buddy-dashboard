@@ -4294,6 +4294,40 @@ Test-Case 'setup: task names are per user, an older task keeps its name, and a c
     $r = Invoke-Setup (New-AppCopy @{ port = (Get-FreePort) }) (New-TempDir) @('-Check')
     Assert-True ($r.text -match 'firewall rule') "the check names the firewall rule: $($r.text)"
 }
+Test-Case 'open: from Explorer the sign-in script goes on in PowerShell 7, and the launcher keeps the window on an error' {
+    # No dashboard runs for this copy, so nothing opens: -ResolveOnly ends well, and a plain run fails with a message.
+    $app = New-AppCopy; $tools = Join-Path $app 'tools'
+    function Invoke-Quiet([string]$Exe, [string[]]$List) {
+        $psi = [Diagnostics.ProcessStartInfo]::new($Exe); $psi.WorkingDirectory = $app
+        foreach ($x in $List) { $psi.ArgumentList.Add($x) }
+        $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close()
+        $err = $p.StandardError.ReadToEndAsync(); $out = $p.StandardOutput.ReadToEnd()
+        if (-not $p.WaitForExit(60000)) { $p.Kill($true); throw "$Exe did not end" }
+        @{ code = $p.ExitCode; text = ($out + $err.Result) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' ' }
+    }
+    $want = (& pwsh -NoProfile -File (Join-Path $tools 'Open-Dashboard.ps1') -ResolveOnly | Out-String).Trim()
+    Assert-True ($want.Length -gt 0) 'the control: PowerShell 7 names a browser'
+    # The launcher that a double-click runs.
+    $cmd = Join-Path $tools 'Sign-In.cmd'
+    Assert-True ([IO.File]::ReadAllText($cmd) -notmatch '(?<!\r)\n') 'the launcher has CRLF line ends'
+    $r = Invoke-Quiet 'cmd.exe' @('/d', '/c', $cmd, '-ResolveOnly')
+    Assert-Equal $r.code 0 "launcher: $($r.text)"; Assert-Equal $r.text.Trim() $want 'the launcher passes its arguments on'
+    $r = Invoke-Quiet 'cmd.exe' @('/d', '/c', $cmd)
+    Assert-Equal $r.code 1 "the launcher keeps the exit code: $($r.text)"
+    Assert-True ($r.text -like '*No access token*' -and $r.text -like '*Press any key*') "the message shows, and it waits: $($r.text)"
+    # "Run with PowerShell" in Explorer: Windows PowerShell 5.
+    $ps5 = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $ps5)) { Skip-Test 'Windows PowerShell 5 not found' }
+    $script = Join-Path $tools 'Open-Dashboard.ps1'
+    $r = Invoke-Quiet $ps5 @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script, '-ResolveOnly')
+    Assert-Equal $r.code 0 "Windows PowerShell 5: $($r.text)"; Assert-Equal $r.text.Trim() $want 'it went on in PowerShell 7, with its arguments'
+    $r = Invoke-Quiet $ps5 @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script)
+    Assert-Equal $r.code 1 "the exit code comes back: $($r.text)"
+    Assert-True ($r.text -like '*No access token*') "the message shows: $($r.text)"
+    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'tools\Open-Dashboard.ps1')) -match "(?s)if \(\`$code -ne 0\) \{ try \{ \[void\]\(Read-Host 'Press Enter to close'\) \}") 'and the window stays open'
+}
 Test-Case 'open: the sign-in link is not opened when no dashboard runs' {
     $app = New-AppCopy; $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data)
     [IO.File]::WriteAllText((Join-Path $data 'token'), 'made-up', $Utf8)
