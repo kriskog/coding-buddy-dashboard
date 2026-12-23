@@ -245,6 +245,7 @@
     return shortPath(key && isIn(p.toLowerCase(), key) ? p.slice(0, key.length) : key);
   }
   function anyProjectHidden() { return hidingEntries().length > 0; }
+  function anyIncognito() { return Object.keys(privacy).some(function (k) { return privacy[k] && privacy[k].on; }); }
   /** True for a session or project row of a hidden project, also when the session is in its folder now (cwdKey). A row with no
       project counts as hidden while any project is. */
   function rowHidden(x) { return x.projectKey ? projectHidden(x.projectKey) || projectHidden(x.cwdKey) : anyProjectHidden(); }
@@ -349,8 +350,8 @@
     } else if (path === '/api/report') {
       d.projectsAll = (d.projectsAll || []).filter(projOk);
       d.projectsFilter = (d.projectsFilter || []).filter(function (k) { return !projectHidden(k); });
-      // The server counts tools over all sessions, and a tool can be named after a project (an MCP tool): leave the table out.
-      if (anyProjectHidden()) {
+      // The server counts tools over all sessions, the incognito ones too, and a tool can be named after a project (an MCP tool): leave the table out.
+      if (anyIncognito()) {
         d.toolsAll = []; d.toolsHidden = true;
         (d.periods || []).forEach(function (p) { p.tools = []; });
       }
@@ -2449,7 +2450,7 @@
   }
 
   function toolsTable(d, periods, hasSplit) {
-    if (d.toolsHidden) return h('p', { class: 'muted', text: 'Left out while a project is hidden: tool names can name it.' });
+    if (d.toolsHidden) return h('p', { class: 'muted', text: 'Left out while a session is incognito: the counts include its tools, and a tool name can name its project.' });
     var list = d.toolsAll || [];
     // Share of all tool calls in the range (periods count every call, toolsAll only the top 40).
     var total = periods.reduce(function (a, p) { return a + num(p.toolCalls); }, 0);

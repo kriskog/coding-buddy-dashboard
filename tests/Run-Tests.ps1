@@ -2851,7 +2851,12 @@ var own = answers({ on: true, hideProject: false, projectKey: on.projectKey }, 1
 assert.strictEqual(sids(own['/api/report?from=1'].sessionsAll), 'HA,HB,HC,OK');
 assert.strictEqual(sids(own['/api/feed'].items), 'HB,HC,OK');
 
-assert.ok(JSON.stringify(toolsTable(own['/api/report?from=1'], [], false)).indexOf('hushed_look') > 0, 'the tools show when no project is hidden');
+// The tools of an incognito session are in the counts too, so the table is out also when no project is hidden.
+var ownReport = own['/api/report?from=1'];
+assert.ok(ownReport.toolsHidden && !ownReport.toolsAll.length && ownReport.periods.every(function (p) { return !p.tools.length; }));
+assert.ok(/^Left out/.test(toolsTable(ownReport, ownReport.periods, true).props.text));
+var off = answers({ on: false }, 1)['/api/report?from=1'];
+assert.ok(JSON.stringify(toolsTable(off, [], false)).indexOf('hushed_look') > 0, 'the tools show when no session is incognito');
 
 // An entry of an earlier version covers only the folder itself. Its files are in the folders below too.
 var old = { on: true, hideProject: true, projectKey: on.projectKey }, before = answers(old, 2);
@@ -4097,8 +4102,29 @@ Test-Case 'setup: when HTTPS is refused after the questions, the other answers s
     Assert-True ((Get-Content -Raw (Join-Path $dir 'settings.json') | ConvertFrom-Json).statusLine.command -like '*statusline.ps1*') 'status line'
     $c = Get-Content -Raw (Join-Path $app 'config.local.json') | ConvertFrom-Json
     Assert-Equal $c.port $port 'the port is saved'; Assert-True ($c.PSObject.Properties.Name -notcontains 'https') 'no HTTPS'
-    # The switch still stops at once.
-    $r = Invoke-Setup $app $dir @('-Https', '-PlanReading'); Assert-Equal $r.code 1 $r.text; Assert-True ($r.text -notlike '*went on*') $r.text
+    # The switch still stops at once, on the folder too: without the file, no dashboard counts as running.
+    $done = Join-Path $app 'done.txt'; Remove-Item -LiteralPath $done
+    $r = Invoke-Setup $app $dir @('-Https', '-PlanReading'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*-Https was not started*Other accounts on this computer can change the files*' -and $r.text -notlike '*went on*') $r.text
+    Assert-True (-not (Test-Path -LiteralPath $done)) 'no other step was done'
+    # The logon task is there, and the dashboard was started by hand: only HTTPS needs a restart, so only HTTPS is left out.
+    $port = Get-FreePort; $dir = New-TempDir; $app = New-AppCopy @{ port = $port }; $done = Join-Path $app 'done.txt'
+    [IO.File]::WriteAllText($done, '')
+    $action = "-File `"$(Join-Path $app 'Start-Dashboard.ps1')`""
+    [IO.File]::AppendAllText((Join-Path $app 'tools\Instance.ps1'), "`nfunction Get-ScheduledTask([string]`$TaskName) { if (`$TaskName -eq 'ccdash-test-none') { @{ Actions = @(@{ Arguments = '$action' }) } } }`n")
+    $yes['Port for'] = "$port"
+    $r = Invoke-SetupQuestions $app $dir $yes
+    Assert-Equal $r.code 1 "exit code: $($r.text)"
+    Assert-True ($r.text -like '*starts at every logon already*started by hand*HTTPS was not set up*went on with your other answers*' -and $r.text -notlike '*asked for rights*') $r.text
+    Assert-Equal $r.done 'plan;' 'the plan reading task, and no second start'
+    Assert-True ((Get-Content -Raw (Join-Path $dir 'settings.json') | ConvertFrom-Json).statusLine.command -like '*statusline.ps1*') 'status line'
+    Assert-True ((Get-Content -Raw (Join-Path $app 'config.local.json') | ConvertFrom-Json).PSObject.Properties.Name -notcontains 'https') 'no HTTPS'
+    # With a switch, it stops at once.
+    foreach ($switch in '-Https', '-StartAtLogon') {
+        $r = Invoke-Setup $app $dir @($switch, '-PlanReading'); Assert-Equal $r.code 1 "$switch $($r.text)"
+        Assert-True ($r.text -like '*started by hand*' -and $r.text -notlike '*went on*') "$switch $($r.text)"
+        Assert-Equal ([IO.File]::ReadAllText($done)) 'plan;' "$switch does no other step"
+    }
 }
 Test-Case 'setup: a declined administrator prompt after the questions leaves only HTTPS out, and keeps the port of a dashboard with HTTPS' {
     if (Test-Elevated) { Skip-Test 'this process has administrator rights: setup would not ask for them' }
@@ -4405,15 +4431,17 @@ Test-Case 'https: a certificate that any port still uses is not removed' {
     # The function of the elevated text itself, with stand-ins for the certificate stores.
     $ast = [Management.Automation.Language.Parser]::ParseInput($script:HttpsElevatedBody, [ref]$null, [ref]$null)
     $def = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-DashCert' }, $true).Extent.Text
-    $code = "param(`$text, `$subject)`n" + $script:HttpsShared + "`n" + $def + @'
+    $code = "param(`$text, `$subject, `$exit = 0)`n" + $script:HttpsShared + "`n" + $def + @'
 
-function Show-DashHttp { $text }
+function Show-DashHttp { $global:LASTEXITCODE = $exit; $text }
 function Get-Item([string]$LiteralPath) { [pscustomobject]@{ Subject = $subject } }
 function Remove-Item([string]$LiteralPath, [switch]$DeleteKey) { "$LiteralPath key=$DeleteKey" }
 '@
     $gone = @(& ([scriptblock]::Create($code + "`nRemove-DashCert @('$ours', '$theirs') ''")) $text $script:HttpsSubject)
     Assert-SetEqual $gone @("Cert:\LocalMachine\My\$ours key=True", "Cert:\LocalMachine\Root\$ours key=False") 'only our own old certificate goes'
     Assert-Equal @(& ([scriptblock]::Create($code + "`nRemove-DashCert @('$ours') '$ours'")) $text $script:HttpsSubject).Count 0 'the new certificate is kept'
+    # The list was not read: its text names no certificate, and every one of them can still be bound.
+    Assert-Equal @(& ([scriptblock]::Create($code + "`nRemove-DashCert @('$ours', '$theirs') ''")) "The parameter is incorrect.`n" $script:HttpsSubject 1).Count 0 'nothing goes when netsh failed'
 }
 Test-Case 'https: the binding, the reservation and the state are read from stand-in inputs' {
     . (Join-Path $RepoRoot 'tools\Https.ps1')
