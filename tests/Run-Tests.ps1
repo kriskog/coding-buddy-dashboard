@@ -3071,6 +3071,55 @@ Test-Case 'redact: comparisons and lambdas are not assignments' {
     ) @("if ($tok === expected) {", "if ($tok == expected) {", "if ($tok !== expected) {", "if ($pw != other) {", "list.map($tok => $tok.Length)", "$tok => { use(it); }",
         'if (count == 3)', '$h = @{ Name = ''x''; Count = 3 }', "'name' => 'ann'")
 }
+Test-Case 'redact: a value that ends in "=" before a closing quote does not start a second value' {
+    $v = 'Zq9' * 3; $w = 'Xw7' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $ak = 'Account' + 'Key'; $m = '[redacted]'
+    Assert-Masked @(
+        @("conn = `"Server=localhost;$ak=$v==`"`n$pw = `"$w`"", "conn = `"Server=localhost;$ak=$m`"`n$pw = $m"),
+        @("connect(`"Server=localhost;$ak=$v==`", $pw=`"$w`")", "connect(`"Server=localhost;$ak=$m`", $pw=$m)"),
+        @("connect('Server=localhost;$ak=$v=', $pw='$w')", "connect('Server=localhost;$ak=$m', $pw=$m)"),
+        @("`"${tok}: $v=`", $pw=`"$w`"", "`"${tok}: $m`", $pw=$m"),
+        @("${pw}: str=`"$v`nnext `"line`"", "${pw}: $m$m`nnext `"line`"")
+    ) @("title = `"a=b==`"`nname = `"ann`"", 'name: str="ann"')
+}
+Test-Case 'redact: a value that starts with "=" and a literal after a comparison are masked' {
+    $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $m = '[redacted]'
+    Assert-Masked @(
+        @("$tok==$v", "$tok==$m"),
+        @("$pw===$v end", "$pw===$m end"),
+        @("$tok=='$v'", "$tok==$m"),
+        @("[ `"`$API_$($tok.ToUpper())`" == $v ]", "[ `"`$API_$($tok.ToUpper())`" == $m ]"),
+        @("if [[ `$$pw == $('abcde' * 4) ]]; then", "if [[ `$$pw == $m ]]; then"),
+        @("$tok => $v,", "$tok => $m,"),
+        @("$tok=>$v", "$tok=>$m"),
+        @("$tok == $('ab1' * 300) end", "$tok == $m end")
+    ) @("$tok == other.$tok", "if ($tok == getValue(1)) {", "if ($tok == null) {", "[ `"`$$pw`" == `$expected1 ]", "$tok => $tok.Length", "$tok => https://example.com/docs/page1",
+        'count==3', 'if (a==b) {')
+}
+Test-Case 'redact: a secret flag inside a quoted command is masked' {
+    $v = 'Zq9' * 3; $pw = 'pass' + 'word'; $m = '[redacted]'
+    Assert-Masked @(
+        @("bash -c `"tool --db_$pw $v run`"", "bash -c `"tool --db_$pw $m run`""),
+        @("sh -c 'tool --db_$pw $v run'", "sh -c 'tool --db_$pw $m run'"),
+        @("pwsh -Command `"Set-It -Db$($pw.Replace('p', 'P')) $v -Force`"", "pwsh -Command `"Set-It -Db$($pw.Replace('p', 'P')) $m -Force`""),
+        @("pwsh -Command 'Set-It -Db$($pw.Replace('p', 'P')) `"$v x`" -Force'", "pwsh -Command 'Set-It -Db$($pw.Replace('p', 'P')) $m -Force'")
+    ) @('bash -c "tool --max_tokens 5 run"', "sh -c 'tool --out_file a.txt'", 'git commit -m "a - b"')
+}
+Test-Case 'redact: the quoted argument of a call after a secret key is masked' {
+    $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $m = '[redacted]'
+    Assert-Masked @(
+        @("$pw = Wrap(`"$v`")", "$pw = $m$m)"),
+        @("${tok}: wrap.text('$v x'),", "${tok}: $m$m),")
+    ) @('name = Wrap("ann")')
+}
+Test-Case 'redact: long lines of typed values, comparisons and flags stay fast' {
+    $tok = 'tok' + 'en'; $pw = 'pass' + 'word'
+    foreach ($part in "${pw}: str=`"", "${pw}: str='a' ", "$tok=>", "$tok == a1", "$tok==", "$pw = f(`"", ' -a "', ' --a_b "c" ') {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        [void][CcDash.Analytics]::Redact($part * 20000)
+        $sw.Stop()
+        Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$part took $($sw.ElapsedMilliseconds) ms"
+    }
+}
 Test-Case 'redact: a passphrase of several words and an open quote are masked to the end of the line' {
     $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $phrase = 'pass' + 'phrase'; $words = 'correct', 'horse', 'battery' -join ' '
     Assert-Masked @(
