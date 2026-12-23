@@ -296,8 +296,8 @@ namespace CcDash
                 object result;
                 switch (path)
                 {
-                    case "/api/live": result = _an.Live((q["pins"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)); break;
-                    case "/api/feed": result = _an.Feed(); break;
+                    case "/api/live": result = _an.Live((q["pins"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), q["v"]); break;
+                    case "/api/feed": result = _an.Feed(version: q["v"]); break;
                     case "/api/session":
                         result = _an.Session(q["sid"]);
                         if (result == null) { Send(ctx, 404, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"unknown session\"}")); return; }

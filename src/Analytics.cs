@@ -645,15 +645,77 @@ namespace CcDash
             };
         }
 
+        // ---------- versions of /api/live and /api/feed ----------
+        // An answer has a version: a hash of all its inputs, and the time it was made. The page sends the version back, and
+        // while the inputs are the same the answer is only "unchanged". Some values also move with the clock (rates, windows,
+        // the state of a cache), so that holds for a short time only.
+
+        /// <summary>How long an answer stands for the ones after it when no input changed, in ms.</summary>
+        public const int UnchangedMs = 10_000;
+        /// <summary>In every version, so none from before a restart counts: the config and the prices are read at the start.</summary>
+        readonly string _run = Guid.NewGuid().ToString("N");
+
+        /// <summary>True when a version has these inputs and its answer is younger than UnchangedMs. tick: Environment.TickCount64, which only goes forward.</summary>
+        public static bool SameAnswer(string version, string inputs, long tick)
+        {
+            if (string.IsNullOrEmpty(version) || !version.StartsWith(inputs + "-", StringComparison.Ordinal)) return false;
+            return long.TryParse(version.AsSpan(inputs.Length + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var at) && tick >= at && tick - at < UnchangedMs;
+        }
+
+        static string VersionOf(string inputs, long tick) => inputs + "-" + tick.ToString(CultureInfo.InvariantCulture);
+
+        /// <summary>Hash of a list of inputs. Each goes in with its length, so two lists never look the same.</summary>
+        static string HashInputs(IEnumerable<object> inputs)
+        {
+            var sb = new StringBuilder();
+            foreach (var x in inputs)
+            {
+                var s = x == null ? null : Convert.ToString(x, CultureInfo.InvariantCulture);
+                sb.Append(s == null ? "-" : s.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(s).Append('|');
+            }
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).Substring(0, 32);
+        }
+
+        /// <summary>Everything the live view is made from, except the clock and the Git branch of a folder (GitInfo keeps that
+        /// for 60 s anyway). What was read counts, not the state of the file: a file that cannot be read now then shows as
+        /// changed when the read works again.</summary>
+        string LiveInputs(List<LiveSession> live, object planJob, List<string> pins)
+        {
+            var x = new List<object> { _run, S.Changes, LocalMidnight(), pins.Count };
+            x.AddRange(pins);
+            x.Add(live.Count);
+            foreach (var l in live)
+                x.AddRange(new object[] { l.Pid, l.Sid, l.Name, l.Cwd, l.Status, l.Kind, l.Entry, l.StartedAt, l.UpdatedAt, l.StatusUpdatedAt });
+            var excluded = S.ExcludedSids();
+            x.Add(excluded.Count); x.AddRange(excluded);
+            // These two are kept until the file has another time.
+            x.Add(ReadPlanLimits() == null ? null : _planMtime.Ticks);
+            x.Add(ReadModelLimits() == null ? null : _modelsMtime.Ticks);
+            var resets = PlanResets();
+            x.Add(resets.Count); x.AddRange(resets.Cast<object>());
+            var m = Memory();
+            x.AddRange(new object[] { m.WeekAnchor, m.FiveBudgetUsd, m.WeekBudgetUsd });
+            x.Add(J.ToJson(planJob));
+            return HashInputs(x);
+        }
+
         // ---------- /api/live ----------
 
         public object Live() => Live(null);
 
-        /// <summary>Live view data. pins: session ids the page keeps listed however long ago they ended.</summary>
-        public object Live(IEnumerable<string> pins)
+        /// <summary>Live view data. pins: session ids the page keeps listed however long ago they ended. version: the one of the
+        /// answer that the page shows (see SameAnswer).</summary>
+        public object Live(IEnumerable<string> pins, string version = null) => Live(pins, version, Environment.TickCount64);
+
+        public object Live(IEnumerable<string> pins, string version, long tick)
         {
-            long now = Now(), midnight = LocalMidnight();
+            var pinList = (pins ?? Enumerable.Empty<string>()).ToList();
+            // Read once: the version and the answer must be about the same state.
             var live = ReadLiveSessions();
+            var planJob = PlanJob();
+            var inputs = LiveInputs(live, planJob, pinList);
+            if (SameAnswer(version, inputs, tick)) return new { unchanged = true, version, now = Now() };
+            long now = Now(), midnight = LocalMidnight();
             var liveBySid = live.GroupBy(l => l.Sid).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.UpdatedAt).First());
 
             // Per-session aggregates over all time plus recent rates.
@@ -745,7 +807,7 @@ namespace CcDash
             }
             // Pins by the session that shows them. A pinned chat that went on in a newer transcript shows there.
             var pinsBySid = new Dictionary<string, List<string>>();
-            foreach (var pin in (pins ?? Enumerable.Empty<string>()).Distinct())
+            foreach (var pin in pinList.Distinct())
             {
                 if (string.IsNullOrEmpty(pin)) continue;
                 var target = NewestOf(pin);
@@ -873,7 +935,7 @@ namespace CcDash
 
             return new
             {
-                now, serverStart = ServerStart,
+                now, version = VersionOf(inputs, tick), serverStart = ServerStart,
                 windows = new
                 {
                     fiveHour = WindowSummary(plan?.Five, FiveHourMs, five.start, five.end, five.end > 0, mem.FiveBudgetUsd, C.FiveHourBudgetUsd, now, fiveHour: true),
@@ -885,7 +947,7 @@ namespace CcDash
                     // Recorded limit resets of the last 7 days, so the page can offer to remove one.
                     planResets = PlanResets().Where(t => t > now - WeekMs).ToList()
                 },
-                planJob = PlanJob(),
+                planJob,
                 counts = new
                 {
                     working = groups.TryGetValue("working", out var w) ? w : 0,
@@ -1352,7 +1414,29 @@ namespace CcDash
 
         public const int FeedWindowMinutes = 120;
 
-        public object Feed(int max = 80)
+        /// <summary>One line of the feed, masked and cut. PathKey: see hasPath in Feed.</summary>
+        sealed class FeedItem { public long Ts; public string Kind, Tool, Text, PathKey; public bool HasPath; }
+
+        /// <summary>The feed items of one transcript, kept until the file changes. Only masked text is in it.</summary>
+        sealed class FeedPart
+        {
+            /// <summary>Key: the file and what else the items depend on. Stamp: new for each read. Since: older lines were left out.</summary>
+            public string Key, Stamp;
+            public long Since, ReadTick;
+            /// <summary>A text could not be checked for secrets, maybe only because the computer was busy: read again after a while.</summary>
+            public bool Unchecked;
+            public readonly List<FeedItem> Items = new List<FeedItem>();
+        }
+
+        /// <summary>By session id. Holds the sessions of the last feed only.</summary>
+        Dictionary<string, FeedPart> _feedParts = new Dictionary<string, FeedPart>();
+        /// <summary>Transcripts read for the feed, for the tests.</summary>
+        public int FeedReads { get; private set; }
+
+        /// <summary>The latest activity. version: the one of the answer that the page shows (see SameAnswer).</summary>
+        public object Feed(int max = 80, string version = null) => Feed(max, version, Environment.TickCount64);
+
+        public object Feed(int max, string version, long tick)
         {
             long now = Now();
             long since = now - FeedWindowMinutes * 60_000L;
@@ -1360,66 +1444,109 @@ namespace CcDash
             var sids = new HashSet<string>(live.Keys);
             foreach (var m in S.Sessions.Values) if (m.Last >= now - 30 * 60_000 && m.File != null) sids.Add(m.Sid);
 
-            var items = new List<(long ts, object item)>();
+            var parts = new Dictionary<string, FeedPart>();
+            var items = new List<(FeedItem item, string sid, string root, string projectKey, string cwdKey, string name)>();
+            var inputs = new List<object> { _run, max };
             foreach (var sid in sids)
             {
-                if (!S.Sessions.TryGetValue(sid, out var m) || m.File == null || !File.Exists(m.File)) continue;
+                if (!S.Sessions.TryGetValue(sid, out var m) || m.File == null) continue;
+                var part = ReadFeedPart(sid, m, since, tick);
+                if (part == null) continue;
+                parts[sid] = part;
                 var root = S.RootOf(sid);
                 // So the page can leave out a hidden project: the session's project, and the folder it is in now.
                 string projectKey = Store.ProjectKey(S.ProjCwd(sid, m.Cwd)), cwdKey = Store.ProjectKey(m.Cwd);
                 var name = live.TryGetValue(sid, out var l) && !string.IsNullOrEmpty(l.Name) ? l.Name : (m.Name ?? Store.ProjectName(m.Cwd));
-                // A transcript deleted or locked (cleanup, AV, backup) between the check and the read skips only this session.
-                List<string> tail;
-                try { tail = TailLines(m.File, 512 * 1024).ToList(); }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { continue; }
-                foreach (var line in tail)
+                inputs.AddRange(new object[] { sid, root, projectKey, cwdKey, name, part.Stamp });
+                foreach (var x in part.Items) if (x.Ts >= since) items.Add((x, sid, root, projectKey, cwdKey, name));
+            }
+            _feedParts = parts;
+            // Items leave the window at the old end only, so their number says which ones are left.
+            inputs.Add(items.Count);
+            var hash = HashInputs(inputs);
+            if (SameAnswer(version, hash, tick)) return new { unchanged = true, version, now };
+            return new
+            {
+                now, version = VersionOf(hash, tick), windowMinutes = FeedWindowMinutes,
+                items = items.OrderBy(x => x.item.Ts).Skip(Math.Max(0, items.Count - max))
+                    .Select(x => FeedRow(x.item, x.sid, x.root, x.projectKey, x.cwdKey, x.name)).ToList()
+            };
+        }
+
+        static object FeedRow(FeedItem x, string sid, string root, string projectKey, string cwdKey, string session) => x.Kind == "tool"
+            ? new { ts = x.Ts, sid, root, projectKey, cwdKey, session, kind = x.Kind, tool = x.Tool, hasPath = x.HasPath, pathKey = x.PathKey, text = x.Text }
+            : new { ts = x.Ts, sid, root, projectKey, cwdKey, session, kind = x.Kind, text = x.Text };
+
+        /// <summary>The items at the end of a transcript, from memory while the file is the same. Null when it is gone or cannot be read now.</summary>
+        FeedPart ReadFeedPart(string sid, SessMeta m, long since, long tick)
+        {
+            try
+            {
+                var fi = new FileInfo(m.File);
+                if (!fi.Exists) return null;
+                // Before the read: lines that come during it give the file another length, and it is read again.
+                var key = HashInputs(new object[] { m.File, fi.Length, fi.LastWriteTimeUtc.Ticks, m.Cwd, C.FeedShowText });
+                if (_feedParts.TryGetValue(sid, out var old) && old.Key == key && old.Since <= since && !(old.Unchecked && tick - old.ReadTick >= UnchangedMs)) return old;
+                var part = new FeedPart { Key = key, Stamp = Guid.NewGuid().ToString("N"), Since = since, ReadTick = tick };
+                FeedReads++;
+                foreach (var line in TailLines(m.File, 512 * 1024)) AddFeedItems(part, line, m.Cwd);
+                return part;
+            }
+            // A transcript deleted or locked (cleanup, AV, backup) between the check and the read skips only this session.
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return null; }
+        }
+
+        void AddFeedItems(FeedPart part, string line, string sessionCwd)
+        {
+            if (!(line.Contains("\"type\":\"assistant\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary"))) return;
+            string Shown(string text, int length)
+            {
+                if (!C.FeedShowText) return null;
+                var s = Redact(text);
+                if (s == UncheckedText) part.Unchecked = true;
+                return Trunc(s, length);
+            }
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var r = doc.RootElement;
+                if (J.Bool(r, "isSidechain")) return;
+                long ts = J.ParseTs(J.Str(r, "timestamp"));
+                if (ts < part.Since) return;
+                var type = J.Str(r, "type");
+                if (type == "user" && J.Obj(r, "message", out var um) && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary"))
                 {
-                    if (!(line.Contains("\"type\":\"assistant\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary"))) continue;
-                    try
+                    var t = Store.PromptText(um);
+                    if (t != null) part.Items.Add(new FeedItem { Ts = ts, Kind = "prompt", Text = Shown(t, 400) });
+                }
+                else if (type == "assistant" && J.Obj(r, "message", out var am) && J.Arr(am, "content", out var content))
+                {
+                    foreach (var b in content.EnumerateArray())
                     {
-                        using var doc = JsonDocument.Parse(line);
-                        var r = doc.RootElement;
-                        if (J.Bool(r, "isSidechain")) continue;
-                        long ts = J.ParseTs(J.Str(r, "timestamp"));
-                        if (ts < since) continue;
-                        var type = J.Str(r, "type");
-                        if (type == "user" && J.Obj(r, "message", out var um) && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary"))
+                        var bt = J.Str(b, "type");
+                        if (bt == "text")
                         {
-                            var t = Store.PromptText(um);
-                            if (t != null) items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "prompt", text = C.FeedShowText ? Trunc(Redact(t), 400) : null }));
+                            var txt = J.Str(b, "text");
+                            if (!string.IsNullOrWhiteSpace(txt)) part.Items.Add(new FeedItem { Ts = ts, Kind = "text", Text = Shown(txt, 400) });
                         }
-                        else if (type == "assistant" && J.Obj(r, "message", out var am) && J.Arr(am, "content", out var content))
+                        else if (bt == "tool_use")
                         {
-                            foreach (var b in content.EnumerateArray())
-                            {
-                                var bt = J.Str(b, "type");
-                                if (bt == "text")
-                                {
-                                    var txt = J.Str(b, "text");
-                                    if (!string.IsNullOrWhiteSpace(txt))
-                                        items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "text", text = C.FeedShowText ? Trunc(Redact(txt), 400) : null }));
-                                }
-                                else if (bt == "tool_use")
-                                {
-                                    var tool = Store.ShortTool(J.Str(b, "name"));
-                                    string detail = null, path = null;
-                                    if (b.TryGetProperty("input", out var inp)) { detail = ToolDetail(inp); path = C.FeedShowText ? ToolPath(inp) : null; }
-                                    // The file or folder the tool worked on can be in another project than the session. It is named as a
-                                    // project key, so it goes in as the folder of something in it.
-                                    var pathKey = path == null ? null : FolderKey(path + "\\_", J.Str(r, "cwd") ?? m.Cwd);
-                                    items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "tool", tool, hasPath = path != null, pathKey, text = C.FeedShowText ? Trunc(Redact(detail), 160) : null }));
-                                }
-                            }
-                        }
-                        else if (type == "system" && J.Str(r, "subtype") == "compact_boundary")
-                        {
-                            items.Add((ts, new { ts, sid, root, projectKey, cwdKey, session = name, kind = "compact", text = "Context compacted" }));
+                            var tool = Store.ShortTool(J.Str(b, "name"));
+                            string detail = null, path = null;
+                            if (b.TryGetProperty("input", out var inp)) { detail = ToolDetail(inp); path = C.FeedShowText ? ToolPath(inp) : null; }
+                            // The file or folder the tool worked on can be in another project than the session. It is named as a
+                            // project key, so it goes in as the folder of something in it.
+                            var pathKey = path == null ? null : FolderKey(path + "\\_", J.Str(r, "cwd") ?? sessionCwd);
+                            part.Items.Add(new FeedItem { Ts = ts, Kind = "tool", Tool = tool, HasPath = path != null, PathKey = pathKey, Text = Shown(detail, 160) });
                         }
                     }
-                    catch (JsonException) { }
+                }
+                else if (type == "system" && J.Str(r, "subtype") == "compact_boundary")
+                {
+                    part.Items.Add(new FeedItem { Ts = ts, Kind = "compact", Text = "Context compacted" });
                 }
             }
-            return new { now, windowMinutes = FeedWindowMinutes, items = items.OrderBy(x => x.ts).Skip(Math.Max(0, items.Count - max)).Select(x => x.item).ToList() };
+            catch (JsonException) { }
         }
 
         static IEnumerable<string> TailLines(string path, int bytes)

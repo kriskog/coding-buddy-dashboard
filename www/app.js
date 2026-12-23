@@ -209,6 +209,7 @@
     else pins = pins.concat(x.sid);
     try { saveStore(window.localStorage, PINS_KEY, pins); } catch (e) { }
   }
+  /** The request for the live view, without a version. */
   function liveUrl() { return '/api/live' + (pins.length ? '?pins=' + pins.map(encodeURIComponent).join(',') : ''); }
 
   // ---------- incognito sessions ----------
@@ -368,6 +369,7 @@
   }
   /** Shows a change at once: masks what is on the page now, then loads everything again. */
   function privacyChanged() {
+    liveHeld = feedHeld = null;   // what the page holds is masked: a value that shows again must come from the server
     if (lastLive) renderLive(applyPrivacy('/api/live', lastLive));
     if (detailData) renderDetail(applyPrivacy('/api/session', detailData));
     selectedProjects = selectedProjects.filter(function (k) { return !projectHidden(k); });
@@ -521,13 +523,30 @@
   function setOffline(off) { offline = off; updateStatus(); }
   function liveActive() { return view === 'live' && !document.hidden; }
 
+  // The live and feed answers that the page holds: { url, version, data }. The page sends the version back, and when nothing
+  // is new, the server only says so. Null when the page needs the whole answer.
+  var liveHeld = null, feedHeld = null;
+  function holdAnswer(d, asked) { return d && d.version ? { url: asked.split(/[?&]v=/)[0], version: d.version, data: d } : null; }
+  /** The request, with the version of the answer on the page. data: what the page shows now. */
+  function heldUrl(url, held, data) {
+    return held && held.url === url && held.data === data ? url + (url.indexOf('?') < 0 ? '?' : '&') + 'v=' + encodeURIComponent(held.version) : url;
+  }
+
   var livePoller = makePoller({
-    interval: 3000, active: liveActive, url: liveUrl,
+    interval: 3000, active: liveActive, url: function () { return heldUrl(liveUrl(), liveHeld, lastLive); },
     onOk: function () { lastOkAt = Date.now(); setOffline(false); },
     onError: function () { setOffline(true); },
-    render: function (d) {
+    render: function (d, asked) {
       clockOffset = isNum(d.now) ? d.now - Date.now() : 0;
+      if (d.unchanged) {
+        // The settings changed while the page waited: ask for the whole answer.
+        if (!liveHeld) livePoller.kick();
+        // The same data again: the times on the page go on, and the incognito settings count as for a new answer.
+        if (lastLive) renderLive(applyPrivacy('/api/live', lastLive));
+        return;
+      }
       lastLive = d;
+      liveHeld = holdAnswer(d, asked);
       serverStart = d.serverStart || serverStart;
       updatePresetLabels();
       renderLive(d);
@@ -1404,8 +1423,17 @@
   // ----- feed -----
   var lastFeedSig = '';
   var feedPoller = makePoller({
-    interval: 3000, active: liveActive, url: function () { return '/api/feed'; },
-    render: renderFeed, onError: function () { /* the live poller shows the offline state */ }
+    interval: 3000, active: liveActive, url: function () { return heldUrl('/api/feed', feedHeld, lastFeed); },
+    render: function (d, asked) {
+      if (d.unchanged) {
+        if (!feedHeld) feedPoller.kick();
+        if (lastFeed) renderFeed(applyPrivacy('/api/feed', lastFeed));
+        return;
+      }
+      feedHeld = holdAnswer(d, asked);
+      renderFeed(d);
+    },
+    onError: function () { /* the live poller shows the offline state */ }
   });
   function feedAtBottom() { var f = $('feed'); return f.scrollHeight - f.scrollTop - f.clientHeight < 40; }
 

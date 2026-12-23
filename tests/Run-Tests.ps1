@@ -4436,6 +4436,308 @@ Test-Case 'feed: feedShowText=false hides all text' {
     foreach ($i in $items | Where-Object kind -ne 'compact') { Assert-Equal $i.text $null "text hidden for $($i.kind)" }
 }
 
+Test-Case 'live: nothing new gives a short answer, and each input gives the whole one' {
+    $e = New-TestEnv
+    $e.Cfg.ExcludedSessionsPath = Join-Path $e.Root 'excluded.txt'
+    $now = Get-NowMs
+    $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-StdStepLine -Sid S1 -Ts ($now - 2 * $MS_HOUR) -MsgId 'uv1'))
+    Write-LiveSession $e "$PID.json" $PID 'S1' 'busy' 'Tidy'
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $pins = [string[]]@()
+    $ask = { param($Version, $Tick = 1000) ConvertTo-Plain ($an.Live($pins, $Version, $Tick)) }
+    # Asks with the last version. "Changed" is the whole answer, with another version. Then the new one must hold, so that the next check means something.
+    $state = @{ v = $null }
+    $changed = {
+        param([string]$What)
+        $r = & $ask $state.v
+        Assert-True ($null -eq $r.PSObject.Properties['unchanged'] -and $r.version -cne $state.v -and $null -ne $r.sessions) "the whole answer: $What"
+        # A new plan reading also teaches the memory something: that is one more change.
+        $settled = & $ask $r.version
+        if ($null -eq $settled.PSObject.Properties['unchanged']) { $r = $settled }
+        $state.v = $r.version
+        Assert-Equal (& $ask $state.v).unchanged $true "then nothing new: $What"
+        $r
+    }
+    [void](& $changed 'no version')
+    $same = & $ask $state.v
+    Assert-Equal (($same.PSObject.Properties.Name | Sort-Object) -join ',') 'now,unchanged,version' 'no data in the short answer'
+    Assert-Equal $same.version $state.v 'the version stays'
+    [void]$s.Scan(); [void]$s.ScanHot()
+    Assert-Equal (& $ask $state.v).unchanged $true 'a scan that read nothing'
+    foreach ($bad in 'x', '-', '', ($state.v + '0'), ($state.v -replace '-.*$', ''), ($state.v -replace '-.*$', '-'), ($state.v -replace '-.*$', '--1')) {
+        Assert-True ($null -ne (& $ask $bad).sessions) "a version that is none: $bad"
+    }
+
+    # The store.
+    Add-Lines $f @((New-StdStepLine -Sid S1 -Ts ($now - $MS_HOUR) -MsgId 'uv2')); [void]$s.ScanHot()
+    Assert-Equal (& $changed 'a new step').sessions[0].steps 2 'two steps'
+    $line = New-AssistantLine -Ts ($now - $MS_HOUR) -MsgId 'uv2' -Usage (New-Usage -In 10000 -Cw5 60000 -Cw1h 40000 -Cr 1000000 -Out 60000)
+    Add-Lines $f @($line); [void]$s.ScanHot()
+    Assert-Equal (& $changed 'more output in a step that is there').sessions[0].mix.output 110000 'the higher count'
+    Add-Lines $f @((New-TitleLine 'S1' 'A title')); [void]$s.ScanHot(); [void](& $changed 'a title')
+
+    # The session files, and whether the process runs.
+    Write-LiveSession $e "$PID.json" $PID 'S1' 'waiting' 'Tidy'
+    Assert-Equal (& $changed 'a status').counts.waiting 1 'waits for input'
+    Write-LiveSession $e 'other.json' $PID 'S2' 'idle' 'Second'
+    Assert-Equal @((& $changed 'a new session file').sessions).Count 2 'two sessions'
+    Write-LiveSession $e 'other.json' (Get-DeadPid) 'S2' 'idle' 'Second'
+    Assert-Equal @((& $changed 'a process that ended').sessions).Count 1 'one session'
+    $runner = Start-Headless '-NoProfile', '-Command', '"Start-Sleep 60"'
+    try {
+        Write-LiveSession $e 'other.json' $runner.Id 'S2' 'idle' 'Second'
+        Assert-Equal @((& $changed 'a running process').sessions).Count 2 'two again'
+    }
+    finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
+    Assert-Equal @((& $changed 'the process ended and left its file').sessions).Count 1 'no file changed, still seen'
+
+    # The page's pins.
+    $pins = [string[]]@('S1'); [void](& $changed 'a pin')
+    $pins = [string[]]@('S1', 'S9'); [void](& $changed 'another pin')
+    $pins = [string[]]@(); [void](& $changed 'no pin')
+
+    # A reset with no reading yet: the plan memory has nothing to learn from it, so only the list of resets is new.
+    Assert-True ($an.ChangePlanReset($now - 20 * $MS_MIN, $false)) 'recorded with no reading'
+    Assert-Equal @((& $changed 'a reset with no reading').windows.planResets).Count 1 'in the list'
+    Assert-True ($an.ChangePlanReset($now - 20 * $MS_MIN, $true)) 'removed with no reading'
+    [void](& $changed 'and removed')
+    # The files in the data folder. The test sets the times, because two writes can be close together.
+    $at = [DateTime]::UtcNow.AddMinutes(-5)
+    $touch = { param($Name) $at = $at.AddSeconds(1); [IO.File]::SetLastWriteTimeUtc((Join-Path $e.DataDir $Name), $at) }
+    Write-PlanLimits $e ($now - $MS_MIN) @{ usedPct = 20; resetsAt = $now + $MS_HOUR } @{ usedPct = 10; resetsAt = $now + 3 * $MS_DAY }; . $touch 'ratelimits.json'
+    Assert-Equal (& $changed 'a first plan reading').windows.weekly.planPct 10 'the reading'
+    Write-PlanLimits $e ($now - 1000) @{ usedPct = 21; resetsAt = $now + $MS_HOUR } @{ usedPct = 11; resetsAt = $now + 3 * $MS_DAY }; . $touch 'ratelimits.json'
+    Assert-Equal (& $changed 'a new plan reading').windows.weekly.planPct 11 'the new reading'
+    Write-ModelLimits $e ($now - 1000) @(@{ name = 'Fable'; usedPct = 7; resetsAt = $now + 3 * $MS_DAY }); . $touch 'ratelimits-models.json'
+    Assert-Equal (& $changed 'a model reading').windows.models[0].planPct 7 'the model reading'
+    $reset = $now - 30 * $MS_MIN
+    Assert-True ($an.ChangePlanReset($reset, $false)) 'recorded'
+    Assert-Equal (& $changed 'a recorded reset').windows.weekly.resetAt $reset 'the reset'
+    Assert-True ($an.ChangePlanReset($reset, $true)) 'removed'
+    Assert-Equal (& $changed 'a removed reset').windows.weekly.resetAt 0 'no reset'
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'plan-reading.json'), ('{"unreadableCount":3,"unreadableSince":' + ($now - $MS_HOUR) + '}'))
+    Assert-Equal (& $changed 'the state of the plan reading job').planJob.unreadable $true 'unreadable'
+    [IO.File]::WriteAllText($e.Cfg.ExcludedSessionsPath, "S1`n")
+    Assert-Equal (& $changed 'an excluded session').sessions[0].excluded $true 'excluded'
+    Remove-Item -LiteralPath (Join-Path $e.DataDir 'ratelimits.json')
+    Assert-Equal (& $changed 'the reading is gone').windows.weekly.source 'estimate' 'an estimate again'
+
+    # Another start of the dashboard: the config and the prices can be other ones.
+    Assert-True ($null -ne (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live($pins, $state.v, 1000))).sessions) 'a version from before a restart'
+}
+Test-Case 'live: an unchanged answer stands for 10 seconds at most' {
+    $e = New-TestEnv
+    $s = New-LoadedStore $e; $an = [CcDash.Analytics]::new($s)
+    $first = ConvertTo-Plain ($an.Live($null, $null, 5000))
+    $isShort = { param($Answer) $null -ne (ConvertTo-Plain $Answer).PSObject.Properties['unchanged'] }
+    Assert-True (& $isShort ($an.Live($null, $first.version, 5000))) 'at once'
+    Assert-True (& $isShort ($an.Live($null, $first.version, 14999))) 'just before'
+    Assert-True (-not (& $isShort ($an.Live($null, $first.version, 15000)))) '10 s'
+    Assert-True (-not (& $isShort ($an.Live($null, $first.version, 4999)))) 'a time that is not over yet'
+    # Short answers in between do not make it longer.
+    $second = ConvertTo-Plain ($an.Live($null, $first.version, 15000))
+    Assert-True ($second.version -cne $first.version -and (& $isShort ($an.Live($null, $second.version, 24999)))) 'counts from the new answer'
+    $feed = ConvertTo-Plain ($an.Feed(80, $null, 5000))
+    Assert-True (& $isShort ($an.Feed(80, $feed.version, 14999))) 'the feed: just before'
+    Assert-True (-not (& $isShort ($an.Feed(80, $feed.version, 15000)))) 'the feed: 10 s'
+    Assert-Equal ([CcDash.Analytics]::UnchangedMs) 10000 'the limit'
+    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Analytics.cs')
+    Assert-Equal ([regex]::Matches($code, '=> (?:Live|Feed)\((?:pins|max), version, Environment\.TickCount64\);').Count) 2 'a clock that a change of the system time does not move'
+}
+Test-Case 'feed: nothing new gives a short answer and reads no transcript, and each input gives the whole one' {
+    $e = New-TestEnv
+    $now = Get-NowMs; $t = $now - 10 * $MS_MIN
+    $f = Get-TranscriptPath $e 'S1'; $g = Get-TranscriptPath $e 'S2'
+    Add-Lines $f @((New-UserLine -Sid S1 -Uuid fv1 -Ts ($t + 1) -Content 'first'))
+    Add-Lines $g @((New-UserLine -Sid S2 -Uuid fv2 -Ts ($t + 2) -Content 'second'))
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $ask = { param($Version, $Max = 80) ConvertTo-Plain ($an.Feed($Max, $Version, 1000)) }
+    $texts = { param($Answer) @($Answer.items | ForEach-Object text) -join ',' }
+    $r = & $ask ''
+    Assert-Equal "$(& $texts $r) $($an.FeedReads)" 'first,second 2' 'both are read'
+    $same = & $ask $r.version
+    Assert-Equal (($same.PSObject.Properties.Name | Sort-Object) -join ',') 'now,unchanged,version' 'no items in the short answer'
+    Assert-Equal "$($same.unchanged) $($same.version -ceq $r.version) $($an.FeedReads)" 'True True 2' 'nothing new, nothing read'
+    Assert-Equal "$(& $texts (& $ask 'x')) $($an.FeedReads)" 'first,second 2' 'another page: the whole answer, from memory'
+    Assert-Equal (& $texts (& $ask $r.version 1)) 'second' 'another number of items'
+
+    # A transcript that grew: only that one is read again. The store does not need to know it yet.
+    Add-Lines $f @((New-UserLine -Sid S1 -Uuid fv3 -Ts ($t + 3) -Content 'third'))
+    $r = & $ask $r.version
+    Assert-Equal "$(& $texts $r) $($an.FeedReads)" 'first,second,third 3' 'a new line'
+    # The same length, another time.
+    [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('third', 'THIRD')); [IO.File]::SetLastWriteTimeUtc($f, [DateTime]::UtcNow.AddSeconds(5))
+    $r = & $ask $r.version
+    Assert-Equal "$(& $texts $r) $($an.FeedReads)" 'first,second,THIRD 4' 'rewritten with the same length'
+    # The name of the session, from its title and from the session file.
+    Add-Lines $g @((New-TitleLine 'S2' 'Titled')); [void]$s.Scan()
+    $r = & $ask $r.version
+    Assert-Equal $r.items[1].session 'Titled' 'a title'
+    Write-LiveSession $e "$PID.json" $PID 'S2' 'busy' 'Live name'
+    $r = & $ask $r.version
+    Assert-Equal $r.items[1].session 'Live name' 'the name in the session file'
+    # A session that is not active any more, and one that is gone.
+    $s.Sessions['S1'].Last = $now - $MS_HOUR
+    $r = & $ask $r.version
+    Assert-Equal (& $texts $r) 'second' 'S1 is not active'
+    $s.Sessions['S1'].Last = $now
+    $r = & $ask $r.version
+    Assert-Equal (& $texts $r) 'first,second,THIRD' 'and active again'
+    Remove-Item -LiteralPath $f
+    $r = & $ask $r.version
+    Assert-Equal (& $texts $r) 'second' 'the transcript is gone'
+    # The setting that hides text.
+    $e.Cfg.FeedShowText = $false
+    $r = & $ask $r.version
+    Assert-Equal "$(@($r.items).Count) $($null -eq $r.items[0].text)" '1 True' 'no text'
+    Assert-True ($null -ne (ConvertTo-Plain ([CcDash.Analytics]::new($s).Feed(80, $r.version, 1000))).items) 'a version from before a restart'
+}
+Test-Case 'feed: an item leaves the 2-hour window with no change of the file' {
+    $e = New-TestEnv
+    $edge = (Get-NowMs) - 2 * $MS_HOUR + 1500
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-UserLine -Sid S1 -Uuid fw1 -Ts $edge -Content 'old'), (New-UserLine -Sid S1 -Uuid fw2 -Ts ($edge + $MS_HOUR + 50 * $MS_MIN) -Content 'new'))
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Feed(80, $null, 1000))
+    Assert-Equal (@($r.items.text) -join ',') 'old,new' 'both in the window'
+    Start-Sleep -Milliseconds 1700
+    $r = ConvertTo-Plain ($an.Feed(80, $r.version, 1000))
+    Assert-Equal "$(@($r.items.text) -join ',') $($an.FeedReads)" 'new 1' 'the old one left, and nothing was read'
+}
+Test-Case 'server: the version of the page reaches the live view and the feed, after the token check' {
+    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
+    Assert-True ($code -match 'case "/api/live": result = _an\.Live\([^;]*, q\["v"\]\); break;') 'live'
+    Assert-True ($code -match 'case "/api/feed": result = _an\.Feed\(version: q\["v"\]\); break;') 'feed'
+    Assert-True ($code.IndexOf('if (!TokenOk(req))') -gt 0 -and $code.IndexOf('if (!TokenOk(req))') -lt $code.IndexOf('case "/api/live"')) 'the token comes first'
+    Assert-True ($code.LastIndexOf('ScanIfDue();', $code.IndexOf('case "/api/live"')) -gt $code.IndexOf('if (!TokenOk(req))')) 'and the scan is before the answer'
+}
+Test-Case 'live: the page keeps its data when nothing is new, and masks it again' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $mask = [regex]::Match($js, '(?s)  function privacyEntry\(root, sid\).*?(?=  // ---------- fetch ----------)').Value
+    $url = [regex]::Match($js, '  function liveUrl\(\).*').Value
+    $poller = [regex]::Match($js, '(?s)  var pollers = \[\];.*?(?=  // ---------- view switching)').Value
+    $live = [regex]::Match($js, '(?s)  // The live and feed answers that the page holds:.*?(?=  /\*\* Quiet status text)').Value
+    $feed = [regex]::Match($js, '(?s)  // ----- feed -----.*?(?=  // ----- heat -----)').Value
+    Assert-True ($mask -like '*function privacyChanged()*' -and $url -and $poller -and $live -like '*livePoller = makePoller*' -and $feed -like '*function renderFeed(d)*') 'the page code was found'
+    $script = Join-Path (New-TempDir) 'held.js'
+    [IO.File]::WriteAllText($script, @"
+var assert = require('assert');
+var HIDDEN = '-', privacy = {}, pins = [], authFailed = false, lastLive = null, detailData = null, lastReport = null, reportInit = false;
+var selectedProjects = [], sess = {}, serverStart = 0, clockOffset = 0, lastOkAt = 0, offline = null, lastDiffSig = '';
+var none = { kick: function () { } }, diffPoller = none, detailPoller = none;
+function num(v) { return typeof v === 'number' ? v : 0; }
+function isNum(v) { return typeof v === 'number'; }
+function shortPath(p) { return p; }
+function savePrivacy() { }
+function saveSess() { }
+function renderDiffMsg() { }
+function updatePresetLabels() { }
+function setOffline(v) { offline = v; }
+function liveActive() { return true; }
+function setTimeout() { return 0; }   // no poll by itself: the test says when
+function clearTimeout() { }
+var day = 'd1';
+function nowMs() { return 0; }
+function dayKey() { return day; }
+function hhmm() { return '10:00'; }
+function fmtShortDT() { return '1 Dec'; }
+// ----- the page: what the live view was drawn from, and how often the feed was built -----
+var drawn = [], built = 0, feedEl = { scrollHeight: 0, scrollTop: 0, clientHeight: 0, firstChild: null, kids: [], appendChild: function (f) { this.kids = f.kids; this.firstChild = f.kids[0]; } }, other = {};
+function `$(id) { return id === 'feed' ? feedEl : other; }
+function clear(e) { built++; return e; }
+function setText() { }
+function h(tag, props) { return { props: props, kids: Array.prototype.slice.call(arguments, 2) }; }
+var document = { createDocumentFragment: function () { return { kids: [], appendChild: function (k) { this.kids.push(k); } }; } };
+function renderLive(d) { drawn.push(JSON.parse(JSON.stringify(d))); }
+function names() { return drawn[drawn.length - 1].sessions.map(function (x) { return x.name; }).join(); }
+function feedTexts() { return feedEl.kids.map(function (k) { return k.kids[3] ? k.kids[3].props.text : 'empty'; }).join(); }
+// ----- the server -----
+var asked = [];
+function getJson(url) { return new Promise(function (ok, fail) { asked.push({ url: url, ok: ok, fail: fail }); }).then(function (d) { return applyPrivacy(url, d); }); }
+$url
+$mask
+$poller
+$live
+$feed
+var version = 'a-1';
+function answer(url) {
+  var v = /[?&]v=([^&]*)/.exec(url);
+  if (v && decodeURIComponent(v[1]) === version) return { unchanged: true, version: version, now: Date.now() + 5000 };
+  var row = { sid: 'S1', root: 'S1', projectKey: 'c:\\work\\a', cwdKey: 'c:\\work\\a' };
+  return url.indexOf('/api/feed') === 0 ? { version: version, windowMinutes: 120, items: [Object.assign({ ts: 1, kind: 'text', session: 'Plain', text: 'words' }, row)] }
+    : { version: version, now: Date.now(), serverStart: 1, sessions: [Object.assign({ name: 'Plain', valueUsd: 5 }, row)], touched: [] };
+}
+async function reply() { var r = asked.shift(); r.ok(answer(r.url)); await new Promise(function (ok) { setImmediate(ok); }); return r.url; }
+
+(async function () {
+  // No data yet: no version. Then the version of what the page holds.
+  livePoller.kick(); assert.strictEqual(await reply(), '/api/live');
+  livePoller.kick(); assert.strictEqual(await reply(), '/api/live?v=a-1');
+  assert.ok(drawn.length === 2 && names() === 'Plain' && lastLive.sessions.length === 1, 'drawn again from the same data, so the times go on');
+  assert.ok(clockOffset > 4000 && offline === false && lastOkAt > 0 && !asked.length, 'a short answer is an answer');
+  // Other pins: the whole answer, and its version goes with these pins.
+  pins = ['p 1', 'p2'];
+  livePoller.kick(); assert.strictEqual(await reply(), '/api/live?pins=p%201,p2');
+  livePoller.kick(); assert.strictEqual(await reply(), '/api/live?pins=p%201,p2&v=a-1');
+  pins = [];
+  livePoller.kick(); assert.strictEqual(await reply(), '/api/live');
+  // Something new: the old version is named, and the whole answer comes.
+  version = 'b-2'; livePoller.kick(); assert.strictEqual(await reply(), '/api/live?v=a-1');
+  livePoller.kick(); assert.strictEqual(await reply(), '/api/live?v=b-2');
+  // Other data on the page than the version is for.
+  lastLive = answer('/api/live'); livePoller.kick(); assert.strictEqual(await reply(), '/api/live');
+  // A failed request changes nothing.
+  livePoller.kick(); asked.shift().fail(new Error('HTTP 500')); await new Promise(function (ok) { setImmediate(ok); });
+  assert.strictEqual(offline, true); livePoller.kick(); assert.strictEqual(await reply(), '/api/live?v=b-2');
+  assert.strictEqual(offline, false);
+  // A server older than the page sends no version.
+  version = undefined; livePoller.kick(); await reply(); livePoller.kick(); assert.strictEqual(await reply(), '/api/live');
+  version = 'b-2'; livePoller.kick(); await reply();
+
+  // The feed: the same, and nothing new builds nothing.
+  feedPoller.kick(); assert.strictEqual(await reply(), '/api/feed');
+  assert.ok(built === 1 && feedTexts() === 'words');
+  feedPoller.kick(); assert.strictEqual(await reply(), '/api/feed?v=b-2');
+  assert.ok(built === 1 && lastFeed.items.length === 1);
+  day = 'd2'; feedPoller.kick(); assert.strictEqual(await reply(), '/api/feed?v=b-2');
+  assert.strictEqual(built, 2, 'a new day changes the times');
+
+  // Incognito on: at once, and both ask for all of it.
+  privacy = { S1: { on: true } }; privacyChanged();
+  assert.ok(names() === 'Private session' && feedTexts() === 'empty', 'masked at once');
+  assert.deepStrictEqual(asked.map(function (r) { return r.url; }), ['/api/live', '/api/feed']);
+  await reply(); await reply();
+  assert.ok(names() === 'Private session' && feedTexts() === 'empty');
+  livePoller.kick(); feedPoller.kick(); assert.strictEqual(await reply(), '/api/live?v=b-2'); await reply();
+  assert.ok(names() === 'Private session' && drawn[drawn.length - 1].sessions[0].valueUsd === '-' && feedTexts() === 'empty', 'masked after a short answer too');
+  // Off again: the page has only the masked values, so they come from the server.
+  privacy = {}; privacyChanged(); await reply(); await reply();
+  assert.ok(names() === 'Plain' && feedTexts() === 'words');
+
+  // A change while the page waits for a short answer: masked at once, still masked after it, and the whole answer follows.
+  livePoller.kick(); feedPoller.kick();
+  privacy = { S1: { on: true } }; privacyChanged();
+  assert.strictEqual(await reply(), '/api/live?v=b-2'); assert.strictEqual(names(), 'Private session');
+  assert.strictEqual(await reply(), '/api/feed?v=b-2'); assert.strictEqual(feedTexts(), 'empty');
+  assert.strictEqual(await reply(), '/api/live'); assert.strictEqual(await reply(), '/api/feed');
+  assert.ok(names() === 'Private session' && feedTexts() === 'empty' && !asked.length);
+  // Settings that changed without a request of their own: a short answer still masks what the page holds.
+  privacy = {}; privacyChanged(); await reply(); await reply();
+  assert.strictEqual(names(), 'Plain');
+  privacy = { S1: { on: true } };
+  livePoller.kick(); feedPoller.kick(); assert.strictEqual(await reply(), '/api/live?v=b-2'); assert.strictEqual(await reply(), '/api/feed?v=b-2');
+  assert.ok(names() === 'Private session' && feedTexts() === 'empty');
+  console.log('ok');
+})().catch(function (e) { console.log(e.stack); process.exit(1); });
+"@, $Utf8)
+    $out = @(node $script 2>&1)
+    Assert-Equal "$($out[-1])" 'ok' "node: $($out -join ' ')"
+}
+
 Test-Case 'startup task: -Stop stops the process that runs the dashboard script, and only that one' {
     # A stand-in for Start-Dashboard.ps1 in a temp folder, so the real dashboard is never touched.
     $dir = New-TempDir

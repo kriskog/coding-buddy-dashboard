@@ -429,6 +429,8 @@ namespace CcDash
         readonly List<Step> _newSteps = new List<Step>();
         readonly List<Ev> _newEvents = new List<Ev>();
         bool _sessionsDirty;
+        /// <summary>Goes up when a scan or a load changed the steps, the events or the sessions. Tells an answer of the live view from an older one.</summary>
+        public long Changes { get; private set; }
         // Transcripts that grew a short while ago, with the time (Environment.TickCount64). ScanHot checks only these.
         readonly Dictionary<string, long> _hot = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         public const int HotMinutes = 30;
@@ -581,6 +583,7 @@ namespace CcDash
                 }
             }
             if (rescan) { _offsets.Clear(); _sessionsDirty = true; }
+            Changes++;
             _stepList = null;
             _evList = null;
 
@@ -822,14 +825,15 @@ namespace CcDash
                 }
                 catch (Exception) { /* deleted, locked or unreadable: skip this round */ }
             }
+            // Rows are counted too: a transcript that failed half way added some without a new offset.
+            if (anyRead || _sessionsDirty || _newSteps.Count + _newEvents.Count != before) Changes++;
             // Nothing grew: the links and names are as the last scan left them.
             if (hotOnly && !anyRead && !_sessionsDirty)
             {
                 if (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)) { try { Persist(); } catch (Exception) { /* retried next scan */ } }
                 return 0;
             }
-            LinkSessions();   // cheap once every session is checked
-            NameExcluded();
+            if (LinkSessions() | NameExcluded()) Changes++;   // the links are cheap once every session is checked
             if (anyRead || _sessionsDirty) _parentCache.Clear();   // titles, times or links may have changed
             added = _newSteps.Count + _newEvents.Count - before;
             if (added > 0 || _sessionsDirty || anyRead || (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)))
@@ -874,10 +878,12 @@ namespace CcDash
         static readonly Regex PromptHeading = new Regex(@"^(#+\s*)?([A-Za-z]{2,}\s*:(\s+|$))?", RegexOptions.CultureInvariant);
 
         /// <summary>Names untitled excluded sessions (not every kind of run gets a title) from the first line of their first prompt.
-        /// No name when feedShowText is off, or while there is no prompt yet (looked for again when the file has grown).</summary>
-        void NameExcluded()
+        /// No name when feedShowText is off, or while there is no prompt yet (looked for again when the file has grown).
+        /// Returns true when a session got a name.</summary>
+        bool NameExcluded()
         {
-            if (!Cfg.FeedShowText) return;
+            if (!Cfg.FeedShowText) return false;
+            bool changed = false;
             foreach (var sid in ExcludedSids())
             {
                 if (!Sessions.TryGetValue(sid, out var m) || m.Name != null || m.File == null) continue;
@@ -888,9 +894,11 @@ namespace CcDash
                     long length = fi.Length;
                     m.AutoName = FirstPromptLine(m.File);
                     m.AutoNameLength = length;
+                    changed |= m.AutoName != null;
                 }
                 catch (Exception) { /* unreadable now: try again next scan */ }
             }
+            return changed;
         }
 
         static string FirstPromptLine(string path)
@@ -929,9 +937,11 @@ namespace CcDash
         /// Links each new transcript once to the session it came from. A fork's transcript starts with copied lines
         /// that keep the other session's id. A continued chat (the desktop app goes on in a new transcript) repeats the
         /// old transcript's last messages under its own id: its first message is found in the old file.
+        /// Returns true when it finished the check of a session.
         /// </summary>
-        void LinkSessions()
+        bool LinkSessions()
         {
+            bool changed = false;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             bool first = true;
             foreach (var m in Sessions.Values.ToList())
@@ -941,7 +951,9 @@ namespace CcDash
                 // The first session that reads a file has no budget; sessions with nothing to read do not use up that place.
                 try { if (CheckLink(m, first ? null : sw)) first = false; }
                 catch (Exception) { first = false; /* unreadable now: try again next scan */ }
+                changed |= m.LinkChecked;
             }
+            return changed;
         }
 
         /// <summary>All lines of a transcript, also while Claude Code has it open for writing.</summary>
