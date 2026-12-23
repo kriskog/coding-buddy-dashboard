@@ -444,7 +444,7 @@ namespace CcDash
         public readonly Dictionary<string, SessMeta> Sessions = new Dictionary<string, SessMeta>();
         readonly Dictionary<string, long> _offsets = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         // Kept between requests, so a request does not go through all steps and events. All of it can be made again from Steps and
-        // Events. A new row goes to its place in each of them (rows are never removed); Load drops them.
+        // Events. A new row goes to its place in each of them (rows are never removed). Load drops them, except the folder list, which only grows.
         List<Step> _stepList;
         List<Ev> _evList;
         Dictionary<string, SessionSteps> _bySid;
@@ -561,9 +561,9 @@ namespace CcDash
         public IEnumerable<Step> StepsBetween(long from, long to = long.MaxValue) =>
             Shortcuts ? Slice(StepList, from, to, StepTs) : StepList.Where(s => s.Ts >= from && s.Ts < to);
 
-        /// <summary>The events with from &lt;= time &lt; to, in the order of EventList.</summary>
-        public IEnumerable<Ev> EventsBetween(long from, long to = long.MaxValue) =>
-            Shortcuts ? Slice(EventList, from, to, EvTs) : EventList.Where(e => e.Ts >= from && e.Ts < to);
+        /// <summary>The events from this time on, in the order of EventList.</summary>
+        public IEnumerable<Ev> EventsFrom(long from) =>
+            Shortcuts ? Slice(EventList, from, long.MaxValue, EvTs) : EventList.Where(e => e.Ts >= from);
 
         /// <summary>The steps of one session, or null when it has none.</summary>
         public SessionSteps StepsOf(string sid)

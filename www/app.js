@@ -322,8 +322,6 @@
         else if (rowHidden(x)) maskByProject(x, maskSession);
         else if (x.forkOf && (incognito(x.root, x.forkOf.sid) || rowHidden(x.forkOf))) x.forkOf = null;
       });
-      var nx = d.cacheSummary && d.cacheSummary.nextExpiry;
-      if (nx) (d.sessions || []).forEach(function (x) { if (x.sid === nx.sid && x.incognito) nx.name = x.name; });
       d.touched = (d.touched || []).filter(function (f) {
         return !rowHidden(f) && !fileHidden(f) && !(f.roots || []).some(function (r) { return incognito(r); });
       });
@@ -814,6 +812,19 @@
     var cool = ttl >= HOUR ? 600000 : 120000;
     return { state: rem <= 0 ? 'cold' : rem <= cool ? 'cooling' : 'hot', rem: Math.max(0, rem), ttl: ttl };
   }
+  /** The live sessions by cache state, and the one whose cache expires next. Same clock as the rows, so they always agree. */
+  function cacheCounts(sessions) {
+    var r = { live: 0, hot: 0, cooling: 0, cold: 0, next: null };
+    (sessions || []).forEach(function (x) {
+      if (!x.live) return;
+      r.live++;
+      var k = cacheNow(x.cache);
+      if (k.state === 'none') return;
+      r[k.state]++;
+      if (k.state !== 'cold' && (!r.next || k.rem < r.next.rem)) r.next = { name: x.name === '(untitled)' ? x.project || x.name : x.name, rem: k.rem };
+    });
+    return r;
+  }
   function ttlLabel(ttl) { return ttl >= HOUR ? '1 h' : '5 min'; }
   function leftText(rem) { return rem > 120000 ? Math.ceil(rem / 60000) + ' min' : fmtMS(rem); }
   function cacheLine(c) {
@@ -846,26 +857,19 @@
   setInterval(function () { if (view === 'live') tick(); }, 1000);
 
   function renderCacheTop() {
-    var cs = lastLive.cacheSummary || {};
-    var live = (lastLive.sessions || []).filter(function (x) { return x.live; });
+    var cs = cacheCounts(lastLive.sessions);
     var counts = $('ct-counts');
-    var sig = num(cs.hot) + '|' + num(cs.cooling) + '|' + num(cs.cold) + '|' + live.length;
+    var sig = cs.hot + '|' + cs.cooling + '|' + cs.cold + '|' + cs.live;
     if (counts.getAttribute('data-sig') !== sig) {
       counts.setAttribute('data-sig', sig);
-      if (!live.length) replace(counts, h('span', { class: 'muted', text: 'No live sessions' }));
+      if (!cs.live) replace(counts, h('span', { class: 'muted', text: 'No live sessions' }));
       else {
-        replace(counts, h('b', { text: String(num(cs.hot)) }), ' hot  ', h('b', { text: String(num(cs.cooling)) }), ' cooling  ',
-          h('b', { text: String(num(cs.cold)) }), ' cold');
+        replace(counts, h('b', { text: String(cs.hot) }), ' hot  ', h('b', { text: String(cs.cooling) }), ' cooling  ',
+          h('b', { text: String(cs.cold) }), ' cold');
       }
     }
     setTitle($('cache-top'), DEFS.cache);
-    var nx = cs.nextExpiry;
-    var t = '';
-    if (nx && nx.expiresAt) {
-      var rem = nx.expiresAt - nowMs();
-      t = rem > 0 ? 'Next expiry: ' + (nx.name || 'session') + ' in ' + leftText(rem) : 'Next expiry: ' + (nx.name || 'session') + ', expired';
-    }
-    setText($('ct-next'), t);
+    setText($('ct-next'), cs.next ? 'Next expiry: ' + (cs.next.name || 'session') + ' in ' + leftText(cs.next.rem) : '');
   }
 
   function renderCachePanel() {
@@ -873,8 +877,8 @@
     var rows = live.map(function (x) { return { x: x, k: cacheNow(x.cache) }; });
     var order = { cooling: 0, hot: 1, cold: 2, none: 3 };
     rows.sort(function (a, b) { return order[a.k.state] - order[b.k.state] || a.k.rem - b.k.rem; });
-    var cs = lastLive.cacheSummary || {};
-    setText($('cache-meta'), live.length ? num(cs.hot) + ' hot, ' + num(cs.cooling) + ' cooling, ' + num(cs.cold) + ' cold' : '');
+    var cs = cacheCounts(live);
+    setText($('cache-meta'), cs.live ? cs.hot + ' hot, ' + cs.cooling + ' cooling, ' + cs.cold + ' cold' : '');
     var sig = rows.map(function (r) {
       var left = r.k.state === 'cold' ? fmtUsd(r.x.cache.coldNextUsd) : r.k.state === 'none' ? '' : leftText(r.k.rem);
       return r.x.sid + '|' + (r.x.name || '') + '|' + r.k.state + '|' + left;

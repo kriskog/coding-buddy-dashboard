@@ -28,7 +28,6 @@ namespace CcDash
         public Analytics(Store s) { S = s; C = s.Cfg; }
 
         static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        static long LocalMidnight() => LocalMidnight(Now());
         static long LocalMidnight(long now) => new DateTimeOffset(DateTimeOffset.FromUnixTimeMilliseconds(now).LocalDateTime.Date).ToUnixTimeMilliseconds();
 
         // ---------- live sessions (from ~/.claude/sessions/<pid>.json) ----------
@@ -736,7 +735,7 @@ namespace CcDash
             foreach (var s in S.StepsBetween(midnight)) { todayValue += S.Value(s); todayRaw += s.Raw; todaySteps++; }
 
             int prompts = 0, tools = 0, linesAdd = 0, linesDel = 0, compactions = 0;
-            foreach (var e in S.EventsBetween(midnight))
+            foreach (var e in S.EventsFrom(midnight))
             {
                 switch (e.K)
                 {
@@ -851,18 +850,12 @@ namespace CcDash
                 }
                 return a;
             }
-            int hot = 0, cooling = 0, cold = 0;
-            (string sid, string name, long at) nextExpiry = (null, null, 0);
             foreach (var l in liveBySid.Values.OrderByDescending(x => x.UpdatedAt))
             {
                 var a = CardTotals(l.Sid, out var lparts, out var lforks);
                 S.Sessions.TryGetValue(l.Sid, out var m);
-                var ci = Cache(l.Sid);
-                if (ci.State == "hot") hot++; else if (ci.State == "cooling") cooling++; else if (ci.State == "cold") cold++;
-                if ((ci.State == "hot" || ci.State == "cooling") && (nextExpiry.at == 0 || ci.ExpiresAt < nextExpiry.at))
-                    nextExpiry = (l.Sid, l.Name ?? m?.Name ?? Store.ProjectName(l.Cwd ?? m?.Cwd), ci.ExpiresAt);
                 sessions.Add(SessionRow(l.Sid, true, l.Name ?? m?.Name, l.Cwd ?? m?.Cwd, l.Status, StatusGroup(l.Status), l.Kind, l.Entry ?? m?.Entry,
-                    m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, S.LastPrompt(l.Sid), l.Pid, ci, Mix(l.Sid),
+                    m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, S.LastPrompt(l.Sid), l.Pid, Cache(l.Sid), Mix(l.Sid),
                     lparts, ForkLabel(l.Sid), PinsOf(l.Sid), lforks));
                 shown.Add(l.Sid);
             }
@@ -880,11 +873,6 @@ namespace CcDash
                 sessions.Add(SessionRow(m.Sid, false, m.Name, m.Cwd, "ended", "ended", null, m.Entry, m.Branch, m.First, m.Last, a,
                     S.LastPrompt(m.Sid), 0, Cache(m.Sid), Mix(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks));
             }
-            var cacheSummary = new
-            {
-                hot, cooling, cold,
-                nextExpiry = nextExpiry.sid == null ? null : new { sid = nextExpiry.sid, name = nextExpiry.name, expiresAt = nextExpiry.at }
-            };
 
             // Token heat: output and cache-read tokens per minute for the last hour.
             var outPerMin = new long[60];
@@ -903,7 +891,7 @@ namespace CcDash
             // Files touched today.
             var rootOf = new Dictionary<string, string>();
             string RootCached(string sid) { if (!rootOf.TryGetValue(sid, out var r)) rootOf[sid] = r = S.RootOf(sid); return r; }
-            var touched = S.EventsBetween(midnight).Where(e => e.K == 'e')
+            var touched = S.EventsFrom(midnight).Where(e => e.K == 'e')
                 .GroupBy(e => e.File, StringComparer.OrdinalIgnoreCase)
                 .OrderByDescending(g => g.Max(x => x.Ts)).Take(30)
                 .Select(g => new
@@ -949,7 +937,6 @@ namespace CcDash
                 sessions,
                 // All ended excluded sessions of the last 7 days, also those past the card limit.
                 excludedSummary = new { label = C.ExcludedSessionsLabel, count = excludedCards.Count, valueUsd = Math.Round(excludedCards.Sum(x => CardTotals(x.Sid, out _, out _).value), 4) },
-                cacheSummary,
                 heat = new { outPerMin, crPerMin, current = Math.Round(current), peak = outPerMin.Max(), peakTs, thresholds = C.HeatThresholds },
                 touched,
                 store = new { steps = S.Steps.Count, events = S.Events.Count, sessions = S.Sessions.Count }
@@ -1424,31 +1411,43 @@ namespace CcDash
 
         public const int FeedWindowMinutes = 120;
 
-        /// <summary>One line of the feed, masked and cut. PathKey: see hasPath in Feed.</summary>
+        /// <summary>One line of the feed. Text is masked and cut. Tool (the name of the tool) and PathKey are not masked: the page compares
+        /// PathKey with the hidden projects, and it is null when the masking would change it (see FolderKey).</summary>
         sealed class FeedItem { public long Ts; public string Kind, Tool, Text, PathKey; public bool HasPath; }
 
-        /// <summary>The feed items of one transcript, kept until the file changes. Only masked text is in it.</summary>
+        /// <summary>The feed items of one transcript, kept until the file changes or no feed was asked for (TrimFeed). Its texts are masked, see FeedItem.</summary>
         sealed class FeedPart
         {
             /// <summary>Key: the file and what else the items depend on. Stamp: new for each read. Since: older lines were left out.</summary>
             public string Key, Stamp;
             public long Since, ReadTick;
-            /// <summary>A text could not be checked for secrets, maybe only because the computer was busy: read again after a while.</summary>
+            /// <summary>A text or a folder could not be checked for secrets, maybe only because the computer was busy: read again after a while.</summary>
             public bool Unchecked;
             public readonly List<FeedItem> Items = new List<FeedItem>();
         }
 
         /// <summary>By session id. Holds the sessions of the last feed only.</summary>
         Dictionary<string, FeedPart> _feedParts = new Dictionary<string, FeedPart>();
+        long _feedTick;
+        /// <summary>The feed items go out of memory when no feed was asked for in this time, in ms.</summary>
+        public const int FeedIdleMs = 10 * 60_000;
+        /// <summary>Drops the feed items when no page asks for them any more. Returns how many sessions are left. Use it under the store lock.</summary>
+        public int TrimFeed(long tick)
+        {
+            if (_feedParts.Count > 0 && tick - _feedTick >= FeedIdleMs) _feedParts = new Dictionary<string, FeedPart>();
+            return _feedParts.Count;
+        }
         /// <summary>Transcripts read for the feed, for the tests.</summary>
         public int FeedReads { get; private set; }
 
         /// <summary>The latest activity. version: the one of the answer that the page shows (see SameAnswer).</summary>
         public object Feed(int max = 80, string version = null) => Feed(max, version, Environment.TickCount64);
 
-        public object Feed(int max, string version, long tick)
+        public object Feed(int max, string version, long tick) => Feed(max, version, tick, Now());
+
+        /// <summary>now: the time to make the answer for.</summary>
+        public object Feed(int max, string version, long tick, long now)
         {
-            long now = Now();
             long since = now - FeedWindowMinutes * 60_000L;
             var live = ReadLiveSessions().GroupBy(l => l.Sid).ToDictionary(g => g.Key, g => g.First());
             var sids = new HashSet<string>(live.Keys);
@@ -1471,6 +1470,7 @@ namespace CcDash
                 foreach (var x in part.Items) if (x.Ts >= since) items.Add((x, sid, root, projectKey, cwdKey, name));
             }
             _feedParts = parts;
+            _feedTick = tick;
             // Items leave the window at the old end only, so their number says which ones are left.
             inputs.Add(items.Count);
             var hash = HashInputs(inputs);
@@ -1546,7 +1546,9 @@ namespace CcDash
                             if (b.TryGetProperty("input", out var inp)) { detail = ToolDetail(inp); path = C.FeedShowText ? ToolPath(inp) : null; }
                             // The file or folder the tool worked on can be in another project than the session. It is named as a
                             // project key, so it goes in as the folder of something in it.
-                            var pathKey = path == null ? null : FolderKey(path + "\\_", J.Str(r, "cwd") ?? sessionCwd);
+                            bool notChecked = false;
+                            var pathKey = path == null ? null : FolderKey(path + "\\_", J.Str(r, "cwd") ?? sessionCwd, out notChecked);
+                            if (notChecked) part.Unchecked = true;
                             part.Items.Add(new FeedItem { Ts = ts, Kind = "tool", Tool = tool, HasPath = path != null, PathKey = pathKey, Text = Shown(detail, 160) });
                         }
                     }
@@ -2207,8 +2209,12 @@ namespace CcDash
         /// Null when the folder is not known, or when its name looks like a secret: the page then leaves the file out while a
         /// project is hidden. Works on the text only (no Path.GetFullPath, which can ask the disk): the path comes from a transcript.
         /// </summary>
-        static string FolderKey(string file, string cwd)
+        static string FolderKey(string file, string cwd) => FolderKey(file, cwd, out _);
+
+        /// <summary>notChecked: null only because the name could not be checked for secrets, so another try can give the folder.</summary>
+        static string FolderKey(string file, string cwd, out bool notChecked)
         {
+            notChecked = false;
             if (string.IsNullOrEmpty(file)) return null;
             const char sep = '\\';
             var p = file.Replace('/', sep);
@@ -2235,7 +2241,9 @@ namespace CcDash
             }
             if (parts.Count <= fix) return null;
             var key = Store.ProjectKey(string.Join(sep, parts.Take(parts.Count - 1)));
-            return Redact(key) == key ? key : null;
+            var shown = Redact(key);
+            notChecked = shown == UncheckedText;
+            return shown == key ? key : null;
         }
 
         /// <summary>The path below the session's folder, or the full path. Compares text only: the paths come from a transcript.</summary>
@@ -2681,12 +2689,12 @@ namespace CcDash
             return ci;
         }
 
-        Dictionary<string, List<Step>> MainStepsBySid(Func<Step, bool> keep = null)
+        Dictionary<string, List<Step>> MainStepsBySid(Func<Step, bool> keep)
         {
             var d = new Dictionary<string, List<Step>>();
             foreach (var s in S.StepList)
             {
-                if (s.Agent || (keep != null && !keep(s))) continue;
+                if (s.Agent || !keep(s)) continue;
                 if (!d.TryGetValue(s.Sid, out var l)) { l = new List<Step>(); d[s.Sid] = l; }
                 l.Add(s);
             }

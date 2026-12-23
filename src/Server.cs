@@ -130,6 +130,8 @@ namespace CcDash
             }
             // The files that may wait get their write also when the page is closed and no background scan runs.
             if (_store.SaveEveryMs > 0) _saveTimer = new Timer(_ => SaveIfDue(), null, _store.SaveEveryMs, _store.SaveEveryMs);
+            // Always: the texts of the feed go out of memory also when nothing else runs on a timer.
+            _trimTimer = new Timer(_ => TrimFeed(Environment.TickCount64), null, 60_000, 60_000);
             int errors = 0;
             while (!_stopping)
             {
@@ -153,6 +155,7 @@ namespace CcDash
             _stopping = true;
             try { _bgTimer?.Dispose(); } catch { }
             try { _saveTimer?.Dispose(); } catch { }
+            try { _trimTimer?.Dispose(); } catch { }
             try { _listener?.Stop(); } catch { }
         }
 
@@ -177,7 +180,15 @@ namespace CcDash
             finally { Monitor.Exit(_gate); }
         }
 
-        Timer _bgTimer, _saveTimer;
+        /// <summary>Drops the feed items that no page asks for any more. Skips when a request holds the store lock. Returns true when it had the lock.</summary>
+        public bool TrimFeed(long tick)
+        {
+            if (_stopping || !Monitor.TryEnter(_gate)) return false;
+            try { _an.TrimFeed(tick); return true; }
+            finally { Monitor.Exit(_gate); }
+        }
+
+        Timer _bgTimer, _saveTimer, _trimTimer;
 
         /// <summary>One background ingest pass. Skips when a request holds the store lock (it scans anyway). Returns true when it scanned.</summary>
         public bool BackgroundScan()

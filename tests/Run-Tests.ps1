@@ -3392,7 +3392,8 @@ Test-Case 'incognito: the page shows nothing of a hidden project, also for its o
     $shortPath = [regex]::Match($js, '(?s)  function shortPath\(p\).*?\n  \}').Value
     $hiddenDiff = [regex]::Match($js, '(?s)  function hiddenDiff\(sid\).*?(?=  function sessionWho\()').Value
     $toolsTable = [regex]::Match($js, '(?s)  function toolsTable\(.*?(?=  function footnotes\()').Value
-    Assert-True ($mask -like '*function applyPrivacy(url, d)*' -and $hiddenDiff -and $toolsTable) 'the page code was found'
+    $cacheCounts = [regex]::Match($js, '(?s)  function cacheNow\(c\).*?(?=  function ttlLabel\()').Value
+    Assert-True ($mask -like '*function applyPrivacy(url, d)*' -and $hiddenDiff -and $toolsTable -and $cacheCounts) 'the page code was found'
     Assert-True ($js -match 'return applyPrivacy\(url, d\);') 'every answer goes through it'
     Assert-True ($js -match "var copy = \`$\('report'\)\.cloneNode\(true\);") 'the export takes what the masked page shows'
     $dir = New-TempDir
@@ -3409,6 +3410,9 @@ function renderDiffMsg(m) { message = m; }
 $shortPath
 $mask
 $hiddenDiff
+var HOUR = 3600000;
+function nowMs() { return $t; }
+$cacheCounts
 var SHOW_ROWS = 10;
 function h(tag, props) { return { tag: tag, props: props, kids: Array.prototype.slice.call(arguments, 2) }; }
 function fmtInt(v) { return String(v); }
@@ -3440,7 +3444,7 @@ var on = { on: true, hideProject: true, projectKey: 'c:\\work\\hushed', below: t
   assert.strictEqual(all['/api/feed'].items.filter(function (x) { return x.kind === 'tool'; }).length, 2);
   assert.strictEqual(live.touched.map(function (f) { return f.name; }).join(), 'plain-OK.txt');
   assert.strictEqual(sids(live.sessions), 'HA,HB,HC,OK');
-  assert.strictEqual(live.cacheSummary.nextExpiry.name, 'Private session');
+  assert.strictEqual(cacheCounts(live.sessions).next.name, 'Private session');
   assert.strictEqual(all['/api/session?sid=OK'].name, 'plain title OK');
   cards = live.sessions;
   assert.ok(hiddenDiff('HA') && message === 'Hidden: this session is incognito.');
@@ -4580,8 +4584,14 @@ Test-Case 'live: an unchanged answer stands for 10 seconds at most' {
     Assert-True (& $isShort ($an.Feed(80, $feed.version, 14999))) 'the feed: just before'
     Assert-True (-not (& $isShort ($an.Feed(80, $feed.version, 15000)))) 'the feed: 10 s'
     Assert-Equal ([CcDash.Analytics]::UnchangedMs) 10000 'the limit'
-    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Analytics.cs')
-    Assert-Equal ([regex]::Matches($code, '=> (?:Live|Feed)\((?:pins|max), version, Environment\.TickCount64\);').Count) 2 'a clock that a change of the system time does not move'
+    # The clock of a request is one that a change of the system time does not move.
+    foreach ($what in 'Live', 'Feed') {
+        $before = [Environment]::TickCount64
+        $version = (ConvertTo-Plain $(if ($what -eq 'Live') { $an.Live($null) } else { $an.Feed() })).version
+        $after = [Environment]::TickCount64
+        $tick = [long]($version -split '-')[-1]
+        Assert-True ($tick -ge $before -and $tick -le $after) "$what`: $before <= $tick <= $after"
+    }
 }
 Test-Case 'feed: nothing new gives a short answer and reads no transcript, and each input gives the whole one' {
     $e = New-TestEnv
@@ -4634,15 +4644,127 @@ Test-Case 'feed: nothing new gives a short answer and reads no transcript, and e
 }
 Test-Case 'feed: an item leaves the 2-hour window with no change of the file' {
     $e = New-TestEnv
-    $edge = (Get-NowMs) - 2 * $MS_HOUR + 1500
+    $now = Get-NowMs; $edge = $now - 2 * $MS_HOUR + 1500
     Add-Lines (Get-TranscriptPath $e 'S1') @((New-UserLine -Sid S1 -Uuid fw1 -Ts $edge -Content 'old'), (New-UserLine -Sid S1 -Uuid fw2 -Ts ($edge + $MS_HOUR + 50 * $MS_MIN) -Content 'new'))
     $s = New-LoadedStore $e; [void]$s.Scan()
     $an = [CcDash.Analytics]::new($s)
-    $r = ConvertTo-Plain ($an.Feed(80, $null, 1000))
+    $r = ConvertTo-Plain ($an.Feed(80, $null, 1000, $now))
     Assert-Equal (@($r.items.text) -join ',') 'old,new' 'both in the window'
-    Start-Sleep -Milliseconds 1700
-    $r = ConvertTo-Plain ($an.Feed(80, $r.version, 1000))
+    Assert-True ((ConvertTo-Plain ($an.Feed(80, $r.version, 1000, $now + 1500))).unchanged) 'just before'
+    $r = ConvertTo-Plain ($an.Feed(80, $r.version, 1000, $now + 1501))
     Assert-Equal "$(@($r.items.text) -join ',') $($an.FeedReads)" 'new 1' 'the old one left, and nothing was read'
+}
+Test-Case 'feed: a text or a folder that could not be checked is read again after 10 seconds' {
+    # Too many keys to check gives the same answer as a check that ran out of time.
+    $many = 'a=' * ([CcDash.Analytics]::RedactMaxKeys + 1)
+    $now = Get-NowMs
+    $lines = [ordered]@{
+        text = New-UserLine -Sid S1 -Uuid fu1 -Ts ($now - 1000) -Content $many
+        folder = New-StdStepLine -Sid S1 -Ts ($now - 1000) -MsgId fu2 -Tools @(New-ToolUse 'tu1' 'Read' @{ file_path = "C:\work\$many\x.txt" })
+        # These two were checked: a secret in the name does not go away with another try.
+        secret = New-StdStepLine -Sid S1 -Ts ($now - 1000) -MsgId fu3 -Tools @(New-ToolUse 'tu2' 'Read' @{ file_path = 'C:\work\password=example\x.txt' })
+        plain = New-StdStepLine -Sid S1 -Ts ($now - 1000) -MsgId fu4 -Tools @(New-ToolUse 'tu3' 'Read' @{ file_path = 'C:\work\beta\x.txt' })
+    }
+    foreach ($what in $lines.Keys) {
+        $e = New-TestEnv
+        Add-Lines (Get-TranscriptPath $e 'S1') @($lines[$what])
+        $s = New-LoadedStore $e; [void]$s.Scan()
+        $an = [CcDash.Analytics]::new($s)
+        $r = ConvertTo-Plain ($an.Feed(80, $null, 5000, $now))
+        $x = @($r.items)[0]
+        if ($what -eq 'text') { Assert-True ($x.text.StartsWith('[hidden: ')) 'the text is hidden' }
+        else { Assert-Equal "$($x.text) $($x.hasPath) $($x.pathKey)" "x.txt True $(if ($what -eq 'plain') { 'c:\work\beta\x.txt' })" "$what`: the folder" }
+        [void]$an.Feed(80, $null, 14999, $now)
+        Assert-Equal $an.FeedReads 1 "$what`: just before"
+        [void]$an.Feed(80, $null, 15000, $now)
+        Assert-Equal $an.FeedReads $(if ($what -in 'text', 'folder') { 2 } else { 1 }) "$what`: 10 s"
+    }
+}
+Test-Case 'feed: only the sessions of the last feed stay in memory, and nothing when no page asks' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    foreach ($sid in 'S1', 'S2') { Add-Lines (Get-TranscriptPath $e $sid) @((New-UserLine -Sid $sid -Uuid "fm$sid" -Ts ($now - 1000) -Content $sid)) }
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $feed = { param([long]$Tick) $r = ConvertTo-Plain ($an.Feed(80, $null, $Tick, $now)); "$((@($r.items.text) | Sort-Object) -join ',') $($an.FeedReads)" }
+    Assert-Equal (& $feed 1000) 'S1,S2 2' 'both are read'
+    Assert-Equal (& $feed 1000) 'S1,S2 2' 'from memory'
+    $s.Sessions['S1'].Last = $now - $MS_HOUR
+    Assert-Equal (& $feed 1000) 'S2 2' 'S1 is not active'
+    $s.Sessions['S1'].Last = $now
+    Assert-Equal (& $feed 2000) 'S1,S2 3' 'S1 was not kept, S2 was'
+
+    $idle = [CcDash.Analytics]::FeedIdleMs
+    Assert-Equal $idle 600000 'the limit'
+    Assert-Equal $an.TrimFeed(2000 + $idle - 1) 2 'just before'
+    # A short answer is a request too.
+    $v = (ConvertTo-Plain ($an.Feed(80, $null, 3000, $now))).version
+    Assert-True ((ConvertTo-Plain ($an.Feed(80, $v, 4000, $now))).unchanged) 'a short answer'
+    Assert-Equal $an.TrimFeed(4000 + $idle - 1) 2 'counts from the last request'
+    # The server does it on a timer, under the store lock.
+    $srv = [CcDash.Server]::new($s, $an)
+    Assert-True ($srv.TrimFeed(4000 + $idle)) 'it had the lock'
+    Assert-Equal $an.TrimFeed(4000) 0 'nothing is left'
+    Assert-Equal (& $feed 5000000) 'S1,S2 5' 'the next request reads again'
+    $gate = [CcDash.Server].GetField('_gate', [Reflection.BindingFlags]'NonPublic,Instance').GetValue($srv)
+    $job = [powershell]::Create().AddScript({ param($Gate, $Held, $Done) [Threading.Monitor]::Enter($Gate); [void]$Held.Set(); [void]$Done.WaitOne(10000); [Threading.Monitor]::Exit($Gate) })
+    $held = [Threading.ManualResetEvent]::new($false); $done = [Threading.ManualResetEvent]::new($false)
+    $run = $job.AddArgument($gate).AddArgument($held).AddArgument($done).BeginInvoke()
+    try { Assert-True ($held.WaitOne(10000)) 'the lock is taken'; Assert-True (-not $srv.TrimFeed(5000000 + $idle)) 'not while a request has the lock' }
+    finally { [void]$done.Set(); [void]$job.EndInvoke($run); $job.Dispose() }
+    Assert-Equal $an.TrimFeed(5000000) 2 'and nothing was dropped'
+    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
+    Assert-True ($code -match '(?m)^            _trimTimer = new Timer\(_ => TrimFeed\(Environment\.TickCount64\), null, 60_000, 60_000\);') 'the timer has no condition'
+}
+Test-Case 'live: midnight, and a name that a scan finds without new rows, give the whole answer' {
+    $e = New-TestEnv
+    $e.Cfg.ExcludedSessionsPath = Join-Path $e.Root 'excluded.txt'
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-UserLine -Sid S1 -Uuid mn1 -Ts ($now - 5000) -Content 'Count the files'), (New-StdStepLine -Sid S1 -Ts ($now - 1000) -MsgId mn2))
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $midnight = [DateTimeOffset]::new([DateTime]::Today.AddDays(1)).ToUnixTimeMilliseconds()
+    $v = (ConvertTo-Plain ($an.Live($null, $null, 1000, $midnight - 2000))).version
+    Assert-True ((ConvertTo-Plain ($an.Live($null, $v, 1000, $midnight - 1))).unchanged) 'the same day'
+    Assert-True ($null -ne (ConvertTo-Plain ($an.Live($null, $v, 1000, $midnight))).sessions) 'the next day'
+
+    # The list of excluded sessions counts at once. The name comes with the next full scan, which reads no new row.
+    [IO.File]::WriteAllText($e.Cfg.ExcludedSessionsPath, "S1`n")
+    $r = ConvertTo-Plain ($an.Live($null, $null, 1000, $now))
+    Assert-Equal "$($r.sessions[0].excluded) $($r.sessions[0].name)" 'True (untitled)' 'no name yet'
+    Assert-Equal $s.Scan() 0 'no new rows'
+    $r = ConvertTo-Plain ($an.Live($null, $r.version, 1000, $now))
+    Assert-Equal @($r.sessions)[0].name 'Count the files' 'the name'
+    Assert-Equal $s.Scan() 0 'again'
+    Assert-True ((ConvertTo-Plain ($an.Live($null, $r.version, 1000, $now))).unchanged) 'and then nothing is new'
+}
+Test-Case 'live: the page counts the cache states with the clock of its rows' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $code = [regex]::Match($js, '(?s)  /\*\* Cache state recomputed.*?(?=  function ttlLabel\()').Value
+    Assert-True ($code -like '*function cacheNow(c)*function cacheCounts(sessions)*') 'the page code was found'
+    Assert-Equal ([regex]::Matches($js, '= cacheCounts\((?:lastLive\.sessions|live)\);').Count) 2 'the top line and the panel'
+    $script = Join-Path (New-TempDir) 'counts.js'
+    [IO.File]::WriteAllText($script, @"
+var assert = require('assert');
+var HOUR = 3600000, clock = 0;
+function num(v) { return typeof v === 'number' ? v : 0; }
+function nowMs() { return clock; }
+$code
+function row(name, ttl, at, live) { return { name: name, project: 'folder', live: live !== false, cache: { state: 'hot', ttlMs: ttl, expiresAt: at } }; }
+var list = [row('A', HOUR, HOUR), row('(untitled)', 300000, 300000), row('ended', 300000, 1000, false),
+  { name: 'new', live: true, cache: { state: 'none' } }, { name: 'old server', live: true }];
+function at(ms) { clock = ms; var r = cacheCounts(list); return [r.live, r.hot, r.cooling, r.cold, r.next ? r.next.name + ' ' + r.next.rem : '-'].join(' '); }
+assert.strictEqual(at(0), '4 2 0 0 folder 300000');
+assert.strictEqual(at(179999), '4 2 0 0 folder 120001');
+assert.strictEqual(at(180000), '4 1 1 0 folder 120000');
+assert.strictEqual(at(300000), '4 1 0 1 A 3300000');
+assert.strictEqual(at(3000000), '4 0 1 1 A 600000');
+assert.strictEqual(at(HOUR), '4 0 0 2 -');
+assert.strictEqual(cacheCounts(undefined).live, 0);
+"@, $Utf8)
+    $out = & node $script 2>&1
+    Assert-Equal $LASTEXITCODE 0 "node: $out"
 }
 Test-Case 'server: the version of the page reaches the live view and the feed, after the token check' {
     $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
@@ -4687,9 +4809,9 @@ Test-Case 'live: what is kept between requests gives the same answer as counting
     $anFast = [CcDash.Analytics]::new($fast); $anSlow = [CcDash.Analytics]::new($slow)
     $state = @{ now = $real; pins = [string[]]@(); last = '' }
     $text = { param($An) [CcDash.J]::ToJson($An.Live($state.pins, '', 1000, $state.now)) -replace '"version":"[^"]*",', '' -replace '"serverStart":\d+,', '' }
-    # Returns the answer. It must differ from the one before, or the change was no test of anything.
+    # Returns the answer. It must differ from the one before in more than the time, or the change was no test of anything.
     $check = {
-        param([string]$What)
+        param([string]$What, [switch]$ByChance)
         foreach ($s in $fast, $slow) { [void]$s.Scan(); [void]$s.ScanHot() }
         $a = & $text $anFast; $b = & $text $anSlow
         if ($a -cne $b) {
@@ -4701,8 +4823,9 @@ Test-Case 'live: what is kept between requests gives the same answer as counting
         Assert-True (($fast.StepList.Key -join ',') -ceq ($slow.StepList.Key -join ',')) "$What`: the order of the steps"
         Assert-True (($fast.EventList.Key -join ',') -ceq ($slow.EventList.Key -join ',')) "$What`: the order of the events"
         Assert-True (($fast.StepsOf('W').Steps.Key -join ',') -ceq ($slow.StepsOf('W').Steps.Key -join ',')) "$What`: the order in a session"
-        Assert-True ($a -cne $state.last) "$What changed something"
-        $state.last = $a
+        $shown = $a -replace '"now":\d+,', ''
+        if (-not $ByChance) { Assert-True ($shown -cne $state.last) "$What changed something" }
+        $state.last = $shown
         $a | ConvertFrom-Json -Depth 30
     }
     $card = { param($Answer, [string]$Sid) $Answer.sessions | Where-Object sid -eq $Sid }
@@ -4780,7 +4903,8 @@ Test-Case 'live: what is kept between requests gives the same answer as counting
     [void](& $check 'no reset')
 
     # Only the time moves: rates, the state of the cache, midnight, the windows, the 7-day line.
-    foreach ($ms in 30000, (4 * $MS_MIN), (50 * $MS_MIN), (3 * $MS_HOUR), (24 * $MS_HOUR), (3 * $MS_DAY), (4 * $MS_DAY)) { $state.now += $ms; $r = & $check "$ms ms later" }
+    # The first steps change the time a cache has left. What the longer ones change depends on the time of the day.
+    foreach ($ms in 30000, (4 * $MS_MIN), (50 * $MS_MIN), (3 * $MS_HOUR), (24 * $MS_HOUR), (3 * $MS_DAY), (4 * $MS_DAY)) { $state.now += $ms; $r = & $check "$ms ms later" -ByChance:($ms -gt $MS_HOUR) }
     Assert-True ($null -eq (& $card $r 'W') -and $null -ne (& $card $r 'S3')) 'past the 7-day line, except the pins'
     Add-Lines (& $path 'W') @((& $step 'W' ($state.now - 1000))); $r = & $check 'it goes on'; Assert-True ($null -ne (& $card $r 'W')) 'listed again'
 
@@ -4803,7 +4927,7 @@ Test-Case 'live: what is kept between requests gives the same answer as counting
         }
         Add-Lines (& $path $sid) @($lines)
         $state.now += $rnd.Next(1, 3 * $MS_HOUR)
-        [void](& $check "round $round")
+        [void](& $check "round $round" -ByChance)
     }
 }
 Test-Case 'live: a request does not count old sessions again, only those with a new or changed step' {
