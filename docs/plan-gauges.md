@@ -5,7 +5,7 @@
 
 ## Real readings from /usage and the status line
 
-The plan reading task (setup step 5) runs Claude Code's `/usage` command every hour. It writes the 5-hour and weekly percentages to `data/ratelimits.json`, and the weekly limits per model to `data/ratelimits-models.json`.
+The plan reading task ([setup step 5](manual-setup.md#setup-by-hand)) runs Claude Code's `/usage` command every hour. It writes the 5-hour and weekly percentages to `data/ratelimits.json`, and the weekly limits per model to `data/ratelimits-models.json`.
 
 The Claude Code CLI also sends the plan's own 5-hour and weekly percentages to a status line command (on a subscription, after the first reply in a session). The desktop app does not run status line commands. `tools/statusline.ps1` writes the percentages to the same `data/ratelimits.json` and prints a short status line. Each new reading also goes to `data/ratelimits-history.jsonl`, one JSON line with the same fields (`capturedAt`, `fiveHour`, `sevenDay`; `usedPct`, `resetsAt` and the window's own `capturedAt`, which stays at the time of a kept older reading; times in Unix ms), so the % at a past time can be looked up later. Past about 4 MB the older half is dropped. The status line script makes no network calls and reads no credentials.
 

@@ -30,7 +30,7 @@ git clone https://github.com/kriskog/coding-buddy-dashboard "$HOME\coding-buddy-
 pwsh -File "$HOME\coding-buddy-dashboard\Setup.ps1"
 ```
 
-Setup asks for the port and about each optional part, and changes only what you say yes to. Then open the dashboard: double-click `tools\Sign-In.cmd` in the dashboard folder.
+Setup asks for the port and about each optional part, and changes only what you say yes to. Then open the dashboard: double-click `tools\Sign-In.cmd` in the dashboard folder. If you said no to the start at logon, start it first with `pwsh -File .\Start-Dashboard.ps1`.
 
 - **No Git?** Download the zip of the latest release. [`SETUP.md`](SETUP.md) has the steps.
 - **Let Claude Code do it.** Paste this into a session:
@@ -39,7 +39,7 @@ Setup asks for the port and about each optional part, and changes only what you 
   Set up the dashboard from https://github.com/kriskog/coding-buddy-dashboard on this computer. Read SETUP.md in that repository, follow its steps, and ask me before each optional part.
   ```
 
-- **Only want a look?** `pwsh -File .\tools\Start-Demo.ps1` runs it on made-up data and touches nothing of yours.
+- **Only want a look?** `pwsh -File .\tools\Start-Demo.ps1` runs it on made-up data and touches nothing of yours (needs Git).
 
 ## Good to know
 
@@ -59,7 +59,8 @@ Run these in the dashboard folder.
 |---|---|
 | Open the dashboard signed in | Double-click `tools\Sign-In.cmd`, or run `pwsh -File .\tools\Open-Dashboard.ps1` |
 | See the state of each part | `pwsh -File .\Setup.ps1 -Check` |
-| Restart | `pwsh -File .\tools\Register-StartupTask.ps1 -Restart` |
+| Restart (with the logon task) | `pwsh -File .\tools\Register-StartupTask.ps1 -Restart` |
+| Restart (started by hand) | Press Ctrl+C in its window, then `pwsh -File .\Start-Dashboard.ps1` |
 | Update | `git pull`, then restart |
 | Remove | `pwsh -File .\Setup.ps1 -Uninstall` |
 
@@ -81,7 +82,7 @@ The page says "Not signed in" in a new browser or after you clear site data. Cli
 - The dashboard reads the transcripts that Claude Code already writes, and keeps a small store of counts in `data\`. It does not keep prompt or reply text.
 - The server opens no outbound connections, and the page cannot load or send anything off the computer.
 - One optional part uses the network: the plan reading task runs Claude Code's `/usage` once an hour. No prompt goes to a model.
-- The API needs a secret token, and the page answers on `localhost` only.
+- The API that reads your data needs a secret token, and the page answers on `localhost` only.
 
 [Privacy and security](docs/privacy-and-security.md) has the details and the limits.
 

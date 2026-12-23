@@ -97,7 +97,7 @@ These steps do the same without `Setup.ps1`, and explain each part.
 
 9. Optional, for a computer with more than one user: serve the dashboard over HTTPS, with `pwsh -File .\Setup.ps1 -Https`. It needs administrator rights once. See [HTTPS](privacy-and-security.md#https).
 
-After that, open the dashboard signed in. The scheduled task starts it without a browser, so use:
+After that, open the dashboard signed in. The scheduled task starts it without a browser, so double-click `tools\Sign-In.cmd`, or run:
 
 ```powershell
 pwsh -File .\tools\Open-Dashboard.ps1

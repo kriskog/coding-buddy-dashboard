@@ -11,6 +11,8 @@
 
 They can still use up the same plan limits. The plan percentages then go up, but the dashboard cannot show what used them.
 
+The dashboard reads the transcripts from `~/.claude`, or from `$env:CLAUDE_CONFIG_DIR` if you set it. Other coding agents are not supported yet.
+
 ## What the dollar amounts mean
 
 **All dollar amounts are API list prices, not what you pay.** Every value in the dashboard (session value, window value, re-cache cost, report totals) is token count × the per-token API price in `pricing.json`. It shows what the same usage would cost if you paid for it per token through the Anthropic API. With a subscription you pay a fixed price. The values only tell you how heavy the usage is, and how much of the plan's usage windows it is likely to take.
@@ -19,7 +21,7 @@ They can still use up the same plan limits. The plan percentages then go up, but
 
 
 **Live**
-- 5-hour and weekly gauges. Each window's estimated value against your budget (see below).
+- 5-hour and weekly gauges. Each window's estimated value against your budget (see [Plan gauges](plan-gauges.md)).
 - Sessions. Live sessions come from `~/.claude/sessions/<pid>.json` (only running processes), and the 30 latest sessions that ended in the last 7 days are listed too. For each session: status, model, output tokens/min, total tokens, estimated value and context size. Not listed, neither live nor ended: the run of the plan reading task, and sessions in `plugins\data` of the Claude Code folder, where plugins start their own short background runs. The totals and the reports do count those plugin sessions.
 - Resizable panels. Drag the gap between Sessions and the right column, between Changes and Activity, or above the bottom row (or focus the handle and use the arrow keys). A double-click resets it. Sizes are kept per browser; windows narrower than 1100 px have no handles.
 - Pinned sessions. "Pin" on a card keeps the session in the live list after it ends, with no time limit. If the chat goes on in a new transcript, the pin follows it. Pins are kept per browser.
