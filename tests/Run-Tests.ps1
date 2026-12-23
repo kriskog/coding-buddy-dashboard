@@ -2264,6 +2264,7 @@ Test-Case 'changes: the files of a session come from its transcript, latest firs
     $r = ConvertTo-Plain ($an.Diff('S1'))
     Assert-Equal $r.source 'transcript' 'source'; Assert-Equal $r.reason $null 'no reason'
     Assert-Equal (@($r.files).path -join ' | ') 'sub.txt | b\new.txt | a.txt | D:\other\n.ipynb' 'order and paths'
+    $r = ConvertTo-Plain ($an.Diff('S1', (@($r.files).id -join ',')))   # with all of them open
     $a = Get-ChangedFile $r 'a.txt'
     Assert-Equal @($a.hunks).Count 3 'a.txt hunks'; Assert-Equal $a.edits 2 'a.txt edits'
     Assert-Equal ($a.hunks[0].lines -join '|') ' near|-old|+new| after' 'one line of context'
@@ -2395,9 +2396,11 @@ Test-Case 'changes: long answers are shortened and say so, and the counts stay c
     # Many small edits of one file: the latest ones stay.
     Add-Lines $f @(1..700 | ForEach-Object { New-EditResultLine -Uuid "sm$_" -Ts ($T0 + 200000 + $_) -Result @{ filePath = 'C:\work\alpha\small.txt'; structuredPatch = @((New-Patch @("+edit $_"))) } })
     $s = New-LoadedStore $e; [void]$s.Scan($null)
-    $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Diff('S1', (@((ConvertTo-Plain ($an.Diff('S1'))).files).id -join ',')))
     $none = @($r.files | Where-Object { -not @($_.hunks).Count })
-    Assert-Equal $none.Count 34 'files past the limit of the whole answer have no lines'; Assert-Equal @($none | Where-Object { -not $_.shortened }).Count 0 'and say so'
+    Assert-Equal $none.Count 34 'with all files open, those past the limit of the whole answer have no lines'
+    Assert-Equal @($none | Where-Object { -not ($_.shortened -and $_.noRoom) }).Count 0 'and say so'
     Assert-Equal $r.fileTotal 62 'all files counted'; Assert-Equal @($r.files).Count 50 'file cap'
     Assert-Equal $r.add (6000 + 5000 + 700) 'all lines counted'
     $shown = 0; foreach ($x in $r.files) { foreach ($k in $x.hunks) { $shown += @($k.lines).Count } }
@@ -2408,6 +2411,298 @@ Test-Case 'changes: long answers are shortened and say so, and the counts stay c
     $small = Get-ChangedFile $r 'small.txt'
     Assert-Equal @($small.hunks).Count 300 'latest edits'; Assert-Equal $small.hunks[-1].lines[0] '+edit 700' 'the latest is last'; Assert-Equal $small.edits 700 'all edits counted'
     Assert-Equal (Get-ChangedFile $r 'f60.txt').shortened $false 'a file that fits is complete'
+}
+function Get-LineCount($File) { $n = 0; foreach ($k in $File.hunks) { $n += @($k.lines).Count }; $n }
+function New-CreateLine([string]$Uuid, [long]$Ts, [string]$Name, [int]$Lines) {
+    New-EditResultLine -Uuid $Uuid -Ts $Ts -Result @{ type = 'create'; filePath = "C:\work\alpha\$Name"; content = (1..$Lines | ForEach-Object { "row $_" }) -join "`n" }
+}
+Test-Case 'changes: only open files get lines and share the limit' {
+    $e = New-TestEnv
+    # f12 is the latest one. Each has more lines than one file may show.
+    Add-Lines (Get-TranscriptPath $e 'S1') @(1..12 | ForEach-Object { New-CreateLine "op$_" ($T0 + $_ * 1000) "f$_.txt" 400 })
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $counts = { param($r) (@($r.files) | Where-Object open | ForEach-Object { "$($_.path):$(Get-LineCount $_)" }) -join ' ' }
+    $r = ConvertTo-Plain ($an.Diff('S1'))
+    Assert-Equal (& $counts $r) 'f12.txt:300 f11.txt:300 f10.txt:300' 'no list: the first files are open'
+    $folded = @($r.files | Where-Object { -not $_.open })
+    Assert-Equal $folded.Count 9 'the others are folded'
+    Assert-Equal @($folded | Where-Object { @($_.hunks).Count -or $_.shortened -or $_.noRoom }).Count 0 'a folded file has no lines and no note'
+    Assert-Equal "$($folded[-1].add)" '400' 'but its counts'
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    Assert-True ($js -match "var OPEN_FILES = $([CcDash.Analytics]::ChangesOpenFiles), WHOLE_FILES = $([CcDash.Analytics]::ChangesMaxWhole);") 'the page has the same numbers'
+    $id = @{}; foreach ($f in $r.files) { $id[$f.path] = $f.id }
+
+    $r = ConvertTo-Plain ($an.Diff('S1', "$($id['f1.txt']),$($id['f2.txt'])"))
+    Assert-Equal (& $counts $r) 'f2.txt:300 f1.txt:300' 'files at the end of the list, when they are the open ones'
+    $r = ConvertTo-Plain ($an.Diff('S1', ''))
+    Assert-Equal (& $counts $r) '' 'an empty list: all folded'
+    $r = ConvertTo-Plain ($an.Diff('S1', ((1..8 | ForEach-Object { $id["f$_.txt"] }) -join ',')))
+    Assert-Equal (& $counts $r) 'f8.txt:300 f7.txt:300 f6.txt:300 f5.txt:300 f4.txt:300 f3.txt:300 f2.txt:200 f1.txt:0' 'the order of the list decides who gets the last lines'
+    Assert-Equal (@($r.files | Where-Object noRoom).path -join ' ') 'f1.txt' 'the one with nothing says why'
+    Assert-Equal $an.ChangesReads 1 'the transcript was read once for all of these'
+}
+Test-Case 'changes: ids in a request are checked, and unknown ones do nothing' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-CreateLine 'id1' $T0 'a.txt' 3))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $good = (ConvertTo-Plain ($an.Diff('S1'))).files[0].id
+    Assert-True ($good -cmatch '^[0-9A-F]{16}$') 'the form of an id'
+    $other = '0123456789ABCDEF'
+    $ids = { param($List, $Max = 50) ([CcDash.Analytics]::FileIds($List, $Max) | Sort-Object) -join ',' }
+    Assert-True ($null -eq [CcDash.Analytics]::FileIds([NullString]::Value, 50)) 'no list'
+    Assert-Equal (& $ids "$other,,$other,x,$($other.ToLower()),${other}0,..\$other,C:\work\alpha\a.txt,$other`n") $other 'only what looks like an id, once'
+    Assert-Equal @([CcDash.Analytics]::FileIds(((1..6 | ForEach-Object { '{0:X16}' -f $_ }) -join ','), 5)).Count 0 'a list that is too long counts as empty'
+    Assert-Equal @([CcDash.Analytics]::FileIds(((1..5 | ForEach-Object { '{0:X16}' -f $_ }) -join ','), 5)).Count 5 'one at the limit does not'
+    foreach ($bad in $other, 'C:\work\alpha\a.txt', '..\..\a', ('A' * 100000)) {
+        $r = ConvertTo-Plain ($an.Diff('S1', $bad, $bad))
+        Assert-Equal "$(@($r.files).Count) $($r.files[0].open) $($r.files[0].all) $(Get-LineCount $r.files[0])" '1 False False 0' "ignored: $($bad.Substring(0, [Math]::Min(20, $bad.Length)))"
+    }
+    Assert-Equal $an.ChangesReads 1 'and no read for them'
+    Assert-Equal (Get-LineCount (ConvertTo-Plain ($an.Diff('S1', "$other,$good"))).files[0]) 3 'the known one still counts'
+    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')).Contains('_an.Changes(target, q["open"], q["all"])')) 'the route passes both lists'
+}
+Test-Case 'changes: a file shown whole has all its lines, outside the limits, up to a cap of its own' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $cap = [CcDash.Analytics]::ChangesMaxWholeLines
+    Add-Lines $f @((New-CreateLine 'wh1' $T0 'huge.txt' ($cap + 500)))
+    Add-Lines $f @(1..900 | ForEach-Object { New-EditResultLine -Uuid "wm$_" -Ts ($T0 + 1000 + $_) -Result @{ filePath = 'C:\work\alpha\many.txt'; structuredPatch = @((New-Patch @("+edit $_"))) } })
+    # Enough other files to push the lines of the old ones out of what the reader keeps: older ones that are not in the list, and
+    # newer ones that keep as much as one file can.
+    Add-Lines $f @(1..10 | ForEach-Object { New-CreateLine "wa$_" ($T0 - 10000 + $_) "a$_.txt" 600 })
+    Add-Lines $f @(foreach ($n in 1..45) { foreach ($k in 0, 1) { New-CreateLine "wo$n-$k" ($T0 + 10000 + 2 * $n + $k) "o$n.txt" 599 } })
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $id = @{}; foreach ($x in (ConvertTo-Plain ($an.Diff('S1'))).files) { $id[$x.path] = $x.id }
+    $many = $id['many.txt']; $huge = $id['huge.txt']
+    $r = ConvertTo-Plain ($an.Diff('S1', $many))
+    $m = Get-ChangedFile $r 'many.txt'
+    Assert-Equal "$(Get-LineCount $m) $($m.shortened) $($m.noRoom)" '0 True False' 'not kept, and not because of the other open files'
+
+    $open = @((38..45 | ForEach-Object { $id["o$_.txt"] }) + $many + $huge) -join ','
+    $r = ConvertTo-Plain ($an.Diff('S1', $open, "$many,$huge"))
+    $m = Get-ChangedFile $r 'many.txt'; $h = Get-ChangedFile $r 'huge.txt'
+    Assert-Equal "$(Get-LineCount $m) $($m.shortened) $($m.all)" '900 False True' 'all edits'
+    Assert-Equal "$($m.hunks[0].lines[0]) $($m.hunks[-1].lines[0])" '+edit 1 +edit 900' 'oldest first'
+    Assert-Equal "$(Get-LineCount $h) $($h.shortened) $($h.add)" "$cap True $($cap + 500)" 'the cap, and the file says so'
+    $rest = 0; foreach ($x in $r.files) { if (-not $x.all) { $rest += Get-LineCount $x } }
+    Assert-Equal $rest 2000 'the other open files still have the whole limit'
+    Assert-Equal $an.ChangesReads 2 'one more read, for both files'
+
+    # A new edit of another file: the list is read again, the whole files are not. An edit of the file itself: both.
+    [void]$an.Diff('S1', $many, "$many,$huge"); [void]$an.Diff('S1', $many, $many)
+    Assert-Equal $an.ChangesReads 2 'cached'
+    Add-Lines $f @((New-CreateLine 'wn1' ($T0 + 20000) 'next.txt' 2))
+    Start-Sleep -Milliseconds 4100
+    $r = ConvertTo-Plain ($an.Diff('S1', $many, $many))
+    Assert-Equal "$($r.files[0].path) $(Get-LineCount (Get-ChangedFile $r 'many.txt')) $($an.ChangesReads)" 'next.txt 900 3' 'another file changed'
+    Add-Lines $f @((New-EditResultLine -Uuid 'wn2' -Ts ($T0 + 21000) -Result @{ filePath = 'C:\work\alpha\many.txt'; structuredPatch = @((New-Patch @('+edit 901'))) }))
+    Start-Sleep -Milliseconds 4100
+    $r = ConvertTo-Plain ($an.Diff('S1', $many, $many))
+    Assert-Equal "$($r.files[0].hunks[-1].lines[0]) $(Get-LineCount $r.files[0]) $($an.ChangesReads)" '+edit 901 901 5' 'the file itself changed'
+    # Whole for one request changes nothing for the next one.
+    $m = Get-ChangedFile (ConvertTo-Plain ($an.Diff('S1', $many))) 'many.txt'
+    Assert-Equal "$($m.all) $($m.shortened)" 'False True' 'latest lines again'
+    Assert-True ((Get-LineCount $m) -le 300) 'with the limit per file'
+}
+Test-Case 'changes: secrets are masked and long lines cut in a file shown whole' {
+    $e = New-TestEnv
+    $begin = '-----BEGIN ' + 'PRIVATE KEY-----'; $end = '-----END ' + 'PRIVATE KEY-----'
+    $text = @('DB_PASSWORD=hunter2'; 1..700 | ForEach-Object { "row $_" }; 'x' * 5000; $begin; 1..50 | ForEach-Object { "made-up-body-$_" }; $end; 'DB_PASSWORD=hunter3'; 'after') -join "`n"
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-EditResultLine -Uuid 'wk1' -Ts $T0 -Result @{ type = 'create'; filePath = 'C:\work\alpha\k.txt'; content = $text }))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $id = (ConvertTo-Plain ($an.Diff('S1'))).files[0].id
+    $diff = $an.Diff('S1', $id, $id)
+    $lines = @((ConvertTo-Plain $diff).files[0].hunks[0].lines)
+    Assert-Equal "$($lines[0]) $($lines[1])" '+DB_PASSWORD=[redacted] +row 1' 'the first line'
+    Assert-Equal $lines[701].Length 1001 'long line cut'
+    Assert-Equal ($lines[702..704] -join '|') '+[redacted]|+DB_PASSWORD=[redacted]|+after' 'the last lines'
+    Assert-True ([CcDash.J]::ToJson($diff) -notmatch 'hunter|made-up-body') 'no secret in the answer'
+}
+Test-Case 'changes: the page asks for the lines of open files, and shows loading, notes and whole files' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $dom = [regex]::Match($js, '(?s)  function h\(tag, props\).*?(?=  function setClass\()').Value -replace '(?s)  function s\(tag, attrs\).*?(?=  function applyProps\()'
+    $poller = [regex]::Match($js, '(?s)  var pollers = \[\];.*?(?=  // ---------- view switching)').Value
+    $panel = [regex]::Match($js, '(?s)  // ----- changes of a session:.*?(?=  function renderDiff\()').Value
+    Assert-True ($dom -and $poller -and $panel -like '*function renderChanges(d, sid)*') 'the page code was found'
+    $script = Join-Path (New-TempDir) 'panel.js'
+    [IO.File]::WriteAllText($script, @"
+var assert = require('assert');
+// ----- a small page -----
+function El(tag) { this.tagName = tag.toUpperCase(); this.kids = []; this.attrs = {}; this.on = {}; this.className = ''; this.scrollTop = 0; this.style = {}; }
+El.prototype = {
+  get firstChild() { return this.kids[0] || null; },
+  get textContent() { return this.kids.map(function (k) { return typeof k === 'string' ? k : k.textContent; }).join(''); },
+  set textContent(t) { this.kids = [t]; },
+  get open() { return 'open' in this.attrs; },
+  appendChild: function (c) { if (c.tagName === '#FRAG') { this.kids = this.kids.concat(c.kids); } else this.kids.push(c); return c; },
+  removeChild: function (c) { this.kids.splice(this.kids.indexOf(c), 1); if (c instanceof El && c.contains(document.activeElement)) document.activeElement = null; },
+  setAttribute: function (k, v) { this.attrs[k] = v; }, getAttribute: function (k) { return k in this.attrs ? this.attrs[k] : null; },
+  hasAttribute: function (k) { return k in this.attrs; }, removeAttribute: function (k) { delete this.attrs[k]; },
+  addEventListener: function (n, f) { this.on[n] = f; },
+  contains: function (e) { return e === this || this.kids.some(function (k) { return k instanceof El && k.contains(e); }); },
+  querySelectorAll: function (c) { var out = []; this.kids.forEach(function (k) { if (k instanceof El) { if ((' ' + k.className + ' ').indexOf(' ' + c.slice(1) + ' ') >= 0) out.push(k); out = out.concat(k.querySelectorAll(c)); } }); return out; },
+  querySelector: function (c) { return this.querySelectorAll(c)[0] || null; },
+  focus: function () { document.activeElement = this; },
+  // As a browser does it: the handler first, then the fold.
+  click: function () { this.focus(); this.on.click(); }
+};
+var els = {}, document = { activeElement: null, createElement: function (t) { return new El(t); }, createTextNode: function (t) { return t; }, createDocumentFragment: function () { return new El('#frag'); } };
+function `$(id) { return els[id] || (els[id] = new El('div')); }
+function num(v) { return typeof v === 'number' ? v : 0; }
+function fmtInt(v) { return String(v); }
+function dayKey() { return 'day'; }
+function hhmm() { return '10:00'; }
+function nowMs() { return 1; }
+function shortPath(p) { return p; }
+var authFailed = false, lastLive = null, sid = 'S 1';
+function liveActive() { return true; }
+function effectiveSid() { return sid; }
+function findSession() { return null; }
+function rowHidden() { return false; }
+function setTimeout() { return 0; }   // no poll by itself: the test says when
+function clearTimeout() { }
+var asked = [];
+function getJson(url) { return new Promise(function (ok, fail) { asked.push({ url: url, ok: ok, fail: fail }); }); }
+function renderDiff(d, s) { renderChanges(d, s); }
+$dom
+$poller
+$panel
+// ----- a server with files a to e; "limit" is how many open files get lines -----
+var names = ['a', 'b', 'c', 'd', 'e'], limit = 9;
+function answer(url) {
+  var q = {}; url.split('?')[1].split('&').forEach(function (p) { var i = p.indexOf('='); q[p.slice(0, i)] = p.slice(i + 1); });
+  var open = 'open' in q ? q.open.split(',') : names.slice(0, 3), all = (q.all || '').split(','), left = limit;
+  return { source: 'transcript', fileTotal: names.length, add: 1, del: 0, files: names.map(function (n) {
+    var whole = all.indexOf(n) >= 0, isOpen = whole || open.indexOf(n) >= 0, room = whole || (isOpen && left-- > 0);
+    return { id: n, path: n + '.txt', file: n, add: 1, del: 0, edits: 1, ts: 1, tag: null, open: isOpen, all: whole, noRoom: isOpen && !room, shortened: isOpen && !(whole && n !== 'e'),
+      hunks: room ? [{ ts: 1, lines: whole ? ['+' + n + ' old', '+' + n + ' new'] : ['+' + n + ' new'] }] : [] };
+  }) };
+}
+function tick() { return new Promise(function (ok) { setImmediate(ok); }); }
+async function reply() { var r = asked.shift(); r.ok(answer(r.url)); await tick(); return r.url; }
+function box(n) { return `$('diff-body').querySelectorAll('.ch-file').filter(function (b) { return b.firstChild.attrs['data-file'] === n; })[0]; }
+function code(n) { return box(n).querySelector('.ch-code').textContent; }
+function toggle(n) { var b = box(n); b.firstChild.click(); if (b.open) delete b.attrs.open; else b.attrs.open = ''; }
+function openOnes() { return `$('diff-body').querySelectorAll('.ch-file').filter(function (b) { return b.open; }).map(function (b) { return b.firstChild.attrs['data-file']; }).join(''); }
+var base = '/api/diff?sid=S%201';
+
+(async function () {
+  // The first request names no files. The answer opens the first three, and needs no second request.
+  diffPoller.kick();
+  assert.strictEqual(await reply(), base);
+  assert.strictEqual(openOnes(), 'abc');
+  assert.strictEqual(asked.length, 0, 'no request without a reason');
+  assert.ok(/a new/.test(code('a')) && code('d') === '', 'a folded file has no lines on the page and no note');
+  assert.strictEqual(diffUrl('S 1'), base + '&open=a,b,c');
+  assert.strictEqual(diffUrl('other'), '/api/diff?sid=other', 'the files of one session are not named for another');
+
+  // Open: at once a request, and "Loading" until it is there. Place and focus stay.
+  `$('diff-body').scrollTop = 70;
+  toggle('d');
+  assert.strictEqual(code('d'), 'Loading…');
+  assert.strictEqual(asked.length, 1);
+  assert.strictEqual(await reply(), base + '&open=a,b,c,d');
+  assert.ok(/d new/.test(code('d')));
+  assert.ok(`$('diff-body').scrollTop === 70 && document.activeElement === box('d').firstChild, 'scroll place and focus');
+
+  // Fold: the lines go at once, and the server hears of it.
+  toggle('a');
+  assert.strictEqual(code('a'), '');
+  assert.strictEqual(await reply(), base + '&open=b,c,d');
+  assert.ok(openOnes() === 'bcd' && code('a') === '');
+
+  // An answer for an older set does not replace what is there: the new request follows by itself.
+  diffPoller.kick();
+  toggle('e');
+  var before = box('b');
+  assert.strictEqual(await reply(), base + '&open=b,c,d');
+  assert.ok(box('b') === before && code('e') === 'Loading…', 'the old answer was not drawn');
+  assert.strictEqual(await reply(), base + '&open=b,c,d,e');
+  assert.ok(/e new/.test(code('e')));
+  // Fold and open again before an answer: the lines come back, though the answer is the same as the last one drawn.
+  toggle('e'); toggle('e');
+  assert.strictEqual(code('e'), 'Loading…');
+  await reply(); while (asked.length) await reply();
+  assert.ok(/e new/.test(code('e')));
+  // A poll with nothing new draws nothing.
+  before = box('b'); diffPoller.kick(); await reply();
+  assert.ok(box('b') === before && !asked.length);
+
+  // All lines of one file. The focus stays on the button.
+  assert.ok(/^Shortened: only the latest changes/.test(code('c')));
+  var more = box('c').querySelector('.ch-more');
+  assert.strictEqual(more.textContent, 'Show all lines');
+  more.click(); more.click();
+  assert.strictEqual(more.textContent, 'Loading…');
+  assert.strictEqual(asked.length, 1, 'a second click does nothing');
+  assert.strictEqual(await reply(), base + '&open=b,c,d,e&all=c');
+  assert.ok(/^All changes of this file are shown\. Show fewer lines/.test(code('c')) && /c old/.test(code('c')));
+  assert.strictEqual(document.activeElement, box('c').querySelector('.ch-more'));
+  box('e').querySelector('.ch-more').click(); await reply();
+  assert.ok(/^Shortened: only the latest 2 lines of this file/.test(code('e')), 'even all lines can be cut');
+  // Back with the button, and back by folding.
+  box('c').querySelector('.ch-more').click();
+  assert.strictEqual(await reply(), base + '&open=b,c,d,e&all=e');
+  assert.ok(!/c old/.test(code('c')));
+  toggle('e'); await reply(); toggle('e');
+  assert.strictEqual(await reply(), base + '&open=b,c,d,e');
+
+  // No room: the note says what to do. Folding another file gives it the lines.
+  limit = 3; diffPoller.kick(); await reply();
+  assert.strictEqual(code('e'), 'Not shown: the open files are at the limit of lines. Fold another file, or use "Show all lines". Show all lines');
+  assert.strictEqual(asked.length, 0, 'the same request again would not help');
+  toggle('b'); await reply();
+  assert.ok(/e new/.test(code('e')));
+  assert.ok(/too many changes/.test(changeNote({ shortened: true, open: true, hunks: [] }).text), 'lines that the reader did not keep');
+
+  // A file that is new at the top starts open, so its lines follow at once. One that left the list is not named any more.
+  limit = 9; names = ['n', 'a', 'b', 'c', 'd']; diffPoller.kick();
+  assert.strictEqual(await reply(), base + '&open=c,d,e');
+  assert.strictEqual(code('n'), 'Loading…');
+  assert.strictEqual(await reply(), base + '&open=n,c,d');
+  assert.ok(/n new/.test(code('n')) && !asked.length);
+
+  // Past the limit of whole files, the oldest choice goes back.
+  'nabcdx'.split('').forEach(function (n) { showWhole(n, true); });
+  assert.strictEqual(changeFolds.all.join(''), 'abcdx');
+
+  // Another session starts afresh, and a late answer for the first one is dropped.
+  asked = []; diffPoller.busy = false; diffPoller.again = false;
+  diffPoller.kick(); sid = 'S2'; diffPoller.kick();
+  before = box('n'); await reply();
+  assert.strictEqual(box('n'), before);
+  names = ['a', 'b', 'c', 'd'];
+  assert.strictEqual(await reply(), '/api/diff?sid=S2');
+  assert.ok(openOnes() === 'abc' && !changeFolds.all.length);
+  console.log('ok');
+})().catch(function (e) { console.log(e.stack); process.exit(1); });
+"@, $Utf8)
+    $out = @(node $script 2>&1)
+    Assert-Equal "$($out[-1])" 'ok' "node: $($out -join ' ')"
+}
+Test-Case 'changes: a hidden file stays out when the request names it, open or whole' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-CreateLine 'hf1' $T0 'mine.txt' 3), (New-CreateLine 'hf2' ($T0 + 1000) '..\beta\hushed.txt' 400))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $ids = @((ConvertTo-Plain ($an.Diff('S1'))).files).id -join ','
+    $diff = [CcDash.J]::ToJson($an.Diff('S1', $ids, $ids))
+    Assert-True ($diff -like '*hushed.txt*row 400*') 'the server sends it'
+    $mask = [regex]::Match((Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')), '(?s)  function privacyEntry\(root, sid\).*?(?=  /\*\* Shows a change at once)').Value
+    $script = Join-Path (New-TempDir) 'hidden.js'
+    [IO.File]::WriteAllText($script, @"
+function num(v) { return typeof v === 'number' && isFinite(v) ? v : 0; }
+var HIDDEN = '-', privacy = { R: { on: true, hideProject: true, projectKey: 'c:\\work\\beta', below: true } };
+$mask
+var d = applyPrivacy('/api/diff?sid=S1&open=$ids&all=$ids', $diff);
+console.log(d.files.map(function (f) { return f.path; }).join() + ' ' + d.fileTotal + ' ' + d.add + ' ' + (JSON.stringify(d).indexOf('hushed') < 0));
+"@, $Utf8)
+    Assert-Equal "$(@(node $script 2>&1) -join ' ')" 'mine.txt 1 3 true' 'the page leaves it out'
 }
 Test-Case 'changes: no changes, an unknown session and a deleted transcript each give a clear answer' {
     $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'

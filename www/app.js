@@ -1112,8 +1112,10 @@
   }
 
   // ----- changes of a session: from its transcript, or a Git diff in a trusted folder -----
-  var OPEN_FILES = 3;
-  var changeFolds = { sid: null, open: {} };
+  // Files that start open, and files that can show all their lines at the same time. The server has the same numbers.
+  var OPEN_FILES = 3, WHOLE_FILES = 5;
+  // list: the ids of the files on the page. all: the ids of the files that show all their lines, oldest choice first.
+  var changeFolds = { sid: null, open: {}, all: [], list: [] };
   var lastDiffSig = '';
   var diffShownSid = null;
   var diffPoller = makePoller({
@@ -1122,19 +1124,33 @@
       var sid = effectiveSid();
       if (!sid) { if (lastLive) renderDiffMsg('No session to show. Start Claude Code in any folder.', '', null); return null; }
       if (hiddenDiff(sid)) return null;
-      return '/api/diff?sid=' + encodeURIComponent(sid);
+      return diffUrl(sid);
     },
     render: function (d, url) {
       var sid = effectiveSid();
-      if (!sid || url !== '/api/diff?sid=' + encodeURIComponent(sid)) return; // stale: the selection changed
-      if (!hiddenDiff(sid)) renderDiff(d, sid);
+      if (!sid || url !== diffUrl(sid)) return; // stale: the selection changed, or a file was opened or folded
+      if (hiddenDiff(sid)) return;
+      renderDiff(d, sid);
+      // A file that came into the list can start open, and one that left it (a project was hidden) leaves room for others.
+      if (url !== diffUrl(sid) && (d.files || []).some(waitsForLines)) diffPoller.kick();
     },
     onError: function (e, url) {
       var sid = effectiveSid();
-      if (!sid || url !== '/api/diff?sid=' + encodeURIComponent(sid)) return;
+      if (!sid || url !== diffUrl(sid)) return;
       if (diffShownSid !== sid) renderDiffMsg('Changes unavailable (' + (e && e.message ? e.message : 'error') + ').', sessionWho(sid), sid);
     }
   });
+
+  /** The request for a session. It names the open files, because only those get lines. Until the page knows the files, it
+      names none, and the server takes the first ones. */
+  function diffUrl(sid) {
+    var url = '/api/diff?sid=' + encodeURIComponent(sid), c = changeFolds;
+    if (c.sid !== sid || !c.list.length) return url;
+    var all = c.list.filter(function (id) { return c.open[id] && c.all.indexOf(id) >= 0; });
+    return url + '&open=' + c.list.filter(function (id) { return c.open[id]; }).join(',') + (all.length ? '&all=' + all.join(',') : '');
+  }
+  /** An open file that has no lines in this answer, and can have them in the next one. */
+  function waitsForLines(f) { return !!changeFolds.open[f.id] && (!f.open || f.noRoom); }
 
   function hiddenDiff(sid) {
     var x = findSession(sid);
@@ -1172,15 +1188,64 @@
     return [h('span', { class: 'pos', text: '+' + fmtInt(add) }), ' ', h('span', { class: 'neg', text: '−' + fmtInt(del) })];
   }
 
-  /** One file of the transcript view: a block that folds, with a hunk for each change. */
+  /** Opens or folds a file. A folded one goes back to its latest lines. */
+  function foldFile(id, open) {
+    changeFolds.open[id] = open;
+    if (!open) changeFolds.all = changeFolds.all.filter(function (x) { return x !== id; });
+    lastDiffSig = '';   // the file has no lines now, so also draw an answer that is the same as before
+    diffPoller.kick();
+  }
+  /** Shows all lines of a file, or only the latest ones again. Past the limit, the oldest choice goes back to its latest lines. */
+  function showWhole(id, whole) {
+    changeFolds.all = changeFolds.all.filter(function (x) { return x !== id; });
+    if (whole) changeFolds.all = changeFolds.all.concat(id).slice(-WHOLE_FILES);
+    lastDiffSig = '';
+    diffPoller.kick();
+  }
+
+  /** What an open file says above its lines, or null: { text, warn, button }. */
+  function changeNote(f) {
+    var hunks = f.hunks || [];
+    if (f.all) {
+      var n = hunks.reduce(function (sum, k) { return sum + (k.lines || []).length; }, 0);
+      return { text: f.shortened ? 'Shortened: only the latest ' + fmtInt(n) + ' lines of this file are shown. The counts cover all of them.' : 'All changes of this file are shown.',
+        warn: f.shortened, button: 'Show fewer lines' };
+    }
+    if (!f.shortened) return null;
+    return { warn: true, button: 'Show all lines', text: hunks.length
+      ? 'Shortened: only the latest changes of this file are shown. The counts cover all of them.'
+      : f.noRoom
+        ? 'Not shown: the open files are at the limit of lines. Fold another file, or use "Show all lines".'
+        : 'Not shown: this session has too many changes to keep the older ones ready. Use "Show all lines" to read them.' };
+  }
+
+  function changeLines(f) {
+    if (!f.open) return h('div', { class: 'ch-wait', text: 'Loading…' });
+    var note = changeNote(f), btn = null;
+    if (note) {
+      btn = h('button', { type: 'button', class: 'text-btn ch-more', 'data-file': f.id }, note.button);
+      btn.addEventListener('click', function () {
+        if (btn.getAttribute('aria-busy')) return;
+        btn.setAttribute('aria-busy', 'true');
+        setText(btn, 'Loading…');
+        showWhole(f.id, !f.all);
+      });
+    }
+    return [note ? h('div', { class: note.warn ? 'ch-short' : 'ch-wait' }, note.text, ' ', btn) : null,
+      h('div', { class: 'ch-lines' }, (f.hunks || []).map(function (k) {
+        return h('div', { class: 'ch-hunk', title: 'Changed at ' + hhmm(k.ts) }, (k.lines || []).map(function (l) {
+          var c = l.charAt(0);
+          return h('div', { class: c === '+' ? 'l-add' : c === '-' ? 'l-del' : null, text: l });
+        }));
+      }))];
+  }
+
+  /** One file of the transcript view: a block that folds, with a hunk for each change. A folded one has no lines on the page. */
   function changedFile(f, open, onFold) {
     var path = String(f.path || f.file || '');
     var shown = shortPath(path);
     var cut = Math.max(shown.lastIndexOf('\\'), shown.lastIndexOf('/')) + 1;
     var at = (dayKey(f.ts) === dayKey(nowMs()) ? '' : dayKey(f.ts) + ' ') + hhmm(f.ts);
-    var note = !f.shortened ? '' : (f.hunks || []).length
-      ? 'Shortened: only the latest changes of this file are shown. The counts cover all of them.'
-      : 'Not shown: the panel is at its limit of lines. The counts cover all changes of this file.';
     var head = h('summary', { 'data-file': f.id },
       h('span', { class: 'ch-path', title: f.file },
         cut ? h('span', { class: 'ch-dir', text: shown.slice(0, cut) }) : null,
@@ -1188,18 +1253,14 @@
       f.tag ? h('span', { class: 'ch-tag', text: f.tag }) : null,
       h('span', { class: 'ch-ad' }, addDel(f.add, f.del)),
       h('span', { class: 'ch-time', title: 'Last change. ' + fmtInt(f.edits) + (f.edits === 1 ? ' edit' : ' edits') + ' in this session', text: at }));
-    var lines = h('div', { class: 'ch-lines' }, (f.hunks || []).map(function (k) {
-      return h('div', { class: 'ch-hunk', title: 'Changed at ' + hhmm(k.ts) }, (k.lines || []).map(function (l) {
-        var c = l.charAt(0);
-        return h('div', { class: c === '+' ? 'l-add' : c === '-' ? 'l-del' : null, text: l });
-      }));
-    }));
-    var box = h('details', { class: 'ch-file', open: open }, head,
-      h('div', { class: 'ch-code' },
-        note ? h('div', { class: 'ch-short', text: note }) : null,
-        lines));
+    var code = h('div', { class: 'ch-code' }, open ? changeLines(f) : null);
+    var box = h('details', { class: 'ch-file', open: open }, head, code);
     // Comes before the fold itself, also for the keyboard.
-    head.addEventListener('click', function () { onFold(f.id, !box.open); });
+    head.addEventListener('click', function () {
+      var opens = !box.open;
+      replace(code, opens ? changeLines({ id: f.id }) : null);
+      onFold(f.id, opens);
+    });
     return box;
   }
 
@@ -1216,11 +1277,12 @@
     if (total) replace(meta, fmtInt(total) + (total === 1 ? ' file ' : ' files '), addDel(d.add, d.del), who ? ' · ' + who : '');
     else setText(meta, who);
     setTitle(meta, who);
-    if (changeFolds.sid !== sid) { changeFolds = { sid: sid, open: {} }; body.scrollTop = 0; }
+    if (changeFolds.sid !== sid) { changeFolds = { sid: sid, open: {}, all: [], list: [] }; body.scrollTop = 0; }
     var folds = changeFolds.open;
     var keep = body.scrollTop;
     var active = document.activeElement;
     var focused = active && body.contains(active) ? active.getAttribute('data-file') : null;
+    var onButton = focused !== null && active.tagName === 'BUTTON';
     var frag = document.createDocumentFragment();
     frag.appendChild(h('div', { class: 'ch-note', text: 'Shows what Claude changed with its edit tools in this session. Other changes in the folder are not shown.' }));
     if (!files.length) {
@@ -1229,12 +1291,13 @@
         : h('div', { class: 'empty' }, h('strong', { text: 'No file changes in this session' }), 'They show up here when Claude edits or writes a file.'));
     }
     var toFocus = null;
+    changeFolds.list = files.map(function (f) { return f.id; });
     files.forEach(function (f, i) {
       // The first files start open. After that a file keeps its state, also when it moves down in the list.
       // The id, not the path: the path can have a masked part, and two files can then look the same.
       if (folds[f.id] === undefined) folds[f.id] = i < OPEN_FILES;
-      var box = changedFile(f, folds[f.id], function (id, open) { folds[id] = open; });
-      if (focused !== null && f.id === focused) toFocus = box.firstChild;
+      var box = changedFile(f, folds[f.id], foldFile);
+      if (focused !== null && f.id === focused) toFocus = (onButton && box.querySelector('.ch-more')) || box.firstChild;
       frag.appendChild(box);
     });
     if (d.cut) {
