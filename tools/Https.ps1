@@ -115,6 +115,8 @@ $script:HttpsElevatedBody = @'
     # Not a certificate that a port still uses. So the binding of an own old part is deleted before this is called.
     function Remove-DashCert([string[]]$Thumbs, [string]$Keep) {
         $bindings = Show-DashHttp 'sslcert'
+        # Without the list, every certificate would look unused.
+        if ($LASTEXITCODE -ne 0) { return }
         foreach ($t in Select-DashUnbound $Thumbs $bindings | Where-Object { $_ -ne $Keep }) {
             foreach ($store in 'My', 'Root') {
                 $path = "Cert:\LocalMachine\$store\$t"

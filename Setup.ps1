@@ -535,12 +535,19 @@ function Stop-Https([string]$Text) {
     if ($taskOurs) { $script:StartAtLogon = $stopped }
 }
 # A new certificate or address needs a restart, as a new port does.
+$startAsked = [bool]$StartAtLogon   # not only for HTTPS
 if ($httpsTodo -in 'adopt', 'make' -and $taskOurs) { $StartAtLogon = $true }
 
 # Everything that can refuse comes first, so a refusal leaves nothing half done.
 if ($StartAtLogon) {
     if ((Get-TaskState $TaskName $startScript) -eq 'other') { throw "The task '$TaskName' belongs to a dashboard in another folder. Run that folder's Setup.ps1 -Uninstall first." }
-    if ((Test-InstanceRunning $dataDir) -and -not (Test-Stoppable)) { throw 'The dashboard runs already, started by hand. Press Ctrl+C in its window, then run this again.' }
+    if ((Test-InstanceRunning $dataDir) -and -not (Test-Stoppable)) {
+        $byHand = 'The dashboard runs already, started by hand. Press Ctrl+C in its window, then run this again.'
+        if ($startAsked) { throw $byHand }
+        # Only HTTPS needs the restart: without it, the dashboard keeps running as it is.
+        Stop-Https $byHand
+        $StartAtLogon = $false
+    }
 }
 # The step as administrator binds the certificate only while nothing listens on the port: a program that is there
 # already could be another account's. So the dashboard is stopped first, and that must be possible.
