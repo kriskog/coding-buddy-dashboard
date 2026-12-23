@@ -574,7 +574,7 @@
   }
 
   // ----- plan gauges (P3) -----
-  var NO_ANCHOR_TIP = ' For the real weekly reset and %, run one Claude Code CLI session with the status line (README, setup step 5).';
+  var NO_ANCHOR_TIP = ' For the real weekly reset and %, run one Claude Code CLI session with the status line (docs/manual-setup.md, step 5).';
   function gaugeModel(w, budgetKey, anchorOk, isFive) {
     if (!w || !w.active) {
       return { idle: true, title: 'No step in the last 5 hours. A new 5-hour window starts with the next step.' };
@@ -614,7 +614,7 @@
           (capped ? ' That would go over 100 %, which the plan has not reported, so the budget is likely off ' +
             '(use on claude.ai, the phone or another computer counts in the plan but not here). The gauge shows the reading ' +
             'and the value since it until the next reading.' : '')
-        : 'Estimate: value as a percent of ' + budgetNote + '. Real readings come from the plan reading task or the status line script (README).';
+        : 'Estimate: value as a percent of ' + budgetNote + '. Real readings come from the plan reading task or the status line script (docs/plan-gauges.md).';
       return {
         pct: (real && !afterReset ? '' : '~') + fmtPct(p, p < 10 ? 1 : 0) + (capped ? '+' : ''), tone: p >= 90 ? 'danger' : p >= 75 ? 'warn' : '',
         val: fmtUsd(w.valueUsd) + (hasBudget && !weighted ? ' / ' + fmtUsd(w.budgetUsd) : ''),
@@ -633,7 +633,7 @@
     }
     return {
       val: fmtUsd(w.valueUsd), foot: (isFive ? hhmm(w.start) + '–' + hhmm(w.end) + ', ' : '') + resets,
-      title: tip + ' To show the percentage used, set up the plan reading task or the status line (README, setup step 5), or set ' + budgetKey + ' in config.local.json.' +
+      title: tip + ' To show the percentage used, set up the plan reading task or the status line (docs/manual-setup.md, step 5), or set ' + budgetKey + ' in config.local.json.' +
         (anchorOk ? '' : NO_ANCHOR_TIP)
     };
   }

@@ -1,0 +1,71 @@
+# What the dashboard shows
+
+[Back to the README](../README.md).
+
+## What is covered
+
+**This works with Claude Code sessions only. It does not read Claude chats or Cowork.**
+
+- **Shown:** Claude Code sessions that run on this computer, in the terminal, in VS Code or in the Code tab of the Claude desktop app.
+- **Not shown:** chats on claude.ai, in the desktop app or on the phone, Cowork sessions, and Claude Code sessions that run in the cloud. Their messages, tokens and value do not appear anywhere in the dashboard.
+
+They can still use up the same plan limits. The plan percentages then go up, but the dashboard cannot show what used them.
+
+## What the dollar amounts mean
+
+**All dollar amounts are API list prices, not what you pay.** Every value in the dashboard (session value, window value, re-cache cost, report totals) is token count × the per-token API price in `pricing.json`. It shows what the same usage would cost if you paid for it per token through the Anthropic API. With a subscription you pay a fixed price. The values only tell you how heavy the usage is, and how much of the plan's usage windows it is likely to take.
+
+## The views
+
+
+**Live**
+- 5-hour and weekly gauges. Each window's estimated value against your budget (see below).
+- Sessions. Live sessions come from `~/.claude/sessions/<pid>.json` (only running processes), and the 30 latest sessions that ended in the last 7 days are listed too. For each session: status, model, output tokens/min, total tokens, estimated value and context size. Not listed, neither live nor ended: the run of the plan reading task, and sessions in `plugins\data` of the Claude Code folder, where plugins start their own short background runs. The totals and the reports do count those plugin sessions.
+- Resizable panels. Drag the gap between Sessions and the right column, between Changes and Activity, or above the bottom row (or focus the handle and use the arrow keys). A double-click resets it. Sizes are kept per browser; windows narrower than 1100 px have no handles.
+- Pinned sessions. "Pin" on a card keeps the session in the live list after it ends, with no time limit. If the chat goes on in a new transcript, the pin follows it. Pins are kept per browser.
+- Incognito sessions. Click a session, then "Incognito", to show it under your own name, project, folder, description and amount (an empty amount or folder is hidden). Untick a field to show its real value; "Show the real amount in reports" keeps the amount hidden only in the live view. It covers the chat and its forks on the cards, in the session panel, in the prompt cache list and in the reports. The Changes panel, activity feed and edited files leave them out completely. "Also hide the real project" covers the project's folder and every folder below it, also for other sessions in it. The form names the folder. For a drive root or your home folder the box starts unticked, because it would hide every project below. A choice saved by an earlier version hides other sessions only in the folder itself, until you save it again. Those sessions show as "Private session" on the cards, in the session panel and in the prompt cache list, with no amounts. To undo it from one of them, click the session, then "Show this project again". The project's rows and its other sessions are removed from the reports and the HTML export, and its activity, edited files and diffs are left out. When a session of another project worked on files in it, the Changes panel ("From the transcript"), the edited files and the activity feed leave those files out. A Git diff ("From Git") is hidden when its repository is in the project or contains it. A row whose project is not known is hidden too. The "Top tools" table of the report is left out while any session is incognito, also when no project is hidden: it counts the tools of all sessions, and a tool can be named after a project. Folders are compared by their text, so a hidden project that is reached through another spelling (a mapped drive, a UNC path, a junction) is not recognised. Text that sessions of other projects wrote can still name the project (titles, prompts, replies, commands). Totals still include the hidden sessions. The real data stays in the store and in the API; the page masks it, per browser. It is for screen sharing, not access control: anyone with the access token gets the real data.
+- Forks and continued chats. A fork's transcript starts with a copy of its main session's history, and a chat that goes on in a new transcript (after a move to another folder, or when its context ran out) repeats the end of the old one. The dashboard finds that copy once per transcript and links the two; a fork with no copy is matched by its "<title> (fork)" name in the same project. It is a fork when both transcripts were used side by side, else a continuation. A fork keeps its own card with "fork of …" while it runs or is pinned; once ended, it folds into its main session's card ("+2 forks"). An ended older transcript folds into the card of the newest chat that continues it ("2 transcripts"), unless the older one is still running. In reports, forks and continued chats count as one session with their main session, and the session panel lists the links. Copied messages count once either way.
+- Changes: what the selected session changed, file by file. See [Changes panel](#changes-panel).
+- Activity feed: prompts, replies and tool calls from the last 2 hours of the active sessions. The feed text is read from the transcript tail on each request and is never stored. Common secret formats are masked. Set `feedShowText: false` to show only the event types.
+- Token heat (output tokens/min), files touched today, and today's totals.
+
+**Report**
+- One period, or two periods split at a point in time (for example "this week vs last week").
+- Raw tokens, weighted units and estimated value, each split into cache read / cache write / uncached input / output. Also sessions, steps, active hours, prompts, tool calls, lines changed, compactions and rates. Breakdowns by day, model, project and tool.
+- **Export HTML** writes a self-contained file with no scripts and a CSP that blocks all loading. It names your projects and the sessions in the report (their titles, up to 50), but leaves out the full folder paths. Read it before you share it.
+
+## Changes panel
+
+The panel shows the files that Claude changed in the session with its edit tools (`Edit`, `MultiEdit`, `Write` and `NotebookEdit`), subagents included. The file with the latest change comes first. It reads them from the session's transcript, and starts no other program for it.
+
+- It does not show other changes in the folder: your own edits, or files that a shell command wrote.
+- Each edit is shown as it was made. A later edit can have changed the same lines again.
+- Failed edits are left out. The line counts are the same as in the session's details.
+- Long lists are shortened: at most 50 files, 300 lines per file and 2,000 lines in all, the latest first. The panel says so when it leaves something out. The counts cover everything, except files of a hidden project (see "Incognito sessions" above).
+- Common secret formats are masked, as in the activity feed, also in file names. The text is not kept in the store.
+- Claude Code deletes old transcripts. The panel then says that the transcript is gone.
+
+For folders you trust, the panel can show the Git diff of the folder and its untracked files instead. List them in `config.local.json`, with full paths, and restart the dashboard:
+
+```json
+{
+  "gitDiffFolders": ["C:\\work\\my-project"]
+}
+```
+
+This covers the sessions in these folders and in the folders below them. The list is empty by default, because Git trusts the folder it runs in: a repository made for it can run programs or contact a network share. So list only folders whose content you trust. The dashboard also takes care itself: it runs Git read-only (`GIT_OPTIONAL_LOCKS=0`), with no prompts, hooks, filters or remote transports, and skips network paths. Use Git 2.45 or later.
+
+The label in the panel says which one you see: "From the transcript" or "From Git". Set `diffEnabled: false` to turn the panel off.
+
+## Numbers and how they are made
+
+- **Steps** are API responses. Claude Code writes one transcript line per content block, so the lines are deduplicated on `message.id` + `requestId`.
+- **Value** = tokens × list price from `pricing.json`. Cache writes are split into 5-minute and 1-hour writes, and fast mode is priced as such. This is what the usage would cost on the API. It is not your subscription bill. Update `pricing.json` when prices change.
+- **Weighted units** use the price ratios uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.
+- **Active hours**: per session, the sum of the gaps between steps that are no longer than `activeGapMinutes`.
+- **5-hour window**: opens at the first step after the previous window ended, rounded down to the full hour.
+- **Weekly window**: repeats every 7 days from `weeklyResetAnchorUtc`.
+
+## How the store is kept current
+
+The first start reads all transcripts. On a large history (hundreds of MB) that takes a few seconds. After that, only new lines are read: every 2.5 s while the page is open, and every `backgroundScanMinutes` (default 5) while no page is open. So the store keeps counting sessions whose transcripts Claude Code later deletes, as long as the dashboard runs.

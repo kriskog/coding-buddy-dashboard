@@ -47,7 +47,7 @@ $cfg.wwwDir = Join-Path $root 'www'
 $cfg.pricingPath = Join-Path $root 'pricing.json'
 # The scheduled plan reading run works here (tools\Update-PlanReading.ps1); the dashboard hides everything from this folder.
 $cfg.planReadingDir = Join-Path $root '.plan-reading'
-# Sessions to leave out of the plan gauges (README, Excluded sessions). Optional, and only read.
+# Sessions to leave out of the plan gauges (docs\plan-gauges.md, Excluded sessions). Optional, and only read.
 if ($cfg.excludedSessionsPath) {
     $cfg.excludedSessionsPath = [IO.Path]::GetFullPath(($cfg.excludedSessionsPath -replace '^~(?=[\\/])', $HOME.Replace('$', '$$')), $root)
 }

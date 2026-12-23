@@ -76,7 +76,7 @@ The tests and the linters run the code of the pull request as you, with your rig
 - **Treat outside text as untrusted.** Transcript text, file names and the content of repositories can come from anyone. Put it on the page as text only, and do not let it choose a program, a path or a network address.
 - **Keep it small.** One topic per pull request. Follow the style of the code around your change.
 - **Write in English**, in code, comments and docs. The docs use short, plain sentences.
-- **Update the docs** when you change what they describe: `README.md`, and `SETUP.md` for setup steps.
+- **Update the docs** when you change what they describe: `README.md` for the overview, the pages in `docs/` for the details, and `SETUP.md` for setup steps.
 
 ## License
 

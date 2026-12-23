@@ -1,6 +1,6 @@
 # Setup, step by step
 
-For people and for AI coding agents. The README has the background; this file has only the steps.
+For people and for AI coding agents. The README and the pages in `docs/` have the background; this file has only the steps.
 
 **If you are an agent:** the user decides about each optional part. Describe it in a sentence and ask before you add it. Do not read or print `data\token` (the access token). `Setup.ps1` with switches asks no questions.
 
@@ -10,7 +10,7 @@ Run all commands in PowerShell 7 (`pwsh`), in the dashboard folder.
 
 - Windows, and PowerShell 7.2 or later: `pwsh -Version`. To install it: `winget install --id Microsoft.PowerShell -e`
 - Claude Code, with at least one session started by this Windows user.
-- Optional: Git (`winget install --id Git.Git -e`), for updates, and for the Git diff of folders the user trusts (`gitDiffFolders`, see "Changes panel" in the README). The dashboard does not use Git without that setting.
+- Optional: Git (`winget install --id Git.Git -e`), for updates, and for the Git diff of folders the user trusts (`gitDiffFolders`, see "Changes panel" in [`docs/features.md`](docs/features.md#changes-panel)). The dashboard does not use Git without that setting.
 
 ## 2. Put the files in a permanent folder
 
@@ -36,7 +36,7 @@ This changes nothing. `MISSING` lines must be fixed first; each one says how. `O
 | `-PlanReading` | Gets a new plan reading every hour | One scheduled task that runs Claude Code's `/usage` command for some seconds. It talks to Anthropic with the user's Claude Code login, but sends no prompt to a model and uses no plan quota. It works with or without `-StatusLine` |
 | `-ProtectFolder` | Lets only the user, SYSTEM and Administrators use this folder | Needed only when `-Check` says that other accounts can change the files. No admin rights, unless the folder was made as administrator: then the message has one command to run first. To undo it: `icacls <folder> /reset` |
 | `-Firewall` | Closes the dashboard's port to other computers | One Windows Firewall rule. Needs administrator rights: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run |
-| `-Https` | Serves the dashboard on `https://localhost:<port>/` only, so no other account on the computer can pose as it | For computers with more than one user; safe on every computer. It makes one certificate for the name `localhost` in the computer's certificate store and trusted roots, binds it to the port, and reserves three addresses for the user (`localhost`, `127.0.0.1` and `[::1]` with the port). Needs administrator rights once: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run; then run `Setup.ps1 -Https` again. Bookmarks to `http://` stop working, and the user signs in once with `tools\Open-Dashboard.ps1`. Firefox accepts the certificate only with its setting `security.enterprise_roots.enabled` on. The README section "HTTPS" has the details |
+| `-Https` | Serves the dashboard on `https://localhost:<port>/` only, so no other account on the computer can pose as it | For computers with more than one user; safe on every computer. It makes one certificate for the name `localhost` in the computer's certificate store and trusted roots, binds it to the port, and reserves three addresses for the user (`localhost`, `127.0.0.1` and `[::1]` with the port). Needs administrator rights once: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run; then run `Setup.ps1 -Https` again. Bookmarks to `http://` stop working, and the user signs in once with `tools\Open-Dashboard.ps1`. Firefox accepts the certificate only with its setting `security.enterprise_roots.enabled` on. The "HTTPS" in [`docs/privacy-and-security.md`](docs/privacy-and-security.md#https) has the details |
 
 For example, the first two:
 
@@ -79,4 +79,4 @@ With HTTPS on, an update from version 1.1.0 needs one more step, with administra
 pwsh -File .\Setup.ps1 -Uninstall
 ```
 
-This stops the dashboard and removes the tasks and the status line entry. With HTTPS on, it also removes the certificate, its binding to the port and the reservations. That needs administrator rights: Windows asks for them, or setup prints the command and says what is left. HTTPS parts of the dashboard that the config of this folder does not name (a second copy, or a setup that was not finished) are not removed: uninstall names them and prints the command with `-RemoveHttpsLeftovers`. Ask the user before you run that one. The README section "Uninstall" lists what is left.
+This stops the dashboard and removes the tasks and the status line entry. With HTTPS on, it also removes the certificate, its binding to the port and the reservations. That needs administrator rights: Windows asks for them, or setup prints the command and says what is left. HTTPS parts of the dashboard that the config of this folder does not name (a second copy, or a setup that was not finished) are not removed: uninstall names them and prints the command with `-RemoveHttpsLeftovers`. Ask the user before you run that one. The "Uninstall" in [`docs/manual-setup.md`](docs/manual-setup.md#uninstall) lists what is left.

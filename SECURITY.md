@@ -16,4 +16,4 @@ The dashboard runs on your own computer, as you. These are treated as security p
 - A repository or a transcript makes the dashboard run a program, or contact another computer.
 - Setup leaves the computer less safe than it found it.
 
-Only the latest release gets fixes. The README sections "What it reads and writes" and "Privacy checks" say what the dashboard is built to keep safe, and where the limits are.
+Only the latest release gets fixes. [`docs/privacy-and-security.md`](docs/privacy-and-security.md) says what the dashboard is built to keep safe, and where the limits are.

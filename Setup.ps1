@@ -160,7 +160,7 @@ function Read-Settings([string]$Path = $settingsPath) {
     $text = [IO.File]::ReadAllText($Path)
     if (-not $text.Trim()) { return $null }
     try { $node = [Text.Json.Nodes.JsonNode]::Parse($text) }
-    catch { throw "$Path is not plain JSON (comments or an error in it), so it was not changed. Change it by hand (README, Setup)." }
+    catch { throw "$Path is not plain JSON (comments or an error in it), so it was not changed. Change it by hand (docs\manual-setup.md)." }
     if ($node -isnot [Text.Json.Nodes.JsonObject]) { throw "$Path does not hold a JSON object, so it was not changed." }
     return , $node
 }
@@ -345,7 +345,7 @@ if ($Check) {
     if ($backupText) { Write-State 'OPTION' $backupText }
     switch (Get-FirewallState) {
         'ok' { Write-State 'OK' "A firewall rule closes port $activePort to other computers" }
-        'none' { Write-State 'OPTION' "No firewall rule closes port $activePort to other computers (-Firewall). Windows blocks most of this already; README, Close the port to the network" }
+        'none' { Write-State 'OPTION' "No firewall rule closes port $activePort to other computers (-Firewall). Windows blocks most of this already; docs\privacy-and-security.md, Close the port to the network" }
         'port' { Write-State 'OPTION' "The firewall rule '$ruleName' does not block port ${activePort}: it is for another port, or turned off (-Firewall corrects it)" }
     }
     if ($httpsOn) {
@@ -362,7 +362,7 @@ if ($Check) {
         # Reserved, but nothing is bound: a setup that was stopped between the two steps.
         $own = @(Get-HttpsOwnUrl $activePort)
         if ($own.Count) { Write-State 'OPTION' "Reserved for your account, but port $activePort has no certificate of the dashboard: $($own -join ', '). A setup that was not finished leaves this. -Https finishes it. To remove the reservations instead (administrator rights): $leftoverCommand. $leftoverNote" }
-        Write-State 'OPTION' 'The dashboard uses plain HTTP: while it does not run, another account on this computer can pose as it (-Https; README, HTTPS)'
+        Write-State 'OPTION' 'The dashboard uses plain HTTP: while it does not run, another account on this computer can pose as it (-Https; docs\privacy-and-security.md, HTTPS)'
     }
     $moved = @(Get-HttpsMovedPort $activePort)
     if ($moved.Count) { Write-State 'OPTION' "Port $($moved -join ', ') still has the saved HTTPS certificate, with its binding and reservations: the port was changed without setup. -Https removes these parts (administrator rights)." }
@@ -450,7 +450,7 @@ if ($Uninstall) {
     catch { Write-Warning "The HTTPS parts were not removed: $($_.Exception.Message)" }
     $backupText = Get-OldBackupText
     if ($backupText) { Write-Warning $backupText }
-    Write-Host "Done. The folder and its data are still there: $root. See README, Uninstall, for what is left."
+    Write-Host "Done. The folder and its data are still there: $root. See docs\manual-setup.md, Uninstall, for what is left."
     return
 }
 
@@ -658,7 +658,7 @@ if ($portChanged -or $newThumb) {
     if ($newThumb -and -not $httpsOn) {
         $httpsOn = $true; $url = Get-Url
         Write-Host "HTTPS is on: the dashboard's address is $url now, and http:// bookmarks to it do not work any more. To undo it: Setup.ps1 -Uninstall"
-        Write-Host 'Firefox and browsers built on it (Waterfox and others) read the certificate at start-up: close such a browser completely and start it again, or it shows a certificate warning. README, HTTPS.'
+        Write-Host 'Firefox and browsers built on it (Waterfox and others) read the certificate at start-up: close such a browser completely and start it again, or it shows a certificate warning. docs\privacy-and-security.md, HTTPS.'
     }
     elseif ($httpsSwitched) { Write-Host "Port $activePort has a new HTTPS certificate." }
     if (-not $StartAtLogon -and (Test-InstanceRunning $dataDir) -and ($portChanged -or $httpsSwitched)) {
