@@ -14,6 +14,8 @@ Everything stays on the machine. The dashboard reads the transcripts Claude Code
 | Writes | `data\` (or your `dataDir`). In the browser: local storage for `localhost:8787` |
 | Writes, only if you set it up | `.plan-reading\`, two scheduled tasks, the `statusLine` entry in `~/.claude/settings.json` (no other entry is changed, and no copy of the file is made). With `-Firewall`: one Windows Firewall rule. With `-ProtectFolder`: the permissions and owner of the dashboard folder and its files. With `-Https`: one certificate in the computer's personal store and in its trusted roots, one certificate binding and three address reservations in Windows (http.sys) |
 
+In memory only, the server keeps the masked feed texts of the sessions in the feed (dropped 10 minutes after the last feed request) and the text of the files that are open in the changes panel (dropped after 10 minutes without use).
+
 It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port, and the HTTPS setting with the certificate's thumbprint, in the dashboard's own `config.local.json`.
 
 ## Privacy checks
