@@ -264,6 +264,25 @@ namespace CcDash
         public long Context => In + Cw5 + Cw1h + Cr;
     }
 
+    /// <summary>The steps of one session in the order of Store.StepList, and what was counted from them.</summary>
+    public sealed class SessionSteps
+    {
+        public readonly List<Step> Steps = new List<Step>();
+        /// <summary>Counted from Steps by Analytics.Totals. The store sets it to null when one of the steps is new or changed.</summary>
+        internal SessionTotals Totals;
+    }
+
+    /// <summary>Totals of one session over all time. Nothing in it depends on the clock.</summary>
+    internal sealed class SessionTotals
+    {
+        public long Raw, Steps, LastTs, Ctx, CtxTs;
+        public double Value;
+        public string Model;
+        /// <summary>Cache read, cache write, uncached input, output.</summary>
+        public readonly long[] Mix = new long[4];
+        public Analytics.CacheHistory Cache;
+    }
+
     /// <summary>Event kinds: p = user prompt, t = tool call, c = compaction, e = file edit.</summary>
     public sealed class Ev
     {
@@ -424,8 +443,18 @@ namespace CcDash
         public readonly Dictionary<string, Ev> Events = new Dictionary<string, Ev>();
         public readonly Dictionary<string, SessMeta> Sessions = new Dictionary<string, SessMeta>();
         readonly Dictionary<string, long> _offsets = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        // Kept between requests, so a request does not go through all steps and events. All of it can be made again from Steps and
+        // Events. A new row goes to its place in each of them (rows are never removed); Load drops them.
         List<Step> _stepList;
         List<Ev> _evList;
+        Dictionary<string, SessionSteps> _bySid;
+        Dictionary<string, long> _lastPrompts;
+        int _lateRows;
+        /// <summary>The folders of the steps, each spelling once, in the order of Steps.</summary>
+        readonly List<string> _stepCwds = new List<string>();
+        readonly HashSet<string> _stepCwdsSeen = new HashSet<string>();
+        /// <summary>False: nothing is kept, and each number is counted from all rows again. Slow; the tests compare both ways.</summary>
+        public bool Shortcuts = true;
         readonly List<Step> _newSteps = new List<Step>();
         readonly List<Ev> _newEvents = new List<Ev>();
         bool _sessionsDirty;
@@ -479,22 +508,98 @@ namespace CcDash
             Directory.CreateDirectory(cfg.DataDir);
         }
 
+        /// <summary>All steps by time; steps of the same time in the order they came. The list changes with the next scan: use it under the store lock.</summary>
         public List<Step> StepList
         {
             get
             {
-                if (_stepList == null) _stepList = Steps.Values.OrderBy(s => s.Ts).ToList();
+                if (!Shortcuts) return Steps.Values.OrderBy(s => s.Ts).ToList();
+                if (_stepList == null || _stepList.Count != Steps.Count) { _stepList = Steps.Values.OrderBy(s => s.Ts).ToList(); _bySid = null; _lateRows = 0; }
                 return _stepList;
             }
         }
 
+        /// <summary>All events by time, as StepList.</summary>
         public List<Ev> EventList
         {
             get
             {
-                if (_evList == null) _evList = Events.Values.OrderBy(e => e.Ts).ToList();
+                if (!Shortcuts) return Events.Values.OrderBy(e => e.Ts).ToList();
+                if (_evList == null || _evList.Count != Events.Count) { _evList = Events.Values.OrderBy(e => e.Ts).ToList(); _lastPrompts = null; _lateRows = 0; }
                 return _evList;
             }
+        }
+
+        static readonly Func<Step, long> StepTs = s => s.Ts;
+        static readonly Func<Ev, long> EvTs = e => e.Ts;
+
+        /// <summary>Index of the first row at or after a time, in a list by time.</summary>
+        static int FirstFrom<T>(List<T> list, long ts, Func<T, long> tsOf)
+        {
+            int lo = 0, hi = list.Count;
+            while (lo < hi) { int mid = (lo + hi) / 2; if (tsOf(list[mid]) < ts) lo = mid + 1; else hi = mid; }
+            return lo;
+        }
+
+        /// <summary>Puts a new row where a stable sort by time puts it: after the rows of the same time.</summary>
+        static void InsertByTime<T>(List<T> list, T row, Func<T, long> tsOf)
+        {
+            long ts = tsOf(row);
+            if (list.Count == 0 || tsOf(list[list.Count - 1]) <= ts) list.Add(row);
+            else list.Insert(FirstFrom(list, ts + 1, tsOf), row);
+        }
+
+        /// <summary>Rows older than the newest one that go in one by one. After that many, one new sort is cheaper (old transcripts are being read).</summary>
+        const int LateRowsMax = 500;
+
+        static IEnumerable<T> Slice<T>(List<T> list, long from, long to, Func<T, long> tsOf)
+        {
+            for (int i = FirstFrom(list, from, tsOf); i < list.Count && tsOf(list[i]) < to; i++) yield return list[i];
+        }
+
+        /// <summary>The steps with from &lt;= time &lt; to, in the order of StepList.</summary>
+        public IEnumerable<Step> StepsBetween(long from, long to = long.MaxValue) =>
+            Shortcuts ? Slice(StepList, from, to, StepTs) : StepList.Where(s => s.Ts >= from && s.Ts < to);
+
+        /// <summary>The events with from &lt;= time &lt; to, in the order of EventList.</summary>
+        public IEnumerable<Ev> EventsBetween(long from, long to = long.MaxValue) =>
+            Shortcuts ? Slice(EventList, from, to, EvTs) : EventList.Where(e => e.Ts >= from && e.Ts < to);
+
+        /// <summary>The steps of one session, or null when it has none.</summary>
+        public SessionSteps StepsOf(string sid)
+        {
+            var all = StepList;   // first: it drops the index when the two do not match
+            if (!Shortcuts)
+            {
+                var own = new SessionSteps();
+                own.Steps.AddRange(all.Where(s => s.Sid == sid));
+                return own.Steps.Count == 0 ? null : own;
+            }
+            if (_bySid == null)
+            {
+                _bySid = new Dictionary<string, SessionSteps>();
+                foreach (var s in all) SessionOf(s.Sid).Steps.Add(s);
+            }
+            return _bySid.TryGetValue(sid, out var x) ? x : null;
+        }
+
+        SessionSteps SessionOf(string sid)
+        {
+            if (!_bySid.TryGetValue(sid, out var x)) _bySid[sid] = x = new SessionSteps();
+            return x;
+        }
+
+        /// <summary>Time of a session's last prompt, or 0.</summary>
+        public long LastPrompt(string sid)
+        {
+            var all = EventList;   // first, as in StepsOf
+            if (!Shortcuts) return all.Where(e => e.K == 'p' && e.Sid == sid).Select(e => e.Ts).LastOrDefault();
+            if (_lastPrompts == null)
+            {
+                _lastPrompts = new Dictionary<string, long>();
+                foreach (var e in all) if (e.K == 'p') _lastPrompts[e.Sid] = e.Ts;
+            }
+            return _lastPrompts.TryGetValue(sid, out var ts) ? ts : 0;
         }
 
         // ---------- persistence ----------
@@ -586,8 +691,8 @@ namespace CcDash
             }
             if (rescan) { _offsets.Clear(); _sessionsDirty = true; }
             Changes++;
-            _stepList = null;
-            _evList = null;
+            _stepList = null; _bySid = null;
+            _evList = null; _lastPrompts = null;
 
             // Updated steps are appended again; compact the file when duplicates pile up.
             if (stepLines > Steps.Count + Math.Max(100, Steps.Count / 20))
@@ -749,11 +854,24 @@ namespace CcDash
                 if (old.Out >= s.Out) return false;
                 old.Out = s.Out; old.In = s.In; old.Cw5 = s.Cw5; old.Cw1h = s.Cw1h; old.Cr = s.Cr;
                 if (track) _newSteps.Add(old);
+                // The step that is there keeps its session and its time, so only the totals are wrong now.
+                if (_bySid != null && _bySid.TryGetValue(old.Sid, out var changed)) changed.Totals = null;
                 return true;
             }
             Steps[s.Key] = s;
             if (track) _newSteps.Add(s);
-            _stepList = null;
+            if (_stepCwdsSeen.Add(s.Cwd)) _stepCwds.Add(s.Cwd);
+            if (_stepList != null)
+            {
+                if (_stepList.Count > 0 && s.Ts < _stepList[_stepList.Count - 1].Ts && ++_lateRows > LateRowsMax) { _stepList = null; _bySid = null; return true; }
+                InsertByTime(_stepList, s, StepTs);
+                if (_bySid != null)
+                {
+                    var own = SessionOf(s.Sid);
+                    InsertByTime(own.Steps, s, StepTs);
+                    own.Totals = null;
+                }
+            }
             return true;
         }
 
@@ -762,7 +880,10 @@ namespace CcDash
             if (string.IsNullOrEmpty(e.Key) || Events.ContainsKey(e.Key)) return;
             Events[e.Key] = e;
             _newEvents.Add(e);
-            _evList = null;
+            if (_evList == null) return;
+            if (_evList.Count > 0 && e.Ts < _evList[_evList.Count - 1].Ts && ++_lateRows > LateRowsMax) { _evList = null; _lastPrompts = null; return; }
+            InsertByTime(_evList, e, EvTs);
+            if (_lastPrompts != null && e.K == 'p' && (!_lastPrompts.TryGetValue(e.Sid, out var last) || last < e.Ts)) _lastPrompts[e.Sid] = e.Ts;
         }
 
         /// <summary>Reads new transcript lines since the last scan. Returns the number of new records.</summary>
@@ -1385,7 +1506,8 @@ namespace CcDash
         {
             if (_labels == null || _labelsFor != Steps.Count + Sessions.Count)
             {
-                var keys = Steps.Values.Select(s => s.Cwd).Concat(Sessions.Values.Select(m => m.Cwd)).Concat(Sessions.Values.Select(m => m.Pcwd))
+                // Of the steps, each folder once: the first spelling of a folder names it, and that one is the same either way.
+                var keys = (Shortcuts ? _stepCwds : Steps.Values.Select(s => s.Cwd)).Concat(Sessions.Values.Select(m => m.Cwd)).Concat(Sessions.Values.Select(m => m.Pcwd))
                     .Where(c => !string.IsNullOrEmpty(c))
                     .GroupBy(ProjectKey).Select(g => g.First()).ToList();
                 var byLeaf = keys.GroupBy(ProjectName, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);

@@ -28,7 +28,8 @@ namespace CcDash
         public Analytics(Store s) { S = s; C = s.Cfg; }
 
         static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        static long LocalMidnight() => new DateTimeOffset(DateTime.Today).ToUnixTimeMilliseconds();
+        static long LocalMidnight() => LocalMidnight(Now());
+        static long LocalMidnight(long now) => new DateTimeOffset(DateTimeOffset.FromUnixTimeMilliseconds(now).LocalDateTime.Date).ToUnixTimeMilliseconds();
 
         // ---------- live sessions (from ~/.claude/sessions/<pid>.json) ----------
 
@@ -94,10 +95,9 @@ namespace CcDash
             const long W = 5 * 3600_000L, H = 3600_000L;
             // knownEnd: the reset time of a real window the plan reported; later windows follow from it.
             long start = 0, end = knownEnd;
-            foreach (var s in PlanSteps())
-            {
-                if (s.Ts >= end) { start = Math.Max(knownEnd, s.Ts - (s.Ts % H)); end = start + W; }
-            }
+            // From window to window: only the first step after the end of one counts.
+            var excluded = S.ExcludedSids();
+            while (S.StepsBetween(end).FirstOrDefault(x => excluded.Count == 0 || !excluded.Contains(x.Sid)) is Step s) { start = Math.Max(knownEnd, s.Ts - (s.Ts % H)); end = start + W; }
             return now < end ? (start, end) : (0, 0);
         }
 
@@ -216,9 +216,9 @@ namespace CcDash
                 long countFrom = Math.Max(start, reset), sinceFrom = resetAfterReading ? reset : m.CapturedAt;
                 if (current && known)
                 {
-                    foreach (var s in PlanSteps())
+                    foreach (var s in PlanSteps(countFrom, w.ResetsAt))
                     {
-                        if (s.Ts < countFrom || s.Ts >= w.ResetsAt || s.Model == null || s.Model.IndexOf(key, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        if (s.Model == null || s.Model.IndexOf(key, StringComparison.OrdinalIgnoreCase) < 0) continue;
                         double v = S.Value(s);
                         value += v;
                         if (s.Ts >= sinceFrom) since += v;
@@ -402,7 +402,7 @@ namespace CcDash
             long fallback = from + 60_000;
             if (budget <= 0) return Math.Min(fallback, to);
             double target = pctAfter / 100 * budget, sum = 0;
-            foreach (var s in PlanSteps().Where(x => x.Ts > from && x.Ts <= to).OrderByDescending(x => x.Ts))
+            foreach (var s in PlanSteps(from + 1, to + 1).OrderByDescending(x => x.Ts))
             {
                 sum += PlanValue(s);
                 if (sum >= target) return Math.Max(fallback, s.Ts - 60_000);
@@ -552,17 +552,18 @@ namespace CcDash
         }
         const int ResetsKeptMax = 50;
 
-        /// <summary>The steps that count towards this account's plan: all but the excluded sessions.</summary>
-        IEnumerable<Step> PlanSteps()
+        /// <summary>The steps with from &lt;= time &lt; to that count towards this account's plan: all but the excluded sessions.</summary>
+        IEnumerable<Step> PlanSteps(long from, long to = long.MaxValue)
         {
             var excluded = S.ExcludedSids();
-            return excluded.Count == 0 ? S.StepList : S.StepList.Where(s => !excluded.Contains(s.Sid));
+            var steps = S.StepsBetween(from, to);
+            return excluded.Count == 0 ? steps : steps.Where(s => !excluded.Contains(s.Sid));
         }
 
         double ValueIn(long start, long end)
         {
             double v = 0;
-            foreach (var s in PlanSteps()) if (s.Ts >= start && s.Ts < end) v += PlanValue(s);
+            foreach (var s in PlanSteps(start, end)) v += PlanValue(s);
             return v;
         }
 
@@ -608,9 +609,8 @@ namespace CcDash
             bool hasFable = false, rated = false; // what made the plan value differ from the list value, for the tooltip
             if (active)
             {
-                foreach (var s in PlanSteps())
+                foreach (var s in PlanSteps(countFrom, end))
                 {
-                    if (s.Ts < countFrom || s.Ts >= end) continue;
                     hasFable |= IsFableModel(s.Model);
                     rated |= C.PlanRateAt(s.Ts) != 1;
                     double v = S.Value(s), pv = PlanValue(s);
@@ -679,9 +679,9 @@ namespace CcDash
         /// <summary>Everything the live view is made from, except the clock and the Git branch of a folder (GitInfo keeps that
         /// for 60 s anyway). What was read counts, not the state of the file: a file that cannot be read now then shows as
         /// changed when the read works again.</summary>
-        string LiveInputs(List<LiveSession> live, object planJob, List<string> pins)
+        string LiveInputs(List<LiveSession> live, object planJob, List<string> pins, long now)
         {
-            var x = new List<object> { _run, S.Changes, LocalMidnight(), pins.Count };
+            var x = new List<object> { _run, S.Changes, LocalMidnight(now), pins.Count };
             x.AddRange(pins);
             x.Add(live.Count);
             foreach (var l in live)
@@ -707,38 +707,37 @@ namespace CcDash
         /// answer that the page shows (see SameAnswer).</summary>
         public object Live(IEnumerable<string> pins, string version = null) => Live(pins, version, Environment.TickCount64);
 
-        public object Live(IEnumerable<string> pins, string version, long tick)
+        public object Live(IEnumerable<string> pins, string version, long tick) => Live(pins, version, tick, Now());
+
+        /// <summary>now: the time to make the answer for. The cost follows the recent use, not the whole history: what is summed over
+        /// all time comes from Totals, the rest from the steps and events of a time range.</summary>
+        public object Live(IEnumerable<string> pins, string version, long tick, long now)
         {
             var pinList = (pins ?? Enumerable.Empty<string>()).ToList();
             // Read once: the version and the answer must be about the same state.
             var live = ReadLiveSessions();
             var planJob = PlanJob();
-            var inputs = LiveInputs(live, planJob, pinList);
-            if (SameAnswer(version, inputs, tick)) return new { unchanged = true, version, now = Now() };
-            long now = Now(), midnight = LocalMidnight();
+            var inputs = LiveInputs(live, planJob, pinList, now);
+            if (SameAnswer(version, inputs, tick)) return new { unchanged = true, version, now };
+            long midnight = LocalMidnight(now);
             var liveBySid = live.GroupBy(l => l.Sid).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.UpdatedAt).First());
 
             // Per-session aggregates over all time plus recent rates.
-            var agg = new Dictionary<string, (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs)>();
-            long fiveMinAgo = now - 5 * 60_000;
-            double todayValue = 0; long todayRaw = 0, todaySteps = 0;
-            foreach (var s in S.StepList)
+            var outLast5 = new Dictionary<string, long>();
+            foreach (var s in S.StepsBetween(now - 5 * 60_000)) { outLast5.TryGetValue(s.Sid, out var o); outLast5[s.Sid] = o + s.Out; }
+            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) Agg(string sid)
             {
-                agg.TryGetValue(s.Sid, out var a);
-                a.raw += s.Raw; a.value += S.Value(s); a.steps++;
-                if (s.Ts >= fiveMinAgo) a.outLast5 += s.Out;
-                if (s.Ts >= a.lastTs) { a.lastTs = s.Ts; a.model = s.Model; }
-                if (!s.Agent && s.Ts >= a.ctxTs) { a.ctx = s.Context; a.ctxTs = s.Ts; }
-                agg[s.Sid] = a;
-                if (s.Ts >= midnight) { todayValue += S.Value(s); todayRaw += s.Raw; todaySteps++; }
+                var t = Totals(sid);
+                if (t == null) return default;
+                outLast5.TryGetValue(sid, out var o);
+                return (t.Raw, t.Value, t.Steps, o, t.LastTs, t.Model, t.Ctx, t.CtxTs);
             }
+            double todayValue = 0; long todayRaw = 0, todaySteps = 0;
+            foreach (var s in S.StepsBetween(midnight)) { todayValue += S.Value(s); todayRaw += s.Raw; todaySteps++; }
 
             int prompts = 0, tools = 0, linesAdd = 0, linesDel = 0, compactions = 0;
-            var lastPromptBySid = new Dictionary<string, long>();
-            foreach (var e in S.EventList)
+            foreach (var e in S.EventsBetween(midnight))
             {
-                if (e.K == 'p') lastPromptBySid[e.Sid] = e.Ts;
-                if (e.Ts < midnight) continue;
                 switch (e.K)
                 {
                     case 'p': prompts++; break;
@@ -750,15 +749,8 @@ namespace CcDash
 
             var sessions = new List<object>();
             var shown = new HashSet<string>();
-            var mainBySid = MainStepsBySid();
-            var mixBySid = new Dictionary<string, long[]>();
-            foreach (var s in S.StepList)
-            {
-                if (!mixBySid.TryGetValue(s.Sid, out var mx)) { mx = new long[4]; mixBySid[s.Sid] = mx; }
-                mx[0] += s.Cr; mx[1] += s.Cw; mx[2] += s.In; mx[3] += s.Out;
-            }
-            CacheInfo Cache(string sid) => CacheState(mainBySid.TryGetValue(sid, out var ms) ? ms : null, now);
-            long[] Mix(string sid) => mixBySid.TryGetValue(sid, out var mx) ? mx : new long[4];
+            CacheInfo Cache(string sid) => CacheState(Totals(sid)?.Cache, now);
+            long[] Mix(string sid) => Totals(sid)?.Mix ?? new long[4];
             // Forks and continued chats. An ended older transcript folds into the card of the chat that continues it;
             // a fork keeps its own card with a label.
             var parents = new Dictionary<string, (string sid, string kind)>();
@@ -779,13 +771,13 @@ namespace CcDash
             var continued = new HashSet<string>(heir.Keys);
             (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) Combined(string sid, out int parts)
             {
-                agg.TryGetValue(sid, out var a);
+                var a = Agg(sid);
                 parts = 1;
                 var seen = new HashSet<string> { sid };
                 for (var cur = sid; parents.TryGetValue(cur, out var p) && p.kind == "continuation" && heir.TryGetValue(p.sid, out var h) && h == cur
                          && seen.Add(p.sid) && !liveBySid.ContainsKey(p.sid); cur = p.sid)
                 {
-                    agg.TryGetValue(p.sid, out var pa);
+                    var pa = Agg(p.sid);
                     a.raw += pa.raw; a.value += pa.value; a.steps += pa.steps;
                     parts++;
                 }
@@ -870,7 +862,7 @@ namespace CcDash
                 if ((ci.State == "hot" || ci.State == "cooling") && (nextExpiry.at == 0 || ci.ExpiresAt < nextExpiry.at))
                     nextExpiry = (l.Sid, l.Name ?? m?.Name ?? Store.ProjectName(l.Cwd ?? m?.Cwd), ci.ExpiresAt);
                 sessions.Add(SessionRow(l.Sid, true, l.Name ?? m?.Name, l.Cwd ?? m?.Cwd, l.Status, StatusGroup(l.Status), l.Kind, l.Entry ?? m?.Entry,
-                    m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, lastPromptBySid.TryGetValue(l.Sid, out var lp) ? lp : 0, l.Pid, ci, Mix(l.Sid),
+                    m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, S.LastPrompt(l.Sid), l.Pid, ci, Mix(l.Sid),
                     lparts, ForkLabel(l.Sid), PinsOf(l.Sid), lforks));
                 shown.Add(l.Sid);
             }
@@ -886,7 +878,7 @@ namespace CcDash
             {
                 var a = CardTotals(m.Sid, out var eparts, out var eforks);
                 sessions.Add(SessionRow(m.Sid, false, m.Name, m.Cwd, "ended", "ended", null, m.Entry, m.Branch, m.First, m.Last, a,
-                    lastPromptBySid.TryGetValue(m.Sid, out var lp) ? lp : 0, 0, Cache(m.Sid), Mix(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks));
+                    S.LastPrompt(m.Sid), 0, Cache(m.Sid), Mix(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks));
             }
             var cacheSummary = new
             {
@@ -898,9 +890,8 @@ namespace CcDash
             var outPerMin = new long[60];
             var crPerMin = new long[60];
             long hourAgo = now - 60 * 60_000;
-            foreach (var s in S.StepList)
+            foreach (var s in S.StepsBetween(hourAgo, now + 1))
             {
-                if (s.Ts < hourAgo || s.Ts > now) continue;
                 int idx = 59 - (int)((now - s.Ts) / 60_000);
                 if (idx < 0 || idx > 59) continue;
                 outPerMin[idx] += s.Out; crPerMin[idx] += s.Cr;
@@ -912,7 +903,7 @@ namespace CcDash
             // Files touched today.
             var rootOf = new Dictionary<string, string>();
             string RootCached(string sid) { if (!rootOf.TryGetValue(sid, out var r)) rootOf[sid] = r = S.RootOf(sid); return r; }
-            var touched = S.EventList.Where(e => e.K == 'e' && e.Ts >= midnight)
+            var touched = S.EventsBetween(midnight).Where(e => e.K == 'e')
                 .GroupBy(e => e.File, StringComparer.OrdinalIgnoreCase)
                 .OrderByDescending(g => g.Max(x => x.Ts)).Take(30)
                 .Select(g => new
@@ -963,6 +954,25 @@ namespace CcDash
                 touched,
                 store = new { steps = S.Steps.Count, events = S.Events.Count, sessions = S.Sessions.Count }
             };
+        }
+
+        /// <summary>What a session's steps add up to, or null when it has none. Kept until one of its steps is new or changed (the
+        /// store drops it then), and counted again from all of its steps, in the same order, so the sums are the same to the last bit.</summary>
+        SessionTotals Totals(string sid)
+        {
+            var own = S.StepsOf(sid);
+            if (own == null) return null;
+            if (own.Totals != null) return own.Totals;
+            var t = new SessionTotals();
+            foreach (var s in own.Steps)
+            {
+                t.Raw += s.Raw; t.Value += S.Value(s); t.Steps++;
+                if (s.Ts >= t.LastTs) { t.LastTs = s.Ts; t.Model = s.Model; }
+                if (!s.Agent && s.Ts >= t.CtxTs) { t.Ctx = s.Context; t.CtxTs = s.Ts; }
+                t.Mix[0] += s.Cr; t.Mix[1] += s.Cw; t.Mix[2] += s.In; t.Mix[3] += s.Out;
+            }
+            t.Cache = CacheHistoryOf(own.Steps.Where(s => !s.Agent));
+            return own.Totals = t;
         }
 
         object SessionRow(string sid, bool live, string name, string cwd, string status, string group, string kind, string entry, string branch,
@@ -2629,19 +2639,34 @@ namespace CcDash
         /// 1-hour entries, 5 min after one that wrote 5-minute entries, otherwise unchanged. A cold start is a step that
         /// came after the TTL ran out and wrote cache again; its cache-write value is the re-cache cost.
         /// </summary>
-        public CacheInfo CacheState(IReadOnlyList<Step> main, long now)
+        public CacheInfo CacheState(IReadOnlyList<Step> main, long now) => CacheState(main == null ? null : CacheHistoryOf(main), now);
+
+        /// <summary>The part of CacheState that the clock does not change. Last: the last request.</summary>
+        internal sealed class CacheHistory { public long TtlMs; public int ColdStarts; public double RecacheUsd; public Step Last; }
+
+        /// <summary>Null when there is no step.</summary>
+        CacheHistory CacheHistoryOf(IEnumerable<Step> main)
         {
-            var ci = new CacheInfo();
-            if (main == null || main.Count == 0) return ci;
+            var h = new CacheHistory();
             long ttl = Ttl5m;
             Step prev = null;
             foreach (var s in main)
             {
-                if (prev != null && s.Ts - prev.Ts > ttl && s.Cw > 0) { ci.ColdStarts++; ci.RecacheUsd += S.ValueParts(s)[1]; }
+                if (prev != null && s.Ts - prev.Ts > ttl && s.Cw > 0) { h.ColdStarts++; h.RecacheUsd += S.ValueParts(s)[1]; }
                 if (s.Cw1h > 0) ttl = Ttl1h; else if (s.Cw5 > 0) ttl = Ttl5m;
                 prev = s;
             }
-            var last = main[main.Count - 1];
+            h.TtlMs = ttl; h.Last = prev;
+            return prev == null ? null : h;
+        }
+
+        CacheInfo CacheState(CacheHistory h, long now)
+        {
+            var ci = new CacheInfo();
+            if (h == null) return ci;
+            var last = h.Last;
+            long ttl = h.TtlMs;
+            ci.ColdStarts = h.ColdStarts; ci.RecacheUsd = h.RecacheUsd;
             ci.TtlMs = ttl;
             ci.LastRequestTs = last.Ts;
             ci.ExpiresAt = last.Ts + ttl;

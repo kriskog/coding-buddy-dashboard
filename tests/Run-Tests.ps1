@@ -4651,6 +4651,178 @@ Test-Case 'server: the version of the page reaches the live view and the feed, a
     Assert-True ($code.IndexOf('if (!TokenOk(req))') -gt 0 -and $code.IndexOf('if (!TokenOk(req))') -lt $code.IndexOf('case "/api/live"')) 'the token comes first'
     Assert-True ($code.LastIndexOf('ScanIfDue();', $code.IndexOf('case "/api/live"')) -gt $code.IndexOf('if (!TokenOk(req))')) 'and the scan is before the answer'
 }
+Test-Case 'live: what is kept between requests gives the same answer as counting everything again' {
+    # Two stores read the same transcripts. One keeps lists and totals between requests, the other counts from all rows each time.
+    # After each change both make the whole answer, and the two texts must be the same.
+    $e = New-TestEnv
+    $e.Cfg.ExcludedSessionsPath = Join-Path $e.Root 'excluded.txt'
+    $data2 = Join-Path $e.Root 'data2'
+    $cfg2 = [CcDash.Config]::FromJson((@{ claudeDir = $e.ClaudeDir; dataDir = $data2; pricingPath = $PricingPath } | ConvertTo-Json -Compress))
+    $cfg2.ExcludedSessionsPath = $e.Cfg.ExcludedSessionsPath
+    $e2 = [pscustomobject]@{ DataDir = $data2; Cfg = $cfg2 }
+    $real = Get-NowMs
+    $rnd = [Random]::new(7)
+    $models = 'claude-opus-5-5', 'claude-fable-5-1', 'claude-haiku-4-5'
+    $n = @{ id = 0 }
+    $step = {
+        param([string]$Sid, [long]$Ts, [string]$Id = '', [long]$Out = 0)
+        $n.id++
+        if (-not $Id) { $Id = "q$($n.id)" }
+        if (-not $Out) { $Out = $rnd.Next(1, 4000) }
+        $use = New-Usage -In $rnd.Next(5000) -Cw5 ($rnd.Next(2) * $rnd.Next(9000)) -Cw1h ($rnd.Next(2) * $rnd.Next(9000)) -Cr $rnd.Next(300000) -Out $Out -Speed ('standard', 'fast')[$rnd.Next(5) -eq 0]
+        New-AssistantLine -Sid $Sid -Ts $Ts -MsgId $Id -Model $models[$rnd.Next(3)] -Cwd "C:\work\p$($rnd.Next(4))\app" -Side:($rnd.Next(4) -eq 0) -Usage $use -Content @((New-ToolUse "tu$($n.id)" 'Bash'))
+    }
+    $path = { param([string]$Sid) Get-TranscriptPath $e $Sid }
+
+    # 40 sessions over the 30 days before now, and one that works now.
+    foreach ($i in 1..40) {
+        $at = $real - $rnd.NextInt64($MS_HOUR, 30 * $MS_DAY)
+        $lines = foreach ($k in 1..$rnd.Next(3, 15)) { & $step "S$i" ($at + $k * $rnd.Next(1000, 900000)) }
+        Add-Lines (& $path "S$i") (@(New-UserLine -Sid "S$i" -Uuid "su$i" -Ts $at) + @($lines))
+    }
+    Add-Lines (& $path 'W') @((New-TitleLine 'W' 'Work'), (New-UserLine -Sid W -Uuid wu1 -Ts ($real - $MS_HOUR)), (& $step 'W' ($real - $MS_HOUR + 1000) 'w1' 500))
+    Write-LiveSession $e "$PID.json" $PID 'W' 'busy' 'Work'
+    $fast = New-LoadedStore $e
+    $slow = New-LoadedStore $e2; $slow.Shortcuts = $false
+    $anFast = [CcDash.Analytics]::new($fast); $anSlow = [CcDash.Analytics]::new($slow)
+    $state = @{ now = $real; pins = [string[]]@(); last = '' }
+    $text = { param($An) [CcDash.J]::ToJson($An.Live($state.pins, '', 1000, $state.now)) -replace '"version":"[^"]*",', '' -replace '"serverStart":\d+,', '' }
+    # Returns the answer. It must differ from the one before, or the change was no test of anything.
+    $check = {
+        param([string]$What)
+        foreach ($s in $fast, $slow) { [void]$s.Scan(); [void]$s.ScanHot() }
+        $a = & $text $anFast; $b = & $text $anSlow
+        if ($a -cne $b) {
+            $at = 0; while ($at -lt $a.Length -and $at -lt $b.Length -and $a[$at] -ceq $b[$at]) { $at++ }
+            $from = [Math]::Max(0, $at - 100)
+            throw "$What`: kept: ...$($a.Substring($from, [Math]::Min(160, $a.Length - $from)))  counted again: ...$($b.Substring($from, [Math]::Min(160, $b.Length - $from)))"
+        }
+        # The order too: steps of the same time have one, and sums and the cache state follow it.
+        Assert-True (($fast.StepList.Key -join ',') -ceq ($slow.StepList.Key -join ',')) "$What`: the order of the steps"
+        Assert-True (($fast.EventList.Key -join ',') -ceq ($slow.EventList.Key -join ',')) "$What`: the order of the events"
+        Assert-True (($fast.StepsOf('W').Steps.Key -join ',') -ceq ($slow.StepsOf('W').Steps.Key -join ',')) "$What`: the order in a session"
+        Assert-True ($a -cne $state.last) "$What changed something"
+        $state.last = $a
+        $a | ConvertFrom-Json -Depth 30
+    }
+    $card = { param($Answer, [string]$Sid) $Answer.sessions | Where-Object sid -eq $Sid }
+    $r = & $check 'the start'
+    Assert-True (@($r.sessions).Count -gt 5) 'there are cards'
+
+    # Steps.
+    Add-Lines (& $path 'W') @((& $step 'W' ($real - 60000) 'w2' 100))
+    $r = & $check 'a new step'; $before = (& $card $r 'W').raw
+    Add-Lines (& $path 'W') @((& $step 'W' ($real - 60000) 'w2' 5000))
+    $r = & $check 'a step again with more output'; Assert-True ((& $card $r 'W').raw -ne $before) 'counted'
+    Add-Lines (& $path 'S1') @((& $step 'S1' ($real - 50000) 'w2' 6000))
+    [void](& $check 'the same step from the transcript of another session, with more output')
+    foreach ($k in 1..3) { Add-Lines (& $path 'W') @((& $step 'W' ($real - 40000) "same$k")); [void](& $check "steps of the same time, $k") }
+    Add-Lines (& $path 'W') @((& $step 'W' ($real - 20 * $MS_DAY) 'old1'))
+    [void](& $check 'an old step that comes late')
+    Add-Lines (& $path 'W') @((& $step 'W' ($real - 45000) 'late1'), (& $step 'W' ($real - 40000) 'late2'))
+    [void](& $check 'steps between others')
+    Add-Lines (& $path 'OLD') @(foreach ($k in 1..600) { & $step 'OLD' ($real - 25 * $MS_DAY + (600 - $k) * 1000) })
+    $state.pins = [string[]]@('OLD')
+    $r = & $check 'a whole old transcript, newest line first'; Assert-Equal (& $card $r 'OLD').steps 600 'all its steps'
+    Add-Lines (& $path 'NEW') @((New-UserLine -Sid NEW -Uuid nu1 -Ts ($real - 30000)), (& $step 'NEW' ($real - 29000)))
+    [void](& $check 'a new session')
+
+    Add-Lines (& $path 'W') @((& $step 'W' ($real - 40000) 'same4')); [void](& $check 'a step of the same time as older ones, when there are later ones')
+    # The folder of one step alone can change the label of another project.
+    Add-Lines (& $path 'L') @((New-StdStepLine -Sid L -Ts ($real - 28000) -MsgId l1 -Cwd 'C:\work\solo'))
+    $r = & $check 'another project'; Assert-Equal (& $card $r 'L').project 'solo' 'its folder'
+    Add-Lines (& $path 'W') @((New-StdStepLine -Sid W -Ts ($real - 50000) -MsgId l2 -Cwd 'C:\other\solo'))
+    $r = & $check 'a step in a folder of the same name'; Assert-Equal (& $card $r 'L').project 'work\solo' 'now with the folder above'
+
+    # Events of each kind, now and late.
+    $f = @{ filePath = 'C:\work\p1\app\a.txt'; structuredPatch = @((New-Patch @('-a', '+b', '+c'))) }
+    foreach ($at in ($real - 20000), ($real - 2 * $MS_HOUR), ($real - 9 * $MS_DAY)) {
+        Add-Lines (& $path 'W') @((New-UserLine -Sid W -Uuid "p$at" -Ts $at), (New-CompactLine -Sid W -Uuid "c$at" -Ts $at), (New-EditResultLine -Sid W -Uuid "e$at" -Ts $at -Result $f), (& $step 'W' $at))
+        $r = & $check 'a prompt, a compaction, an edit and a tool call'
+        Assert-Equal (& $card $r 'W').lastPrompt ($real - 20000) 'the latest prompt, not the last one that came'
+    }
+
+    # Forks and continued chats.
+    Add-Lines (& $path 'F') @((New-UserLine -Sid W -Uuid wu1 -Ts ($real - $MS_HOUR)), (New-TitleLine 'F' 'Work (fork)'), (New-UserLine -Sid F -Uuid fu1 -Ts ($real - 1000)), (& $step 'F' ($real - 900)))
+    $r = & $check 'a fork'; Assert-Equal (& $card $r 'W').forks 1 'in the card of the main session'
+    Add-Lines (& $path 'F') @((& $step 'F' ($real - 800))); [void](& $check 'a step in the fork')
+    Add-Lines (& $path 'O') @((New-UserLine -Sid O -Uuid ou1 -Ts ($real - 3 * $MS_HOUR)), (& $step 'O' ($real - 3 * $MS_HOUR + 1000)))
+    [void](& $check 'a chat')
+    Add-Lines (& $path 'N') @((New-UserLine -Sid N -Uuid ou1 -Ts ($real - 3 * $MS_HOUR)), (New-UserLine -Sid N -Uuid nn1 -Ts ($real - 700)), (& $step 'N' ($real - 600)))
+    $r = & $check 'goes on in another transcript'; Assert-Equal (& $card $r 'N').parts 2 'one card'
+
+    # Excluded sessions, pins, a session that ends.
+    [IO.File]::WriteAllText($e.Cfg.ExcludedSessionsPath, "W`nS2`n")
+    $r = & $check 'excluded'; Assert-Equal (& $card $r 'W').excluded $true 'W is out'
+    Add-Lines (& $path 'W') @((& $step 'W' ($real - 500))); [void](& $check 'a step in an excluded session')
+    [IO.File]::WriteAllText($e.Cfg.ExcludedSessionsPath, "S2`n"); [void](& $check 'one is in again')
+    $state.pins = [string[]]@('S3', 'S4', 'O'); [void](& $check 'pins')
+    Remove-Item -LiteralPath (Join-Path $e.ClaudeDir "sessions\$PID.json")
+    $r = & $check 'the session ended'; Assert-Equal (& $card $r 'W').live $false 'ended'
+
+    # Plan readings and resets. The times of the files are set, because two writes can be close together.
+    $stamp = @{ at = [DateTime]::UtcNow.AddDays(-1) }
+    $reading = {
+        param([long]$At, [double]$Five, [double]$Week)
+        $stamp.at = $stamp.at.AddMinutes(1)
+        foreach ($x in $e, $e2) {
+            Write-PlanLimits $x $At @{ usedPct = $Five; resetsAt = $real + 2 * $MS_HOUR } @{ usedPct = $Week; resetsAt = $real + 3 * $MS_DAY }
+            Write-ModelLimits $x $At @(@{ name = 'Fable'; usedPct = $Week; resetsAt = $real + 3 * $MS_DAY })
+            foreach ($file in 'ratelimits.json', 'ratelimits-models.json') { [IO.File]::SetLastWriteTimeUtc((Join-Path $x.DataDir $file), $stamp.at) }
+        }
+    }
+    & $reading ($real - 10 * $MS_MIN) 20 30
+    $r = & $check 'a plan reading'; Assert-Equal $r.windows.weekly.source 'plan' 'the plan'
+    & $reading ($real - 5 * $MS_MIN) 25 31; [void](& $check 'a new plan reading')
+    foreach ($an in $anFast, $anSlow) { Assert-True ($an.ChangePlanReset($real - 30 * $MS_MIN, $false)) 'recorded' }
+    $r = & $check 'a reset'; Assert-Equal $r.windows.weekly.resetAt ($real - 30 * $MS_MIN) 'counts from it'
+    foreach ($an in $anFast, $anSlow) { Assert-True ($an.ChangePlanReset($real - 30 * $MS_MIN, $true)) 'removed' }
+    [void](& $check 'no reset')
+
+    # Only the time moves: rates, the state of the cache, midnight, the windows, the 7-day line.
+    foreach ($ms in 30000, (4 * $MS_MIN), (50 * $MS_MIN), (3 * $MS_HOUR), (24 * $MS_HOUR), (3 * $MS_DAY), (4 * $MS_DAY)) { $state.now += $ms; $r = & $check "$ms ms later" }
+    Assert-True ($null -eq (& $card $r 'W') -and $null -ne (& $card $r 'S3')) 'past the 7-day line, except the pins'
+    Add-Lines (& $path 'W') @((& $step 'W' ($state.now - 1000))); $r = & $check 'it goes on'; Assert-True ($null -ne (& $card $r 'W')) 'listed again'
+
+    # The stored rows are read again, with one that is different.
+    foreach ($s in $fast, $slow) {
+        $s.Flush()
+        $rows = [IO.File]::ReadAllText($s.EventsPath)
+        $row = @($rows -split "`n" | Where-Object { $_.Contains("p$($real - 20000)`t") })[0]
+        [IO.File]::WriteAllText($s.EventsPath, $rows.Replace($row, $row.Replace([string]($real - 20000), [string]($real - 10000))).Replace("p$($real - 10000)`t", "p$($real - 20000)`t"), $Utf8)
+        $s.Load()
+    }
+    $r = & $check 'a load'; Assert-Equal (& $card $r 'W').lastPrompt ($real - 10000) 'the row from the file'
+
+    # Many small changes by chance.
+    foreach ($round in 1..40) {
+        $sid = "S$($rnd.Next(1, 45))"
+        $lines = foreach ($k in 1..$rnd.Next(1, 5)) {
+            $at = $state.now - $(if ($rnd.Next(2)) { $rnd.Next(1, 100000) } else { $rnd.NextInt64(1, 40 * $MS_DAY) })
+            if ($rnd.Next(4) -eq 0) { New-UserLine -Sid $sid -Uuid "r$round-$k" -Ts $at } elseif ($rnd.Next(3) -eq 0) { & $step $sid $at "q$($rnd.Next(1, $n.id))" $rnd.Next(4000, 9000) } else { & $step $sid $at }
+        }
+        Add-Lines (& $path $sid) @($lines)
+        $state.now += $rnd.Next(1, 3 * $MS_HOUR)
+        [void](& $check "round $round")
+    }
+}
+Test-Case 'live: a request does not count old sessions again, only those with a new or changed step' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    foreach ($sid in 'A', 'B') { Add-Lines (Get-TranscriptPath $e $sid) @((New-StdStepLine -Sid $sid -Ts ($now - $MS_HOUR) -MsgId "k$sid")) }
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    [void]$an.Live()
+    $field = [CcDash.SessionSteps].GetField('Totals', [Reflection.BindingFlags]'NonPublic,Instance')
+    $a = $field.GetValue($s.StepsOf('A')); $b = $field.GetValue($s.StepsOf('B')); $list = $s.StepList
+    Assert-True ($null -ne $a -and $null -ne $b) 'both are kept'
+    Add-Lines (Get-TranscriptPath $e 'A') @((New-StdStepLine -Sid A -Ts $now -MsgId kA2)); [void]$s.ScanHot()
+    [void]$an.Live()
+    Assert-True (-not [object]::ReferenceEquals($a, $field.GetValue($s.StepsOf('A')))) 'A is counted again'
+    Assert-True ([object]::ReferenceEquals($b, $field.GetValue($s.StepsOf('B')))) 'B is not'
+    Assert-True ([object]::ReferenceEquals($list, $s.StepList)) 'no new sort of all steps'
+}
+
 Test-Case 'live: the page keeps its data when nothing is new, and masks it again' {
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
     $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
