@@ -2973,6 +2973,9 @@ Test-Case 'scan: between full scans only the transcripts that grew lately are ch
     Assert-Equal ($s.ScanHot()) 0 'nothing new'
     [void]$s.Scan()
     Assert-True ($s.Steps.ContainsKey('n1:req_n1') -and $s.Steps.ContainsKey('o2:req_o2')) 'the full scan finds a new transcript and one that woke up'
+    # A subagent of a session that works writes a transcript of its own: the hot scan looks for those too.
+    Add-Lines (Get-SubagentPath $e 'S1') @((New-AssistantLine -Ts ($T0 + 2500) -MsgId 'a1' -Side))
+    Assert-True ($s.ScanHot() -gt 0 -and $s.Steps.ContainsKey('a1:req_a1')) 'the new subagent transcript of a hot session'
     # A hot transcript that is deleted or rewritten shorter does no harm.
     [IO.File]::WriteAllText($f1, ((New-AssistantLine -Ts ($T0 + 3000) -MsgId 'h3') + "`n"))
     Remove-Item -LiteralPath $f2
@@ -2997,23 +3000,57 @@ Test-Case 'store: sessions.json and state.json may wait for their write, the row
     [void]$s.Scan()
     Assert-True ([IO.File]::ReadAllText((Join-Path $e.DataDir 'steps.tsv')).Contains('w2:req_w2')) 'the row is on the disk at once'
     Assert-Equal (Get-StateOffset $e $f) $first 'the offset waits'
+    $rows = { param($name, $key) @([IO.File]::ReadAllLines((Join-Path $e.DataDir $name)) | Where-Object { $_.Contains($key) }).Count }
+    Assert-Equal (& $rows 'steps.tsv' 'w2:req_w2') 1 'one row'
     # As after a crash: a new store reads the lines again from the old offset, and counts each step once.
     $s2 = New-LoadedStore $e; [void]$s2.Scan()
     Assert-Equal $s2.Steps.Count 2 'two steps, not three'
     Assert-Equal (@($s2.StepList | ForEach-Object { $_.Out }) -join ',') (@($s.StepList | ForEach-Object { $_.Out }) -join ',') 'the same counts'
-    $s3 = New-LoadedStore $e
-    Assert-Equal $s3.Steps.Count 2 'and the store on the disk has no step twice'
+    Assert-Equal (& $rows 'steps.tsv' 'w2:req_w2') 1 'and the file has no row twice'
+    Assert-Equal (& $rows 'steps.tsv' 'w1:req_w1') 1 'nor the row from before'
     # A stop writes what waits.
     Add-Lines $f @((New-AssistantLine -Ts ($T0 + 2000) -MsgId 'w3'))
     [void]$s.Scan()
     $s.Flush()
     Assert-Equal (Get-StateOffset $e $f) ([IO.FileInfo]::new($f).Length) 'Flush writes the offset'
+    # The session file waits too, and is written with the offsets. A new session does not wait.
+    $title = { param($sid) (Get-Content -Raw (Join-Path $e.DataDir 'sessions.json') | ConvertFrom-Json).$sid.title }
+    Add-Lines $f @((New-TitleLine 'S1' 'a later title'))
+    [void]$s.Scan()
+    Assert-True ((& $title 'S1') -ne 'a later title') 'the new title waits'
+    $s.FlushIfDue()
+    Assert-True ((& $title 'S1') -ne 'a later title') 'FlushIfDue writes nothing before the time'
+    # A scan that reads nothing writes what waits, once the time has come: the full scan and the one in between.
+    $s.SaveEveryMs = 0
+    Assert-Equal ($s.ScanHot()) 0 'nothing new'
+    Assert-Equal (& $title 'S1') 'a later title' 'the hot scan writes what waited'
+    $s.SaveEveryMs = 600000
+    Add-Lines $f @((New-TitleLine 'S1' 'the last title'))
+    [void]$s.Scan(); $s.SaveEveryMs = 0; [void]$s.Scan()
+    Assert-Equal (& $title 'S1') 'the last title' 'so does the full scan'
+    $s.SaveEveryMs = 600000
+    Add-Lines $f @((New-TitleLine 'S1' 'one more title'))
+    [void]$s.Scan(); $s.SaveEveryMs = 0; $s.FlushIfDue()
+    Assert-Equal (& $title 'S1') 'one more title' 'and FlushIfDue, with no scan at all'
+    $s.SaveEveryMs = 600000
+    $f9 = Get-TranscriptPath $e 'S9'
+    Add-Lines $f9 @((New-AssistantLine -Ts ($T0 + 5000) -MsgId 'n9' -Sid 'S9'))
+    [void]$s.Scan()
+    Assert-True ($null -ne (Get-Content -Raw (Join-Path $e.DataDir 'sessions.json') | ConvertFrom-Json).S9) 'a new session is written at once'
+    Assert-Equal (Get-StateOffset $e $f9) ([IO.FileInfo]::new($f9).Length) 'with its offset'
     Assert-True ([CcDash.Store]::SaveDue($null, 0, 30000)) 'no write yet'
     Assert-True (-not [CcDash.Store]::SaveDue(1000, 30999, 30000)) 'too early'
     Assert-True ([CcDash.Store]::SaveDue(1000, 31000, 30000)) 'due'
     Assert-True ([CcDash.Store]::SaveDue(1000, 1001, 0)) '0 = at every scan'
     $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
-    Assert-True ($code -match '_store\.SaveEveryMs = 30_000;' -and $code -match '(?s)public void Stop\(\).*?_store\.Flush\(\)') 'the server waits 30 s, and writes at a stop'
+    Assert-True ($code -match '_store\.SaveEveryMs = 30_000;') 'the server waits 30 s'
+    Assert-True ($code -match '(?s)_saveTimer = new Timer\(_ => SaveIfDue\(\), null, _store\.SaveEveryMs, _store\.SaveEveryMs\);') 'a timer writes what waits, also with no page and no scan'
+    Assert-True ($code -match '(?s)try \{ _listener\.Close\(\); \} catch \{ \}\s*SaveAtStop\(\);\s*\}' -and $code -match '(?s)void SaveAtStop\(\).*?_store\.Flush\(\)') 'Run writes at a stop, before it returns'
+    $srv = [CcDash.Server]::new($s, [CcDash.Analytics]::new($s))
+    $s.SaveEveryMs = 0
+    Add-Lines $f @((New-TitleLine 'S1' 'a title for the timer'))
+    [void]$s.Scan(); $s.SaveEveryMs = 600000
+    Assert-True ($srv.SaveIfDue()) 'SaveIfDue ran'
 }
 Test-Case 'server: background scan reads new lines without a page request' {
     $e = New-TestEnv

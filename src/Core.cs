@@ -436,11 +436,13 @@ namespace CcDash
         public const int HotMinutes = 30;
         /// <summary>
         /// How long sessions.json and state.json may wait for the next write, in ms. 0 writes them at every scan that read something.
-        /// Each write is flushed to the disk, so the server sets a wait. A crash in between loses nothing: the lines are read
-        /// again from the old offsets, and steps and events are keyed, so nothing counts twice.
+        /// Each write is flushed to the disk, so the server sets a wait. After a crash in between, the lines are read again from
+        /// the old offsets, and steps and events are keyed, so nothing counts twice. What a crash can lose is a change of a
+        /// title or a branch from the last SaveEveryMs, and only if the transcript is deleted before the next start. A new
+        /// session does not wait.
         /// </summary>
         public long SaveEveryMs;
-        bool _sessionsUnsaved, _stateUnsaved;
+        bool _sessionsUnsaved, _stateUnsaved, _saveNow, _linksPending;
         long? _lastSave;   // Environment.TickCount64
 
         /// <summary>True when the files that may wait can be written now. Both times are in ms, from a clock that only goes forward.</summary>
@@ -657,6 +659,12 @@ namespace CcDash
             if (_newSteps.Count > 0 || _newEvents.Count > 0 || _sessionsDirty || _sessionsUnsaved || _stateUnsaved) Persist(true);
         }
 
+        /// <summary>Writes what waits when its time has come, also when no scan runs. Call under the store lock.</summary>
+        public void FlushIfDue()
+        {
+            if ((_sessionsDirty || _sessionsUnsaved || _stateUnsaved) && SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) Persist();
+        }
+
         void Persist(bool now = false)
         {
             if (_newSteps.Count > 0)
@@ -677,7 +685,7 @@ namespace CcDash
             }
             // The rows above are on the disk at once. The two files below are written whole and flushed, so they may wait.
             _sessionsUnsaved |= _sessionsDirty; _sessionsDirty = false; _stateUnsaved = true;
-            if (!now && !SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) return;
+            if (!now && !_saveNow && !SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) return;
             if (_sessionsUnsaved)
             {
                 var dict = Sessions.ToDictionary(kv => kv.Key, kv => new
@@ -691,7 +699,7 @@ namespace CcDash
             }
             // After the sessions: an offset on the disk never runs ahead of what the sessions file knows.
             WriteAtomic(StatePath, JsonSerializer.Serialize(new { version = StateVersion, offsets = _offsets }));
-            _stateUnsaved = false;
+            _stateUnsaved = false; _saveNow = false;
             _lastSave = Environment.TickCount64;
         }
 
@@ -777,6 +785,18 @@ namespace CcDash
             {
                 foreach (var old in _hot.Where(kv => tick - kv.Value > HotMinutes * 60_000L).Select(kv => kv.Key).ToList()) _hot.Remove(old);
                 files = _hot.Keys.ToList();
+                // A session that works starts subagents, and each one writes a transcript of its own, next to the main one.
+                foreach (var main in _hot.Keys.ToList())
+                {
+                    try
+                    {
+                        if (!main.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)) continue;
+                        var sub = Path.Combine(main.Substring(0, main.Length - ".jsonl".Length), "subagents");
+                        if (!Directory.Exists(sub)) continue;
+                        foreach (var f in Directory.EnumerateFiles(sub, "*.jsonl")) if (!_hot.ContainsKey(f)) files.Add(f);
+                    }
+                    catch (Exception) { /* removed just now: the full scan looks again */ }
+                }
             }
             else
             {
@@ -827,8 +847,8 @@ namespace CcDash
             }
             // Rows are counted too: a transcript that failed half way added some without a new offset.
             if (anyRead || _sessionsDirty || _newSteps.Count + _newEvents.Count != before) Changes++;
-            // Nothing grew: the links and names are as the last scan left them.
-            if (hotOnly && !anyRead && !_sessionsDirty)
+            // Nothing grew: the links and names are as the last scan left them, unless that scan ran out of time for the links.
+            if (hotOnly && !anyRead && !_sessionsDirty && !_linksPending)
             {
                 if (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)) { try { Persist(); } catch (Exception) { /* retried next scan */ } }
                 return 0;
@@ -944,10 +964,11 @@ namespace CcDash
             bool changed = false;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             bool first = true;
+            _linksPending = false;
             foreach (var m in Sessions.Values.ToList())
             {
                 if (m.LinkChecked || m.File == null) continue;
-                if (!first && sw.ElapsedMilliseconds >= LinkBudgetMs) break;   // the rest next scan
+                if (!first && sw.ElapsedMilliseconds >= LinkBudgetMs) { _linksPending = true; break; }   // the rest next scan
                 // The first session that reads a file has no budget; sessions with nothing to read do not use up that place.
                 try { if (CheckLink(m, first ? null : sw)) first = false; }
                 catch (Exception) { first = false; /* unreadable now: try again next scan */ }
@@ -1273,7 +1294,7 @@ namespace CcDash
 
         SessMeta Meta(string sid)
         {
-            if (!Sessions.TryGetValue(sid, out var m)) { m = new SessMeta { Sid = sid }; Sessions[sid] = m; _sessionsDirty = true; }
+            if (!Sessions.TryGetValue(sid, out var m)) { m = new SessMeta { Sid = sid }; Sessions[sid] = m; _sessionsDirty = true; _saveNow = true; }
             return m;
         }
 
