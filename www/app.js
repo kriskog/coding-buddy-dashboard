@@ -1115,7 +1115,12 @@
   // Files that start open, and files that can show all their lines at the same time. The server has the same numbers.
   var OPEN_FILES = 3, WHOLE_FILES = 5;
   // list: the ids of the files on the page. all: the ids of the files that show all their lines, oldest choice first.
-  var changeFolds = { sid: null, open: {}, all: [], list: [] };
+  // whole: the ids of those that the last answer showed whole.
+  var changeFolds = { sid: null, open: {}, all: [], list: [], whole: [] };
+  // The blocks on the page, by file id: { sig, box }. A file that did not change keeps its block.
+  var changeBoxes = {};
+  // The answer on the page: { url, version, head, sig }. Only valid while nothing else was drawn (sig).
+  var changesHeld = null;
   var lastDiffSig = '';
   var diffShownSid = null;
   var diffPoller = makePoller({
@@ -1124,20 +1129,27 @@
       var sid = effectiveSid();
       if (!sid) { if (lastLive) renderDiffMsg('No session to show. Start Claude Code in any folder.', '', null); return null; }
       if (hiddenDiff(sid)) return null;
-      return diffUrl(sid);
+      return askedUrl(sid);
     },
-    render: function (d, url) {
-      var sid = effectiveSid();
+    render: function (d, asked) {
+      var sid = effectiveSid(), url = asked.split('&v=')[0];
       if (!sid || url !== diffUrl(sid)) return; // stale: the selection changed, or a file was opened or folded
       if (hiddenDiff(sid)) return;
+      if (d && d.unchanged) {
+        // Something else was drawn in the meantime: ask for the whole answer.
+        if (askedUrl(sid) !== asked) diffPoller.kick();
+        return;
+      }
       renderDiff(d, sid);
+      changesHeld = d && d.version ? { url: url, version: d.version, head: changesHead(sid), sig: lastDiffSig } : null;
       // A file that came into the list can start open, and one that left it (a project was hidden) leaves room for others.
       if (url !== diffUrl(sid) && (d.files || []).some(waitsForLines)) diffPoller.kick();
     },
-    onError: function (e, url) {
-      var sid = effectiveSid();
-      if (!sid || url !== diffUrl(sid)) return;
-      if (diffShownSid !== sid) renderDiffMsg('Changes unavailable (' + (e && e.message ? e.message : 'error') + ').', sessionWho(sid), sid);
+    onError: function (e, asked) {
+      var sid = effectiveSid(), why = e && e.message ? e.message : 'error';
+      if (!sid || asked.split('&v=')[0] !== diffUrl(sid)) return;
+      if (diffShownSid !== sid) renderDiffMsg('Changes unavailable (' + why + ').', sessionWho(sid), sid);
+      else changesFailed(why);
     }
   });
 
@@ -1149,6 +1161,28 @@
     var all = c.list.filter(function (id) { return c.open[id] && c.all.indexOf(id) >= 0; });
     return url + '&open=' + c.list.filter(function (id) { return c.open[id]; }).join(',') + (all.length ? '&all=' + all.join(',') : '');
   }
+  /** The request, with the version of the answer on the page. When nothing is new, the server only says so. */
+  function askedUrl(sid) {
+    var url = diffUrl(sid), k = changesHeld;
+    return k && k.url === url && k.sig === lastDiffSig && k.head === changesHead(sid) ? url + '&v=' + encodeURIComponent(k.version) : url;
+  }
+  /** What the panel shows that is not in the answer. */
+  function changesHead(sid) { return sid + '|' + sessionWho(sid) + '|' + dayKey(nowMs()); }
+
+  /** A request for the files on the page failed. The files that wait for it say so, and the buttons work again. A choice to
+      show all lines that did not get an answer is dropped: it can be the reason, and the other files need the next request. */
+  function changesFailed(why) {
+    var body = $('diff-body'), text = 'Could not load the lines (' + why + ').';
+    changeFolds.all = changeFolds.all.filter(function (id) { return changeFolds.whole.indexOf(id) >= 0; });
+    Array.prototype.forEach.call(body.querySelectorAll('.ch-load'), function (e) { setText(e, text + ' The page tries again.'); });
+    Array.prototype.forEach.call(body.querySelectorAll('.ch-more'), function (btn) {
+      if (!btn.getAttribute('aria-busy')) return;
+      btn.removeAttribute('aria-busy');
+      setText(btn, btn.getAttribute('data-label'));
+      setText(btn.parentNode.querySelector('.ch-err'), ' ' + text);
+    });
+  }
+
   /** An open file that has no lines in this answer, and can have them in the next one. */
   function waitsForLines(f) { return !!changeFolds.open[f.id] && (!f.open || f.noRoom); }
 
@@ -1178,6 +1212,7 @@
     var sig = 'msg|' + msg + '|' + meta + '|' + (source || '');
     if (sig === lastDiffSig) return;
     lastDiffSig = sig;
+    changeBoxes = {};
     setDiffSource(source);
     setText($('diff-meta'), meta);
     setTitle($('diff-meta'), '');
@@ -1193,6 +1228,7 @@
     changeFolds.open[id] = open;
     if (!open) changeFolds.all = changeFolds.all.filter(function (x) { return x !== id; });
     lastDiffSig = '';   // the file has no lines now, so also draw an answer that is the same as before
+    delete changeBoxes[id];
     diffPoller.kick();
   }
   /** Shows all lines of a file, or only the latest ones again. Past the limit, the oldest choice goes back to its latest lines. */
@@ -1200,30 +1236,35 @@
     changeFolds.all = changeFolds.all.filter(function (x) { return x !== id; });
     if (whole) changeFolds.all = changeFolds.all.concat(id).slice(-WHOLE_FILES);
     lastDiffSig = '';
+    delete changeBoxes[id];
     diffPoller.kick();
   }
 
-  /** What an open file says above its lines, or null: { text, warn, button }. */
+  /** What an open file says above its lines, or null: { text, warn, button }. The button can be missing. */
   function changeNote(f) {
-    var hunks = f.hunks || [];
-    if (f.all) {
-      var n = hunks.reduce(function (sum, k) { return sum + (k.lines || []).length; }, 0);
-      return { text: f.shortened ? 'Shortened: only the latest ' + fmtInt(n) + ' lines of this file are shown. The counts cover all of them.' : 'All changes of this file are shown.',
-        warn: f.shortened, button: 'Show fewer lines' };
-    }
-    if (!f.shortened) return null;
-    return { warn: true, button: 'Show all lines', text: hunks.length
-      ? 'Shortened: only the latest changes of this file are shown. The counts cover all of them.'
-      : f.noRoom
-        ? 'Not shown: the open files are at the limit of lines. Fold another file, or use "Show all lines".'
-        : 'Not shown: this session has too many changes to keep the older ones ready. Use "Show all lines" to read them.' };
+    var n = (f.hunks || []).reduce(function (sum, k) { return sum + (k.lines || []).length; }, 0);
+    var hidden = f.notChecked ? 'A part of this file could not be checked for secrets, so it is hidden. The page tries again.' : '';
+    // The latest change alone is larger than the limit: its first lines are there.
+    var cut = 'Shortened: only the first ' + fmtInt(n) + ' lines of the latest change of this file are shown. The counts cover all of them.';
+    var note = f.all ? { warn: f.shortened || !!hidden, button: 'Show fewer lines', text: !f.shortened
+      ? (hidden ? '' : 'All changes of this file are shown.')
+      : !n
+        ? 'Not shown: the files with all lines are at the limit of text. Use "Show fewer lines" on another one.'
+        : f.cut ? cut : 'Shortened: only the latest ' + fmtInt(n) + ' lines of this file are shown. The counts cover all of them.' }
+      : f.shortened ? { warn: true, button: 'Show all lines', text: n
+        ? (f.cut ? cut : 'Shortened: only the latest changes of this file are shown. The counts cover all of them.')
+        : f.noRoom
+          ? 'Not shown: the open files are at the limit of lines. Fold another file, or use "Show all lines".'
+          : 'Not shown: this session has too many changes to keep the older ones ready. Use "Show all lines" to read them.' }
+        : hidden ? { warn: true, button: null, text: '' } : null;
+    if (note && hidden) note.text += (note.text ? ' ' : '') + hidden;
+    return note;
   }
-
   function changeLines(f) {
-    if (!f.open) return h('div', { class: 'ch-wait', text: 'Loading…' });
+    if (!f.open) return h('div', { class: 'ch-wait ch-load', text: 'Loading…' });
     var note = changeNote(f), btn = null;
-    if (note) {
-      btn = h('button', { type: 'button', class: 'text-btn ch-more', 'data-file': f.id }, note.button);
+    if (note && note.button) {
+      btn = h('button', { type: 'button', class: 'text-btn ch-more', 'data-file': f.id, 'data-label': note.button }, note.button);
       btn.addEventListener('click', function () {
         if (btn.getAttribute('aria-busy')) return;
         btn.setAttribute('aria-busy', 'true');
@@ -1231,7 +1272,7 @@
         showWhole(f.id, !f.all);
       });
     }
-    return [note ? h('div', { class: note.warn ? 'ch-short' : 'ch-wait' }, note.text, ' ', btn) : null,
+    return [note ? h('div', { class: note.warn ? 'ch-short' : 'ch-wait' }, note.text, ' ', btn, btn ? h('span', { class: 'ch-err' }) : null) : null,
       h('div', { class: 'ch-lines' }, (f.hunks || []).map(function (k) {
         return h('div', { class: 'ch-hunk', title: 'Changed at ' + hhmm(k.ts) }, (k.lines || []).map(function (l) {
           var c = l.charAt(0);
@@ -1268,7 +1309,7 @@
     diffShownSid = sid;
     var who = sessionWho(sid);
     var files = d.files || [];
-    var sig = 'changes|' + sid + '|' + who + '|' + dayKey(nowMs()) + '|' + JSON.stringify(d);
+    var sig = 'changes|' + changesHead(sid) + '|' + (d.version || JSON.stringify(d));
     if (sig === lastDiffSig) return;
     lastDiffSig = sig;
     setDiffSource('transcript');
@@ -1277,7 +1318,7 @@
     if (total) replace(meta, fmtInt(total) + (total === 1 ? ' file ' : ' files '), addDel(d.add, d.del), who ? ' · ' + who : '');
     else setText(meta, who);
     setTitle(meta, who);
-    if (changeFolds.sid !== sid) { changeFolds = { sid: sid, open: {}, all: [], list: [] }; body.scrollTop = 0; }
+    if (changeFolds.sid !== sid) { changeFolds = { sid: sid, open: {}, all: [], list: [], whole: [] }; body.scrollTop = 0; }
     var folds = changeFolds.open;
     var keep = body.scrollTop;
     var active = document.activeElement;
@@ -1292,11 +1333,15 @@
     }
     var toFocus = null;
     changeFolds.list = files.map(function (f) { return f.id; });
+    changeFolds.whole = files.filter(function (f) { return f.all; }).map(function (f) { return f.id; });
+    var boxes = {}, day = dayKey(nowMs());
     files.forEach(function (f, i) {
       // The first files start open. After that a file keeps its state, also when it moves down in the list.
       // The id, not the path: the path can have a masked part, and two files can then look the same.
       if (folds[f.id] === undefined) folds[f.id] = i < OPEN_FILES;
-      var box = changedFile(f, folds[f.id], foldFile);
+      var old = changeBoxes[f.id], boxSig = day + '|' + !!folds[f.id] + '|' + JSON.stringify(f);
+      var box = old && old.sig === boxSig ? old.box : changedFile(f, folds[f.id], foldFile);
+      boxes[f.id] = { sig: boxSig, box: box };
       if (focused !== null && f.id === focused) toFocus = (onButton && box.querySelector('.ch-more')) || box.firstChild;
       frag.appendChild(box);
     });
@@ -1306,6 +1351,7 @@
         : 'Shortened: only the latest files are shown.' }));
     }
     clear(body).appendChild(frag);
+    changeBoxes = boxes;
     body.scrollTop = keep;
     if (toFocus) toFocus.focus({ preventScroll: true });
   }

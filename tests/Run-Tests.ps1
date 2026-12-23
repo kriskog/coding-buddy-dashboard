@@ -2461,16 +2461,16 @@ Test-Case 'changes: ids in a request are checked, and unknown ones do nothing' {
     }
     Assert-Equal $an.ChangesReads 1 'and no read for them'
     Assert-Equal (Get-LineCount (ConvertTo-Plain ($an.Diff('S1', "$other,$good"))).files[0]) 3 'the known one still counts'
-    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')).Contains('_an.Changes(target, q["open"], q["all"])')) 'the route passes both lists'
+    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')).Contains('_an.Changes(target, q["open"], q["all"], q["v"])')) 'the route passes both lists and the version'
 }
 Test-Case 'changes: a file shown whole has all its lines, outside the limits, up to a cap of its own' {
     $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
     $cap = [CcDash.Analytics]::ChangesMaxWholeLines
     Add-Lines $f @((New-CreateLine 'wh1' $T0 'huge.txt' ($cap + 500)))
     Add-Lines $f @(1..900 | ForEach-Object { New-EditResultLine -Uuid "wm$_" -Ts ($T0 + 1000 + $_) -Result @{ filePath = 'C:\work\alpha\many.txt'; structuredPatch = @((New-Patch @("+edit $_"))) } })
-    # Enough other files to push the lines of the old ones out of what the reader keeps: older ones that are not in the list, and
-    # newer ones that keep as much as one file can.
-    Add-Lines $f @(1..10 | ForEach-Object { New-CreateLine "wa$_" ($T0 - 10000 + $_) "a$_.txt" 600 })
+    # Enough other files to fill what the reader keeps, each with as much as one file can have. The older ones, which are not in
+    # the list, lose their lines, and those in the list keep them.
+    Add-Lines $f @(1..55 | ForEach-Object { New-CreateLine "wa$_" ($T0 - 10000 + $_) "a$_.txt" 700 })
     Add-Lines $f @(foreach ($n in 1..45) { foreach ($k in 0, 1) { New-CreateLine "wo$n-$k" ($T0 + 10000 + 2 * $n + $k) "o$n.txt" 599 } })
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     $an = [CcDash.Analytics]::new($s)
@@ -2478,7 +2478,7 @@ Test-Case 'changes: a file shown whole has all its lines, outside the limits, up
     $many = $id['many.txt']; $huge = $id['huge.txt']
     $r = ConvertTo-Plain ($an.Diff('S1', $many))
     $m = Get-ChangedFile $r 'many.txt'
-    Assert-Equal "$(Get-LineCount $m) $($m.shortened) $($m.noRoom)" '0 True False' 'not kept, and not because of the other open files'
+    Assert-Equal "$(Get-LineCount $m) $($m.shortened) $($m.noRoom)" '300 True False' 'a file in the list always has its latest lines'
 
     $open = @((38..45 | ForEach-Object { $id["o$_.txt"] }) + $many + $huge) -join ','
     $r = ConvertTo-Plain ($an.Diff('S1', $open, "$many,$huge"))
@@ -2486,6 +2486,7 @@ Test-Case 'changes: a file shown whole has all its lines, outside the limits, up
     Assert-Equal "$(Get-LineCount $m) $($m.shortened) $($m.all)" '900 False True' 'all edits'
     Assert-Equal "$($m.hunks[0].lines[0]) $($m.hunks[-1].lines[0])" '+edit 1 +edit 900' 'oldest first'
     Assert-Equal "$(Get-LineCount $h) $($h.shortened) $($h.add)" "$cap True $($cap + 500)" 'the cap, and the file says so'
+    Assert-Equal "$($h.cut) $($h.hunks[0].lines[0]) $($m.cut)" 'True +row 1 False' 'one edit larger than the cap: its first lines, and the file says that too'
     $rest = 0; foreach ($x in $r.files) { if (-not $x.all) { $rest += Get-LineCount $x } }
     Assert-Equal $rest 2000 'the other open files still have the whole limit'
     Assert-Equal $an.ChangesReads 2 'one more read, for both files'
@@ -2521,6 +2522,159 @@ Test-Case 'changes: secrets are masked and long lines cut in a file shown whole'
     Assert-Equal ($lines[702..704] -join '|') '+[redacted]|+DB_PASSWORD=[redacted]|+after' 'the last lines'
     Assert-True ([CcDash.J]::ToJson($diff) -notmatch 'hunter|made-up-body') 'no secret in the answer'
 }
+Test-Case 'changes: a secret over the border of two checked parts stays masked' {
+    $begin = '-----BEGIN ' + 'PRIVATE KEY-----'; $end = '-----END ' + 'PRIVATE KEY-----'
+    $body = { param($n) 1..$n | ForEach-Object { "made-up-body-$_" } }
+    $name = 'DB_PASS' + 'WORD'
+    # A part has 600 lines. Each value starts before a border, and ends at it, after it, or some parts later.
+    $cases = [ordered]@{
+        'key, 40 lines'       = @($begin) + (& $body 40) + $end
+        'key, 1900 lines'     = @($begin) + (& $body 1900) + $end
+        'double quotes'       = @("$name = `"first made-up-body") + (& $body 40) + 'made-up-body last";'
+        'double quotes, long' = @("$name = `"first made-up-body") + (& $body 1500) + 'say \"made-up-body\" last"'
+        'single quotes'       = @("$name = 'first made-up-body") + (& $body 700) + "made-up-body last'"
+        'escaped quotes'      = @("$name = \`"first made-up-body") + (& $body 700) + 'made-up-body last\"'
+        'flag'                = @("tool --pass" + "word `"first made-up-body") + (& $body 40) + 'made-up-body last"'
+        'value on next line'  = @("$name =", 'made-up-body')
+    }
+    foreach ($c in $cases.Keys) {
+        foreach ($rows in 560, 580, 597, 598, 599, 600) {
+            $e = New-TestEnv
+            $text = @(1..$rows | ForEach-Object { "row $_" }) + $cases[$c] + 'after' + @(1..700 | ForEach-Object { "end $_" }) + "$name=made-up-body" + 'last'
+            Add-Lines (Get-TranscriptPath $e 'S1') @((New-EditResultLine -Uuid 'bd1' -Ts $T0 -Result @{ type = 'create'; filePath = 'C:\work\alpha\k.txt'; content = $text -join "`n" }))
+            $s = New-LoadedStore $e; [void]$s.Scan($null)
+            $an = [CcDash.Analytics]::new($s)
+            $id = (ConvertTo-Plain ($an.Diff('S1'))).files[0].id
+            $row = (ConvertTo-Plain ($an.Diff('S1', $id, $id))).files[0]
+            $lines = @($row.hunks[0].lines)
+            Assert-True (($lines -join "`n") -notmatch 'made-up') "${c} after ${rows}: no part of it"
+            Assert-Equal "$($row.notChecked) $($row.shortened) $($lines[$rows - 1])" "False False +row $rows" "${c} after ${rows}: the lines before"
+            $at = [Array]::IndexOf([string[]]$lines, '+after')
+            Assert-True ($at -gt $rows -and $at -le $rows + 2) "${c} after ${rows}: one or two lines for the value, not $($at - $rows)"
+            Assert-Equal ($lines[$at..($at + 1)] + $lines[-3..-1] -join '|') "+after|+end 1|+end 700|+$name=[redacted]|+last" "${c} after ${rows}: the lines after"
+        }
+    }
+    # The same as one check of the whole text, also for a key with no end and a quote that never closes.
+    foreach ($open in @(@($begin) + (& $body 900)), @("$name = `"never closed") + (& $body 900)) {
+        $e = New-TestEnv
+        $text = @(1..590 | ForEach-Object { "row $_" }) + $open
+        Add-Lines (Get-TranscriptPath $e 'S1') @((New-EditResultLine -Uuid 'bo1' -Ts $T0 -Result @{ type = 'create'; filePath = 'C:\work\alpha\k.txt'; content = $text -join "`n" }))
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        $an = [CcDash.Analytics]::new($s)
+        $id = (ConvertTo-Plain ($an.Diff('S1'))).files[0].id
+        $lines = @((ConvertTo-Plain ($an.Diff('S1', $id, $id))).files[0].hunks[0].lines) | ForEach-Object { $_.Substring(1) }
+        Assert-Equal ($lines -join "`n") ([CcDash.Analytics]::Redact($text -join "`n")) 'no end'
+    }
+}
+Test-Case 'changes: a file with very many keys is checked in parts, and one check that fails is not kept' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    # More keys than one check takes.
+    $many = (1..15000 | ForEach-Object { 'a=1 b=2 c=3 d=4 e=5 f=6 g=7 h=8' }) -join "`n"
+    Add-Lines $f @(
+        (New-EditResultLine -Uuid 'mk1' -Ts $T0 -Result @{ type = 'create'; filePath = 'C:\work\alpha\keys.txt'; content = $many }),
+        (New-CreateLine 'mk2' ($T0 + 1000) 'slow.txt' 1500))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $id = @{}; foreach ($x in (ConvertTo-Plain ($an.Diff('S1', ''))).files) { $id[$x.path] = $x.id }
+    $k = Get-ChangedFile (ConvertTo-Plain ($an.Diff('S1', '', $id['keys.txt']))) 'keys.txt'
+    Assert-Equal "$(Get-LineCount $k) $($k.shortened) $($k.notChecked)" '15000 False False' 'all lines'
+
+    $real = [CcDash.Analytics]::RedactChange
+    $hidden = '[hidden: text too large to check for secrets]'
+    try {
+        [CcDash.Analytics]::RedactChange = [Func[string, string]] { param($t) if ($t -match 'row (700|100)\n') { $hidden } else { [CcDash.Analytics]::Redact($t) } }
+        $r = ConvertTo-Plain ($an.Diff('S1', $id['slow.txt'], $id['slow.txt'])); $x = $r.files[0]
+        Assert-Equal "$($x.notChecked) $(Get-LineCount $x) $($x.hunks[-1].lines[-1])" "True 1  $hidden" 'nothing after a part that was not checked'
+        Assert-True ($null -eq $r.version) 'the page must not keep it'
+        [CcDash.Analytics]::RedactChange = [Func[string, string]] { param($t) if ($t -match 'row 700\n') { $hidden } else { [CcDash.Analytics]::Redact($t) } }
+        $x = (ConvertTo-Plain ($an.Diff('S1', $id['slow.txt'], $id['slow.txt']))).files[0]
+        Assert-Equal "$($x.notChecked) $(Get-LineCount $x) $($x.hunks[-1].lines[-1])" "True 601  $hidden" 'the parts before it are there'
+        [CcDash.Analytics]::RedactChange = [Func[string, string]] { $hidden }
+        $r = ConvertTo-Plain ($an.Diff('S1', $id['slow.txt']))
+        Assert-Equal "$($r.files[0].notChecked) $(Get-LineCount $r.files[0]) $($null -eq $r.version)" 'True 1 True' 'also for the latest lines'
+    }
+    finally { [CcDash.Analytics]::RedactChange = $real }
+    $r = ConvertTo-Plain ($an.Diff('S1', $id['slow.txt'], $id['slow.txt'])); $x = $r.files[0]
+    Assert-Equal "$($x.notChecked) $(Get-LineCount $x) $([bool]$r.version)" 'False 1500 True' 'the next request has all of it'
+    $x = (ConvertTo-Plain ($an.Diff('S1', $id['slow.txt']))).files[0]
+    Assert-Equal "$($x.notChecked) $(Get-LineCount $x) $($x.cut)" 'False 300 True' 'and the latest lines'
+}
+Test-Case 'changes: an answer that the page has already is not sent again' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-CreateLine 'vs1' $T0 'a.txt' 3), (New-CreateLine 'vs2' ($T0 + 1000) 'b.txt' 3))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $none = [NullString]::Value
+    $first = ConvertTo-Plain ($an.Diff('S1')); $a, $b = $first.files.id
+    $r = ConvertTo-Plain ($an.Diff('S1', $none, $none, $first.version))
+    Assert-Equal "$($r.unchanged) $($r.source) $($r.version -ceq $first.version) $($null -eq $r.PSObject.Properties['files'])" 'True transcript True True' 'the same request: no files'
+    $two = ConvertTo-Plain ($an.Diff('S1', "$a,$b"))
+    Assert-True ((ConvertTo-Plain ($an.Diff('S1', "$b,$a", $none, $two.version))).unchanged) 'the order of the ids does not count'
+    # Another set, a whole file, and a version that is none: the whole answer.
+    foreach ($x in @($a, $none, $two.version), @("$a,$b", $a, $two.version), @("$a,$b", $none, 'x'), @("$a,$b", $none, ''), @($none, $none, $two.version)) {
+        $r = ConvertTo-Plain ($an.Diff('S1', $x[0], $x[1], $x[2]))
+        Assert-Equal "$(@($r.files).Count) $($null -eq $r.PSObject.Properties['unchanged'])" '2 True' "not the same: $($x -join ' / ')"
+    }
+    $reads = $an.ChangesReads
+    $whole = ConvertTo-Plain ($an.Diff('S1', $a, $a)); [void]$an.Diff('S1', $a, $a, $whole.version)
+    Assert-Equal $an.ChangesReads $reads 'no read to find out'
+    Start-Sleep -Milliseconds 4100
+    Assert-True ((ConvertTo-Plain ($an.Diff('S1', "$a,$b", $none, $two.version))).unchanged) 'a transcript that did not grow'
+    Add-Lines $f @((New-CreateLine 'vs3' ($T0 + 2000) 'b.txt' 4))
+    Start-Sleep -Milliseconds 4100
+    $r = ConvertTo-Plain ($an.Diff('S1', "$a,$b", $none, $two.version))
+    Assert-Equal "$($r.files[0].edits) $($r.version -cne $two.version)" '2 True' 'a new edit'
+}
+Test-Case 'changes: long lines count too: a whole file and an answer have a limit of characters' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $text = { param($n) (1..$n | ForEach-Object { "$_ " + 'x' * 990 }) -join "`n" }
+    Add-Lines $f @(foreach ($n in 1..4) { New-EditResultLine -Uuid "lc$n" -Ts ($T0 + $n) -Result @{ type = 'create'; filePath = "C:\work\alpha\w$n.txt"; content = & $text 2500 } })
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $ids = (ConvertTo-Plain ($an.Diff('S1', ''))).files.id -join ','
+    $r = ConvertTo-Plain ($an.Diff('S1', '', $ids))
+    $size = { param($x) $c = 0; foreach ($k in $x.hunks) { foreach ($l in $k.lines) { $c += $l.Length } }; $c }
+    $sizes = @($r.files | ForEach-Object { & $size $_ })
+    Assert-True ($sizes[0] -le 2e6 -and $sizes[0] -gt 1.99e6 -and $sizes[1] -eq $sizes[0]) "the limit of one file: $sizes"
+    Assert-True ($sizes[2] -gt 0.9e6 -and ($sizes | Measure-Object -Sum).Sum -le 5e6) "the limit of the answer: $sizes"
+    Assert-Equal "$($r.files.shortened) $($r.files.cut)" 'True True True True True True True False' 'each says so'
+    Assert-Equal "$(Get-LineCount $r.files[3])" '0' 'the last one has no room'
+    # The latest lines of a file: what the reader keeps has a limit of characters.
+    $x = (ConvertTo-Plain ($an.Diff('S1', $r.files[0].id))).files[0]
+    Assert-Equal "$(Get-LineCount $x) $($x.shortened) $($x.cut) $($x.noRoom)" '201 True True False' '200,000 characters'
+}
+Test-Case 'changes: the caches drop what is not used, and requests at the same time read once' {
+    $e = New-TestEnv
+    foreach ($n in 1..8) {
+        Add-Lines (Get-TranscriptPath $e "C$n") @(foreach ($k in 1..9) { New-EditResultLine -Sid "C$n" -Uuid "cc$n-$k" -Ts ($T0 + $k) -Result @{ type = 'create'; filePath = "C:\work\alpha\f$k.txt"; content = 'x' } })
+    }
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $ids = (ConvertTo-Plain ($an.Diff('C1', ''))).files.id
+    $reads = { param([scriptblock]$Do) $before = $an.ChangesReads; & $Do; $an.ChangesReads - $before }
+    # Three pages with other whole files of one session: each is read once.
+    $sets = ($ids[0..4] -join ','), ($ids[4..8] -join ','), ($ids[2..6] -join ',')
+    Assert-Equal (& $reads { foreach ($round in 1..3) { foreach ($x in $sets) { [void]$an.Diff('C1', '', $x) } } }) 2 'the third set is there already'
+    # Six sessions stay. The least recently used one goes, not all.
+    foreach ($n in 2..6) { [void]$an.Diff("C$n", '') }
+    Assert-Equal (& $reads { [void]$an.Diff('C1', '') }) 0 'six fit'
+    [void]$an.Diff('C7', '')
+    Assert-Equal (& $reads { foreach ($n in 1, 3, 4, 5, 6, 7) { [void]$an.Diff("C$n", '') } }) 0 'all but the oldest are there'
+    Assert-Equal (& $reads { [void]$an.Diff('C2', '') }) 1 'the oldest one went'
+    # Not used for ten minutes: gone, with no request.
+    [void]$an.Diff('C1', '', $sets[0])
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    Assert-Equal $an.TrimChanges($now + [CcDash.Analytics]::ChangesIdleMs - 60000) '6 5' 'not yet'
+    Assert-Equal $an.TrimChanges($now + [CcDash.Analytics]::ChangesIdleMs + 60000) '0 0' 'all text is gone'
+
+    $t = $an.FindChanges('C8'); $all = $ids[0..4] -join ','
+    $start = [Threading.ManualResetEventSlim]::new($false)
+    Assert-Equal (& $reads {
+            $jobs = 1..6 | ForEach-Object { $ps = [PowerShell]::Create().AddScript({ param($an, $t, $all, $start) $start.Wait(); [void]$an.Changes($t, '', $all) }).AddArgument($an).AddArgument($t).AddArgument($all).AddArgument($start); @{ ps = $ps; wait = $ps.BeginInvoke() } }
+            $start.Set()
+            foreach ($j in $jobs) { [void]$j.ps.EndInvoke($j.wait); Assert-Equal $j.ps.Streams.Error.Count 0 'no error'; $j.ps.Dispose() }
+        }) 2 'one read for the list and one for the whole files'
+}
 Test-Case 'changes: the page asks for the lines of open files, and shows loading, notes and whole files' {
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
     $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
@@ -2538,8 +2692,8 @@ El.prototype = {
   get textContent() { return this.kids.map(function (k) { return typeof k === 'string' ? k : k.textContent; }).join(''); },
   set textContent(t) { this.kids = [t]; },
   get open() { return 'open' in this.attrs; },
-  appendChild: function (c) { if (c.tagName === '#FRAG') { this.kids = this.kids.concat(c.kids); } else this.kids.push(c); return c; },
-  removeChild: function (c) { this.kids.splice(this.kids.indexOf(c), 1); if (c instanceof El && c.contains(document.activeElement)) document.activeElement = null; },
+  appendChild: function (c) { var me = this; if (c.tagName === '#FRAG') { c.kids.forEach(function (k) { k.parentNode = me; }); this.kids = this.kids.concat(c.kids); } else { if (c.parentNode) c.parentNode.removeChild(c); if (c instanceof El) c.parentNode = this; this.kids.push(c); } return c; },
+  removeChild: function (c) { this.kids.splice(this.kids.indexOf(c), 1); c.parentNode = null; if (c instanceof El && c.contains(document.activeElement)) document.activeElement = null; },
   setAttribute: function (k, v) { this.attrs[k] = v; }, getAttribute: function (k) { return k in this.attrs ? this.attrs[k] : null; },
   hasAttribute: function (k) { return k in this.attrs; }, removeAttribute: function (k) { delete this.attrs[k]; },
   addEventListener: function (n, f) { this.on[n] = f; },
@@ -2561,7 +2715,8 @@ function shortPath(p) { return p; }
 var authFailed = false, lastLive = null, sid = 'S 1';
 function liveActive() { return true; }
 function effectiveSid() { return sid; }
-function findSession() { return null; }
+var row = null;
+function findSession() { return row; }
 function rowHidden() { return false; }
 function setTimeout() { return 0; }   // no poll by itself: the test says when
 function clearTimeout() { }
@@ -2572,13 +2727,15 @@ $dom
 $poller
 $panel
 // ----- a server with files a to e; "limit" is how many open files get lines -----
-var names = ['a', 'b', 'c', 'd', 'e'], limit = 9;
+var names = ['a', 'b', 'c', 'd', 'e'], limit = 9, version = null, edits = 1;
 function answer(url) {
   var q = {}; url.split('?')[1].split('&').forEach(function (p) { var i = p.indexOf('='); q[p.slice(0, i)] = p.slice(i + 1); });
   var open = 'open' in q ? q.open.split(',') : names.slice(0, 3), all = (q.all || '').split(','), left = limit;
-  return { source: 'transcript', fileTotal: names.length, add: 1, del: 0, files: names.map(function (n) {
+  var now = version && version + '/' + url.split('&v=')[0];
+  if (now && q.v === encodeURIComponent(now)) return { source: 'transcript', unchanged: true, version: now };
+  return { source: 'transcript', version: now, fileTotal: names.length, add: 1, del: 0, files: names.map(function (n) {
     var whole = all.indexOf(n) >= 0, isOpen = whole || open.indexOf(n) >= 0, room = whole || (isOpen && left-- > 0);
-    return { id: n, path: n + '.txt', file: n, add: 1, del: 0, edits: 1, ts: 1, tag: null, open: isOpen, all: whole, noRoom: isOpen && !room, shortened: isOpen && !(whole && n !== 'e'),
+    return { id: n, path: n + '.txt', file: n, add: 1, del: 0, edits: n === 'a' ? edits : 1, ts: 1, tag: null, open: isOpen, all: whole, noRoom: isOpen && !room, shortened: isOpen && !(whole && n !== 'e'),
       hunks: room ? [{ ts: 1, lines: whole ? ['+' + n + ' old', '+' + n + ' new'] : ['+' + n + ' new'] }] : [] };
   }) };
 }
@@ -2678,6 +2835,58 @@ var base = '/api/diff?sid=S%201';
   names = ['a', 'b', 'c', 'd'];
   assert.strictEqual(await reply(), '/api/diff?sid=S2');
   assert.ok(openOnes() === 'abc' && !changeFolds.all.length);
+
+  // What the notes say.
+  function note(f) { f.open = true; f.hunks = f.hunks || [{ lines: ['+x', '+y'] }]; return changeNote(f); }
+  assert.ok(/only the first 2 lines of the latest change/.test(note({ all: true, shortened: true, cut: true }).text));
+  assert.ok(/only the first 2 lines of the latest change/.test(note({ shortened: true, cut: true }).text));
+  assert.ok(/^Not shown: the files with all lines/.test(note({ all: true, shortened: true, hunks: [] }).text));
+  var part = note({ all: true, notChecked: true });
+  assert.ok(/^A part of this file could not be checked/.test(part.text) && part.warn && !/All changes/.test(part.text));
+  assert.strictEqual(note({ notChecked: true }).button, null);
+  assert.strictEqual(note({}), null);
+
+  // The page names the version that it shows. "Nothing new" draws nothing.
+  base = '/api/diff?sid=S2'; version = 'v1';
+  function held(u) { return u + '&v=' + encodeURIComponent('v1/' + u); }
+  var abc = base + '&open=a,b,c';
+  diffPoller.kick(); assert.strictEqual(await reply(), abc);
+  before = box('b'); var boxB = before;
+  diffPoller.kick(); assert.strictEqual(await reply(), held(abc));
+  assert.ok(box('b') === before && /b new/.test(code('b')) && !asked.length);
+  // Folded and opened again: the lines are gone, so it asks for all of it.
+  toggle('b'); toggle('b');
+  assert.strictEqual(await reply(), base + '&open=a,c'); assert.strictEqual(await reply(), abc);
+  assert.ok(/b new/.test(code('b')) && !asked.length);
+  // A new name in the heading: also all of it. And when it comes while the page waits, at once after the answer.
+  row = { name: 'Tidy' }; diffPoller.kick(); assert.strictEqual(await reply(), abc);
+  assert.ok(/Tidy/.test(`$('diff-meta').textContent));
+  diffPoller.kick(); row = { name: 'Other' }; assert.strictEqual(await reply(), held(abc)); assert.strictEqual(await reply(), abc);
+  assert.ok(/Other/.test(`$('diff-meta').textContent) && !asked.length);
+  // Something else was drawn while the page waits, as after a change of the hidden projects.
+  diffPoller.kick(); renderDiffMsg('Loading…', '', null);
+  assert.strictEqual(await reply(), held(abc)); assert.strictEqual(await reply(), abc);
+  assert.ok(/a new/.test(code('a')));
+  // One file changed: only its block is new.
+  before = box('a'); boxB = box('b'); edits = 2; version = 'v2';
+  box('b').firstChild.focus(); diffPoller.kick(); await reply();
+  assert.ok(box('a') !== before && box('b') === boxB && document.activeElement === boxB.firstChild);
+
+  // A failed request: nothing stays at "Loading", and the other files go on.
+  async function fail() { var r = asked.shift(); r.fail(new Error('HTTP 500')); await tick(); return r.url; }
+  box('c').querySelector('.ch-more').click(); toggle('d');
+  assert.strictEqual(await fail(), abc + '&all=c');
+  await fail();
+  assert.strictEqual(code('d'), 'Could not load the lines (HTTP 500). The page tries again.');
+  more = box('c').querySelector('.ch-more');
+  assert.ok(more.textContent === 'Show all lines' && !more.getAttribute('aria-busy') && /Could not load the lines \(HTTP 500\)\.$/.test(box('c').querySelector('.ch-short').textContent));
+  assert.ok(!asked.length && !changeFolds.all.length, 'the choice is dropped');
+  diffPoller.kick(); assert.strictEqual(await reply(), abc + ',d');
+  assert.ok(/d new/.test(code('d')) && !/Could not/.test(code('c') + code('d')));
+  // A file that is whole already stays so when a later request fails.
+  box('c').querySelector('.ch-more').click(); await reply();
+  diffPoller.kick(); await fail();
+  assert.ok(changeFolds.all.join('') === 'c' && /c old/.test(code('c')) && !/Could not/.test(code('c')));
   console.log('ok');
 })().catch(function (e) { console.log(e.stack); process.exit(1); });
 "@, $Utf8)
@@ -4592,8 +4801,9 @@ Test-Case 'setup: task names are per user, an older task keeps its name, and a c
 Test-Case 'open: from Explorer the sign-in script goes on in PowerShell 7, and the launcher keeps the window on an error' {
     # No dashboard runs for this copy, so nothing opens: -ResolveOnly ends well, and a plain run fails with a message.
     $app = New-AppCopy; $tools = Join-Path $app 'tools'
-    function Invoke-Quiet([string]$Exe, [string[]]$List) {
+    function Invoke-Quiet([string]$Exe, [string[]]$List, [string]$SearchPath) {
         $psi = [Diagnostics.ProcessStartInfo]::new($Exe); $psi.WorkingDirectory = $app
+        if ($SearchPath) { $psi.Environment['PATH'] = $SearchPath }
         foreach ($x in $List) { $psi.ArgumentList.Add($x) }
         $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -4611,7 +4821,14 @@ Test-Case 'open: from Explorer the sign-in script goes on in PowerShell 7, and t
     Assert-Equal $r.code 0 "launcher: $($r.text)"; Assert-Equal $r.text.Trim() $want 'the launcher passes its arguments on'
     $r = Invoke-Quiet 'cmd.exe' @('/d', '/c', $cmd)
     Assert-Equal $r.code 1 "the launcher keeps the exit code: $($r.text)"
-    Assert-True ($r.text -like '*No access token*' -and $r.text -like '*Press any key*') "the message shows, and it waits: $($r.text)"
+    # "Press any key" is in the language of Windows.
+    $wait = (Invoke-Quiet 'cmd.exe' @('/d', '/c', 'pause')).text.Trim()
+    Assert-True ($wait.Length -gt 0 -and $r.text -like '*No access token*' -and $r.text.Contains($wait)) "the message shows, and it waits: $($r.text)"
+    # Without PowerShell 7: a search path with only the programs of Windows.
+    $system = [Environment]::SystemDirectory
+    $r = Invoke-Quiet (Join-Path $system 'cmd.exe') @('/d', '/c', $cmd) $system
+    Assert-Equal $r.code 1 "no pwsh: $($r.text)"
+    Assert-True ($r.text -like '*needs PowerShell 7*winget install*' -and $r.text.Contains($wait)) "no pwsh: the launcher says so and waits: $($r.text)"
     # "Run with PowerShell" in Explorer: Windows PowerShell 5.
     $ps5 = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     if (-not (Test-Path -LiteralPath $ps5)) { Skip-Test 'Windows PowerShell 5 not found' }
@@ -4621,6 +4838,9 @@ Test-Case 'open: from Explorer the sign-in script goes on in PowerShell 7, and t
     $r = Invoke-Quiet $ps5 @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script)
     Assert-Equal $r.code 1 "the exit code comes back: $($r.text)"
     Assert-True ($r.text -like '*No access token*') "the message shows: $($r.text)"
+    $r = Invoke-Quiet $ps5 @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script) $system
+    Assert-Equal $r.code 1 "no pwsh, Windows PowerShell 5: $($r.text)"
+    Assert-True ($r.text -like '*needs PowerShell 7*winget install*') "no pwsh: the script says so: $($r.text)"
     Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'tools\Open-Dashboard.ps1')) -match "(?s)if \(\`$code -ne 0\) \{ try \{ \[void\]\(Read-Host 'Press Enter to close'\) \}") 'and the window stays open'
 }
 Test-Case 'open: the sign-in link is not opened when no dashboard runs' {
