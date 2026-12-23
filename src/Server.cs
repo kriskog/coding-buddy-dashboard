@@ -5,6 +5,7 @@
 // - Strict Content-Security-Policy: the page cannot load or send anything off-host.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -43,6 +44,19 @@ namespace CcDash
                            "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
         const string ResetPath = "/api/plan-reset";
+        const string OpenToolsPath = "/api/open-tools-folder";
+        /// <summary>The header the page sends with OpenToolsPath. A page on another origin cannot add it without a CORS preflight, which gets no answer here.</summary>
+        public const string OpenHeader = "X-Dash-Open";
+        long? _lastOpen;   // Environment.TickCount64
+        readonly object _openGate = new object();
+
+        /// <summary>Shows a folder in Explorer. The tests put a stand-in here.</summary>
+        public static Action<string> ShowFolder = dir =>
+        {
+            var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")) { UseShellExecute = false };
+            psi.ArgumentList.Add(dir);
+            using var p = Process.Start(psi);
+        };
 
         static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
 
@@ -175,6 +189,43 @@ namespace CcDash
         public static bool OriginOk(string origin, string own) =>
             string.IsNullOrEmpty(origin) || string.Equals(origin, own, StringComparison.OrdinalIgnoreCase);
 
+        /// <summary>For the route that works without the token: the request must name the page's own origin and carry the page's header.</summary>
+        public static bool OpenAllowed(string origin, string own, string header) =>
+            !string.IsNullOrEmpty(origin) && OriginOk(origin, own) && header == "1";
+
+        /// <summary>At most one folder window in 3 s. Both times are in ms, from a clock that only goes forward.</summary>
+        public static bool OpenDue(long? lastMs, long nowMs) => lastMs == null || nowMs - lastMs.Value >= 3000;
+
+        /// <summary>The tools folder next to the page's folder, or null when it is not there.</summary>
+        public static string ToolsDirFor(string wwwDir)
+        {
+            if (string.IsNullOrEmpty(wwwDir)) return null;
+            var root = Path.GetDirectoryName(Path.GetFullPath(wwwDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var dir = root == null ? null : Path.Combine(root, "tools");
+            return dir != null && Directory.Exists(dir) ? dir : null;
+        }
+
+        /// <summary>
+        /// Shows the dashboard's own tools folder in Explorer, for the "Not signed in" note: the script that signs in is there.
+        /// It works without the token, because that note shows when the page has none. The request takes no input: the folder
+        /// is fixed, so a caller can only make that one window open.
+        /// </summary>
+        void OpenTools(HttpListenerContext ctx)
+        {
+            var req = ctx.Request;
+            if (!OpenAllowed(req.Headers["Origin"], Origin, req.Headers[OpenHeader])) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
+            var dir = ToolsDirFor(_cfg.WwwDir);
+            if (dir == null) { Send(ctx, 404, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"no tools folder\"}")); return; }
+            lock (_openGate)
+            {
+                if (!OpenDue(_lastOpen, Environment.TickCount64)) { Send(ctx, 429, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"too soon\"}")); return; }
+                _lastOpen = Environment.TickCount64;
+            }
+            try { ShowFolder(dir); }
+            catch (Exception) { Send(ctx, 500, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"could not open the folder\"}")); return; }
+            Send(ctx, 200, "application/json", Encoding.UTF8.GetBytes("{\"ok\":true}"));
+        }
+
         /// <summary>The token comes in a header, not a cookie: browsers send cookies to every localhost port.</summary>
         bool TokenOk(HttpListenerRequest req)
         {
@@ -191,8 +242,9 @@ namespace CcDash
             if (!IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !HostOk(req.Headers["Host"], _cfg.Port) || !OriginOk(req.Headers["Origin"], Origin) ||
                 (_cfg.Https && !req.IsSecureConnection)) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
             var path = req.Url.AbsolutePath;
-            // Read-only, except the one route that records a plan limit reset: POST only, so a link or an image cannot do it.
-            bool write = path == ResetPath;
+            // Read-only, except the route that records a plan limit reset and the one that shows the tools folder: POST only,
+            // so a link or an image cannot do it.
+            bool write = path == ResetPath || path == OpenToolsPath;
             if (req.HttpMethod != (write ? "POST" : "GET")) { Send(ctx, 405, "text/plain", Encoding.UTF8.GetBytes("Method not allowed")); return; }
 
             var q = req.QueryString;
@@ -207,6 +259,7 @@ namespace CcDash
             }
 
             if (!path.StartsWith("/api/")) { Send(ctx, 404, "text/plain", Encoding.UTF8.GetBytes("Not found")); return; }
+            if (path == OpenToolsPath) { OpenTools(ctx); return; }
             if (!TokenOk(req))
             {
                 Send(ctx, 401, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"unauthorized\",\"message\":\"Run tools\\\\Open-Dashboard.ps1 to sign in.\"}"));

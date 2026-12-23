@@ -434,6 +434,22 @@
     });
   }
 
+  /** The "Not signed in" note: asks the server to show its tools folder in Explorer. This works without the token. */
+  function openToolsFolder(btn, note, send) {
+    btn.disabled = true;
+    note.textContent = '';
+    return send('/api/open-tools-folder', { method: 'POST', headers: { 'X-Dash-Open': '1' }, cache: 'no-store' })
+      .then(function (r) { note.textContent = r.ok ? 'Opened in Explorer.' : r.status === 429 ? 'It is open already.' : 'Could not open the folder.'; })
+      .catch(function () { note.textContent = 'Could not open the folder: the dashboard does not answer.'; })
+      .then(function () { btn.disabled = false; });
+  }
+
+  function initAuthOpen() {
+    $('auth-open').addEventListener('click', function () {
+      openToolsFolder($('auth-open'), $('auth-open-note'), function (u, o) { return fetch(u, o); });
+    });
+  }
+
   function showAuth() {
     if (authFailed) return;
     authFailed = true;
@@ -2575,6 +2591,7 @@
   function init() {
     initSplits();
     initPlanReset();
+    initAuthOpen();
     var tabs = document.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) tabs[i].addEventListener('click', function (e) { setView(e.currentTarget.getAttribute('data-view')); });
 

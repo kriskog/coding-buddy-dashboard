@@ -2487,6 +2487,69 @@ function New-TimedStep([long]$Ts, [long]$Cw5 = 0, [long]$Cw1h = 0, [long]$Cr = 1
     $s
 }
 
+Test-Case 'server: the open-folder route shows only the tools folder, for the page alone' {
+    $own = 'http://localhost:8790'
+    Assert-True ([CcDash.Server]::OpenAllowed($own, $own, '1')) 'the page itself'
+    Assert-True ([CcDash.Server]::OpenAllowed('HTTP://LOCALHOST:8790', $own, '1')) 'case of the origin'
+    foreach ($bad in @($null, $own, '1'), @('', $own, '1'), @('http://localhost:8791', $own, '1'), @('https://localhost:8790', $own, '1'),
+        @('http://example.com', $own, '1'), @('null', $own, '1'), @($own, $own, $null), @($own, $own, ''), @($own, $own, 'true')) {
+        Assert-True (-not [CcDash.Server]::OpenAllowed($bad[0], $bad[1], $bad[2])) "refused: origin '$($bad[0])', header '$($bad[2])'"
+    }
+    Assert-True ([CcDash.Server]::OpenDue($null, 0)) 'the first one, also right after the computer started'
+    Assert-True (-not [CcDash.Server]::OpenDue(10000, 12999)) 'too soon'
+    Assert-True ([CcDash.Server]::OpenDue(10000, 13000)) 'due'
+    $root = New-TempDir
+    $www = Join-Path $root 'www'; $tools = Join-Path $root 'tools'
+    New-Item -ItemType Directory $www | Out-Null
+    Assert-True ($null -eq [CcDash.Server]::ToolsDirFor($www)) 'no tools folder'
+    Assert-True ($null -eq [CcDash.Server]::ToolsDirFor('')) 'no page folder'
+    New-Item -ItemType Directory $tools | Out-Null
+    Assert-Equal ([CcDash.Server]::ToolsDirFor($www)) $tools 'next to the page folder'
+    Assert-Equal ([CcDash.Server]::ToolsDirFor("$www\")) $tools 'with a backslash at the end'
+    # The route: before the token check, POST only, nothing of the request goes into the folder, and one window in 3 s.
+    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
+    Assert-True ($code -match '(?s)bool write = path == ResetPath \|\| path == OpenToolsPath;.*?if \(path == OpenToolsPath\) \{ OpenTools\(ctx\); return; \}\s*if \(!TokenOk\(req\)\)') 'POST only, and it needs no token'
+    $route = [regex]::Match($code, '(?s)void OpenTools\(HttpListenerContext ctx\).*?\n        \}').Value
+    Assert-True ($route -match '(?s)if \(!OpenAllowed\(req\.Headers\["Origin"\], Origin, req\.Headers\[OpenHeader\]\)\).*?403.*?ToolsDirFor\(_cfg\.WwwDir\).*?if \(!OpenDue\(_lastOpen, Environment\.TickCount64\)\).*?429.*?ShowFolder\(dir\)') "the checks come first: $route"
+    Assert-True ($route -notmatch 'QueryString|InputStream|req\.Url') 'it reads nothing else of the request'
+    $shown = [Collections.Generic.List[string]]::new()
+    $real = [CcDash.Server]::ShowFolder
+    try {
+        [CcDash.Server]::ShowFolder = [Action[string]] { param($d) $shown.Add($d) }.GetNewClosure()
+        [CcDash.Server]::ShowFolder.Invoke($tools)
+    }
+    finally { [CcDash.Server]::ShowFolder = $real }
+    Assert-Equal ($shown -join '|') $tools 'a stand-in can take the place of Explorer'
+    Assert-True ($code -match '(?s)ShowFolder = dir =>.*?"explorer\.exe"\)\) \{ UseShellExecute = false \};\s*psi\.ArgumentList\.Add\(dir\);') 'Explorer gets the folder as one argument, with no shell'
+
+    # The page: the button of the "Not signed in" note sends the header and says what happened.
+    $html = Get-Content -Raw (Join-Path $RepoRoot 'www\index.html')
+    Assert-True ($html -match '(?s)id="auth"[^>]*hidden>.*?<button type="button" class="btn" id="auth-open">.*?id="auth-open-note" role="status"') 'the button is in the note'
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $fn = [regex]::Match($js, '(?s)  function openToolsFolder\(btn, note, send\).*?\n  \}').Value
+    Assert-True ($fn -and $js -match "openToolsFolder\(\`$\('auth-open'\), \`$\('auth-open-note'\), function \(u, o\) \{ return fetch\(u, o\); \}\)") 'the page code was found'
+    $script = Join-Path (New-TempDir) 'open.js'
+    [IO.File]::WriteAllText($script, @"
+$fn
+function run(answer) {
+  var btn = { disabled: false }, note = { textContent: 'old' }, seen = '';
+  return openToolsFolder(btn, note, function (u, o) {
+    seen = o.method + ' ' + u + ' ' + JSON.stringify(o.headers) + ' ' + btn.disabled;
+    return answer === null ? Promise.reject(new Error('down')) : Promise.resolve(answer);
+  }).then(function () { console.log(seen + ' -> ' + note.textContent + ' ' + btn.disabled); });
+}
+run({ ok: true, status: 200 }).then(function () { return run({ ok: false, status: 429 }); })
+  .then(function () { return run({ ok: false, status: 403 }); }).then(function () { return run(null); });
+"@, $Utf8)
+    $out = @(node $script)
+    Assert-Equal $LASTEXITCODE 0 'node ran'
+    $sent = 'POST /api/open-tools-folder {"X-Dash-Open":"1"} true -> '
+    Assert-Equal $out[0] ($sent + 'Opened in Explorer. false') 'opened'
+    Assert-Equal $out[1] ($sent + 'It is open already. false') 'too soon'
+    Assert-Equal $out[2] ($sent + 'Could not open the folder. false') 'refused'
+    Assert-Equal $out[3] ($sent + 'Could not open the folder: the dashboard does not answer. false') 'no answer'
+}
 Test-Case 'cache: hot, cooling and cold with a 5-minute TTL, and cold starts' {
     $e = New-TestEnv; $s = New-LoadedStore $e; $an = [CcDash.Analytics]::new($s)
     $list = [System.Collections.Generic.List[CcDash.Step]]::new()
