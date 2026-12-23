@@ -4105,9 +4105,11 @@ Test-Case 'setup: when HTTPS is refused after the questions, the other answers s
     Assert-Equal $c.port $port 'the port is saved'; Assert-True ($c.PSObject.Properties.Name -notcontains 'https') 'no HTTPS'
     # The switch still stops at once, on the folder too: without the file, no dashboard counts as running.
     $done = Join-Path $app 'done.txt'; Remove-Item -LiteralPath $done
-    $r = Invoke-Setup $app $dir @('-Https', '-PlanReading'); Assert-Equal $r.code 1 $r.text
+    # The other step is one that needs no claude command, with a Claude folder that has no settings yet.
+    $clean = New-TempDir
+    $r = Invoke-Setup $app $clean @('-Https', '-StatusLine'); Assert-Equal $r.code 1 $r.text
     Assert-True ($r.text -like '*-Https was not started*Other accounts on this computer can change the files*' -and $r.text -notlike '*went on*') $r.text
-    Assert-True (-not (Test-Path -LiteralPath $done)) 'no other step was done'
+    Assert-True (-not (Test-Path -LiteralPath $done) -and -not (Test-Path -LiteralPath (Join-Path $clean 'settings.json'))) 'no other step was done'
     # The logon task is there, and the dashboard was started by hand: only HTTPS needs a restart, so only HTTPS is left out.
     $port = Get-FreePort; $dir = New-TempDir; $app = New-AppCopy @{ port = $port }; $done = Join-Path $app 'done.txt'
     [IO.File]::WriteAllText($done, '')
@@ -4122,9 +4124,9 @@ Test-Case 'setup: when HTTPS is refused after the questions, the other answers s
     Assert-True ((Get-Content -Raw (Join-Path $app 'config.local.json') | ConvertFrom-Json).PSObject.Properties.Name -notcontains 'https') 'no HTTPS'
     # With a switch, it stops at once.
     foreach ($switch in '-Https', '-StartAtLogon') {
-        $r = Invoke-Setup $app $dir @($switch, '-PlanReading'); Assert-Equal $r.code 1 "$switch $($r.text)"
+        $r = Invoke-Setup $app $clean @($switch, '-StatusLine'); Assert-Equal $r.code 1 "$switch $($r.text)"
         Assert-True ($r.text -like '*started by hand*' -and $r.text -notlike '*went on*') "$switch $($r.text)"
-        Assert-Equal ([IO.File]::ReadAllText($done)) 'plan;' "$switch does no other step"
+        Assert-True ([IO.File]::ReadAllText($done) -eq 'plan;' -and -not (Test-Path -LiteralPath (Join-Path $clean 'settings.json'))) "$switch does no other step"
     }
 }
 Test-Case 'setup: a declined administrator prompt after the questions leaves only HTTPS out, and keeps the port of a dashboard with HTTPS' {
