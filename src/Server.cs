@@ -128,6 +128,8 @@ namespace CcDash
                 var period = TimeSpan.FromMinutes(_cfg.BackgroundScanMinutes);
                 _bgTimer = new Timer(_ => BackgroundScan(), null, period, period);
             }
+            // The files that may wait get their write also when the page is closed and no background scan runs.
+            if (_store.SaveEveryMs > 0) _saveTimer = new Timer(_ => SaveIfDue(), null, _store.SaveEveryMs, _store.SaveEveryMs);
             int errors = 0;
             while (!_stopping)
             {
@@ -143,22 +145,39 @@ namespace CcDash
                 ThreadPool.QueueUserWorkItem(_ => SafeHandle(ctx));
             }
             try { _listener.Close(); } catch { }
+            SaveAtStop();
         }
 
         public void Stop()
         {
             _stopping = true;
             try { _bgTimer?.Dispose(); } catch { }
+            try { _saveTimer?.Dispose(); } catch { }
             try { _listener?.Stop(); } catch { }
-            // sessions.json and state.json may still wait for their next write.
-            if (Monitor.TryEnter(_gate, 2000))
-            {
-                try { _store.Flush(); } catch { }
-                finally { Monitor.Exit(_gate); }
-            }
         }
 
-        Timer _bgTimer;
+        /// <summary>
+        /// sessions.json and state.json may wait for their write (Store.SaveEveryMs). This writes them when their time has
+        /// come, also when no page asks and no scan runs. Returns true when it had the store lock.
+        /// </summary>
+        public bool SaveIfDue()
+        {
+            if (_stopping || !Monitor.TryEnter(_gate)) return false;
+            try { _store.FlushIfDue(); return true; }
+            catch (Exception) { return false; /* file locked: the next pass retries */ }
+            finally { Monitor.Exit(_gate); }
+        }
+
+        /// <summary>The last write, when the loop of Run has ended. Run returns only after it, so the caller still holds the instance lock.</summary>
+        void SaveAtStop()
+        {
+            if (!Monitor.TryEnter(_gate, 5000)) return;
+            try { _store.Flush(); }
+            catch (Exception) { /* the next start reads the lines again */ }
+            finally { Monitor.Exit(_gate); }
+        }
+
+        Timer _bgTimer, _saveTimer;
 
         /// <summary>One background ingest pass. Skips when a request holds the store lock (it scans anyway). Returns true when it scanned.</summary>
         public bool BackgroundScan()
