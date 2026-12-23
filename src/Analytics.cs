@@ -1117,9 +1117,20 @@ namespace CcDash
         static readonly Regex AssignQuoted = Rx(@"\G\\?[""']");
         static readonly Regex RestOfLine = Rx(@"\G[^\r\n]+");
         // After the first value: " = " when that value was a type (name: str = "x", name: string | null = "x",
-        // name: Dict[str, str] = "x", name: &'static str = "x"), or nothing when it ended in "=" (name: str="x").
+        // name: Dict[str, str] = "x", name: &'static str = "x").
         static readonly Regex AssignTyped = Rx(
-            @"\G(?:(?<==)(?=\\?[""'])|(?:'\w{1,64}[ \t]+\w{1,64})?(?:[ \t]*(?:[|&][ \t]*[\w.\[\]<>?]{1,64}|,[ \t]*[\w.\[<]{0,64}[\]>]{1,8})){0,8}[ \t]*=(?![=>~])[ \t]*)");
+            @"\G(?:'\w{1,64}[ \t]+\w{1,64})?(?:[ \t]*(?:[|&][ \t]*[\w.\[\]<>?]{1,64}|,[ \t]*[\w.\[<]{0,64}[\]>]{1,8})){0,8}[ \t]*=(?![=>~])[ \t]*");
+        // name: str="x": the first value is a type name and one "=", and a quote follows. A value with base64 padding before
+        // the closing quote of a string ("...;key=abc==") ends the same way, so the name is short and has no digit.
+        static readonly Regex AssignTypeGlued = Rx(@"\G[A-Za-z_][A-Za-z_.\[\]<>?]{0,18}=(?=\\?[""'])");
+        // The quoted value after such a type, or after a call (name = Wrap("x")): it stays on its line. A quote that does
+        // not close there: to the end of the line.
+        static readonly Regex AssignQuotedLine = Rx(
+            @"\G(?:\\""(?:[^""\\\r\n]|\\(?![""\r\n]))*\\""|""(?:[^""\\\r\n]|\\[^\r\n])*""|'[^'\r\n]*'|\\?[""'][^\r\n]*)");
+        // An unquoted value after "==" or "=>" that is not a word, a variable or a call: 8 characters or more with a digit,
+        // or 20 or more, as in AuthRaw. The length is capped, and a longer value counts as a secret, so each try is short.
+        static readonly Regex CodeSecret = Rx(
+            @"\G(?!https?://)(?=[^\s""',;\\]{20}|[^\s""',;\\0-9]{0,19}[0-9])[^\s""',;\\$<>{}()\[\]=](?:(?>[^\s""',;\\$<>{}()\[\]]{7,511})(?=[\s""',;\\]|$)|[^\s""',;\\$<>{}()\[\]]{512})");
         static readonly Regex KeyWords = Rx(@"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+");
         static readonly string[] SecretWordEnds = { "password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "accesskey", "accountkey", "sharedaccesskey", "privatekey", "encryptionkey" };
         static readonly string[] SecretPairs = { "api key", "access key", "account key", "private key", "encryption key", "client secret", "shared access" };
@@ -1184,18 +1195,26 @@ namespace CcDash
                 if (++keys > RedactMaxKeys) return UncheckedText;
                 int next = m.Index + m.Length;
                 // "token == x", "token === x" and "token => x" are code. A quoted value after them is masked: 'token' => 'x' is a hash.
-                var op = m.Groups[2].Value;
-                bool code = op == "=>" || op.StartsWith("==", StringComparison.Ordinal);
-                if (KeyIsSecret(m.Groups[1].Value) && (!code || AssignQuoted.IsMatch(s, next)))
+                // So is an unquoted one that looks like a secret. "token==x" with no space is "token=" and a value that starts with "=".
+                var op = m.Groups[2];
+                int opEnd = op.Index + op.Length;
+                bool code = op.Value == "=>" || (op.Value.StartsWith("==", StringComparison.Ordinal) &&
+                    (char.IsWhiteSpace(s[op.Index - 1]) || (opEnd < s.Length && char.IsWhiteSpace(s[opEnd]))));
+                if (KeyIsSecret(m.Groups[1].Value) && (!code || AssignQuoted.IsMatch(s, next) || CodeSecret.IsMatch(s, next)))
                 {
                     int end = ValueEnd(s, m, next);
                     if (end >= 0)
                     {
                         sb ??= new StringBuilder(s.Length);
                         sb.Append(s, copied, next - copied).Append("[redacted]");
+                        int first = next;
                         copied = next = end;
-                        var typed = AssignTyped.Match(s, next);
-                        var v = typed.Success ? AssignValue.Match(s, typed.Index + typed.Length) : Match.Empty;
+                        // A second value: after a type (name: str = "x", name: str="x"), or the quoted argument of a call (name = Wrap("x")).
+                        var glued = op.Value == ":" ? AssignTypeGlued.Match(s, first) : Match.Empty;
+                        bool sameLine = (glued.Success && glued.Index + glued.Length == end) ||
+                            (s[end - 1] == '(' && !AssignQuoted.IsMatch(s, first) && AssignQuoted.IsMatch(s, end));
+                        var typed = sameLine ? Match.Empty : AssignTyped.Match(s, next);
+                        var v = sameLine ? AssignQuotedLine.Match(s, end) : typed.Success ? AssignValue.Match(s, typed.Index + typed.Length) : Match.Empty;
                         if (v.Success)
                         {
                             sb.Append(s, copied, v.Index - copied).Append("[redacted]");
@@ -1230,13 +1249,40 @@ namespace CcDash
         static readonly Regex UrlUserToken = Rx(@"(://)(?:[^\s:/@?#""'<>\\()\[\]]{21,}|(?:sk-|[sr]k_|gh[pousr]_|github_pat_|glpat-|npm_|xox[abprs]-|AKIA|AIza|eyJ)[^\s:/@?#""'<>\\()\[\]]*)(?=(?::(?:\[redacted\])?)?@)");
         static readonly Regex FlagSecret = Rx(@"(?i)(--?(?:password|passwd|passphrase|pwd|token|secret|api-key|apikey|access-key|secret-key|encryption-key|client-secret)(?:=|\s+))(""[^""]*""|'[^']*'|[""'][^\r\n]*|\S+)");
         // Any other flag, when FlagIsSecret says so: --db_password x, -DbPassword x. One dash only after a space.
-        static readonly Regex FlagName = Rx(@"((?:(?<![A-Za-z0-9_\-])--|(?<=[ \t])-)([A-Za-z0-9][A-Za-z0-9_\-]{0,63})[ \t]+)(""[^""]*""|'[^']*'|[""'][^\r\n]*|[^\s\-=|;&<>""'][^\s]*)");
+        // The value is matched only after a secret flag: MaskFlags looks for more flags inside any other value (sh -c "tool --db_password x").
+        static readonly Regex FlagName = Rx(@"(?:(?<![A-Za-z0-9_\-])--|(?<=[ \t])-)([A-Za-z0-9][A-Za-z0-9_\-]{0,63})[ \t]+(?=[^\s\-=|;&<>])");
+        static readonly Regex FlagValue = Rx(@"\G(?:""[^""]*""|'[^']*'|[""'][^\r\n]*|[^\s]+)");
         // curl -u user:pw / --user user:pw, and sshpass -p pw gitleaks:allow (redaction pattern description)
         static readonly Regex UserPass = Rx(@"(?i)((?:\s|^)(?:-u|--user)(?:=|\s+)[""']?[^\s:""']+:)(""[^""]*""|'[^']*'|[^\s""']+)");
         static readonly Regex SshPass = Rx(@"(?i)(\bsshpass\s+-p\s*)(""[^""]*""|'[^']*'|\S+)");
         // mysql/mysqldump/mysqladmin -pSECRET (no space: with a space, -p only prompts)
         static readonly Regex MysqlPass = Rx(@"(?i)(\bmysql(?:dump|admin)?\b[^\r\n|;&]{0,200}?\s-p)(?=[^\s-])(""[^""]*""|'[^']*'|\S+)");
         static readonly Regex PlainSecureString = Rx(@"(?i)(\bConvertTo-SecureString\s+(?:-String\s+)?)(""[^""]*""|'[^']*')");
+
+        /// <summary>Masks the value of each flag with a secret name. After any other flag the scan goes on right after its name.</summary>
+        static string MaskFlags(string s)
+        {
+            StringBuilder sb = null;
+            int copied = 0, flags = 0;
+            var m = FlagName.Match(s);
+            while (m.Success)
+            {
+                if (++flags > RedactMaxKeys) return UncheckedText;
+                int next = m.Index + m.Length;
+                if (FlagIsSecret(m.Groups[1].Value))
+                {
+                    var v = FlagValue.Match(s, next);
+                    if (v.Success)
+                    {
+                        sb ??= new StringBuilder(s.Length);
+                        sb.Append(s, copied, next - copied).Append("[redacted]");
+                        copied = next = v.Index + v.Length;
+                    }
+                }
+                m = FlagName.Match(s, next);
+            }
+            return sb == null ? s : sb.Append(s, copied, s.Length - copied).ToString();
+        }
 
         /// <summary>Best-effort masking of common secret formats in text shown in the UI.</summary>
         public static string Redact(string s)
@@ -1254,7 +1300,7 @@ namespace CcDash
                 s = UrlCreds.Replace(s, "$1:[redacted]@");
                 s = UrlUserToken.Replace(s, "$1[redacted]");
                 s = FlagSecret.Replace(s, "$1[redacted]");
-                s = FlagName.Replace(s, m => FlagIsSecret(m.Groups[2].Value) ? m.Groups[1].Value + "[redacted]" : m.Value);
+                s = MaskFlags(s);
                 s = UserPass.Replace(s, "$1[redacted]");
                 s = SshPass.Replace(s, "$1[redacted]");
                 s = MysqlPass.Replace(s, "$1[redacted]");
