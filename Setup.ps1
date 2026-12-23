@@ -6,6 +6,7 @@
     With no switches it asks about each optional part. With switches it asks nothing, so a script or an AI agent
     can run it. Only -Firewall and -Https need administrator rights; all other parts need none. It can be run again:
     parts that are set up already stay or are renewed.
+    When you answer the questions and only HTTPS cannot be set up, the other answers are still used. The exit code is then 1.
 
     It changes only what you choose:
     - StartAtLogon: a scheduled task that starts the dashboard hidden at logon (and starts it now).
@@ -101,7 +102,7 @@ foreach ($name in 'config.json', 'config.local.json') {
             Write-Warning "$p is not valid JSON, so its settings are not used here."
             continue
         }
-        foreach ($k in $c.Keys) { $cfg[$k] = $c[$k] }
+        foreach ($k in $c.Keys) { if ($k -notlike '_*') { $cfg[$k] = $c[$k] } }
     }
 }
 $savedPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
@@ -181,7 +182,7 @@ function Write-Settings($Node) {
 function Get-OldBackup { @(Get-ChildItem -LiteralPath $claudeDir -File -Filter 'settings.json.bak-*' -ErrorAction SilentlyContinue | Where-Object Name -Match '^settings\.json\.bak-\d{8}-\d{6}-\d{3}$') }
 function Get-OldBackupText {
     $n = (Get-OldBackup).Count
-    if ($n) { "$n backup(s) of settings.json from an older version of this setup are in $claudeDir. They can hold keys. When your settings work, delete them: Remove-Item -Path $(ConvertTo-Quoted (Join-Path $claudeDir 'settings.json.bak-*'))" }
+    if ($n) { "$n backup(s) of settings.json from an older version of this setup are in $claudeDir. They can hold keys. When your settings work, delete them: Get-ChildItem -LiteralPath $(ConvertTo-Quoted $claudeDir) -Filter 'settings.json.bak-*' | Remove-Item" }
 }
 function Write-Json([string]$Path, $Node) {
     $opt = [Text.Json.JsonSerializerOptions]::new()
@@ -467,9 +468,10 @@ if ($Port) {
     if ((Get-TaskState $TaskName $startScript) -eq 'ours') { $StartAtLogon = $true }
 }
 $open = Test-OthersCanWrite
-$asked = $false
+$asked = $false; $interactive = $false
 if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or $Firewall -or $Https -or $Port)) {
     if ([Console]::IsInputRedirected) { throw 'Nothing chosen. Use one or more of -StartAtLogon, -StatusLine, -PlanReading, -ProtectFolder, -Firewall, -Https and -Port, or -Check.' }
+    $interactive = $true
     function Read-YesNo([string]$Question) { (Read-Host "$Question [y/N]").Trim() -in 'y', 'yes' }
     if ($open) {
         Write-Host $othersText
@@ -514,6 +516,24 @@ if ($Https) {
     }
 }
 $taskOurs = (Get-TaskState $TaskName $startScript) -eq 'ours'
+$stopped = $false        # the dashboard was stopped for the step as administrator
+$httpsRefused = $false   # the questions were answered, and HTTPS could not be done
+$httpsLater = 'pwsh -File .\Setup.ps1 -Https'
+# HTTPS cannot be done. With -Https, setup stops. After the questions, only HTTPS is left out: the other answers still count.
+function Stop-Https([string]$Text) {
+    if (-not $interactive) { throw $Text }
+    Write-Warning $Text
+    $script:httpsTodo = ''; $script:httpsRefused = $true
+    if (-not $httpsOn) { return }
+    # HTTPS stays on as it was, so the port stays too: its certificate is bound to the old one.
+    if ($portChanged) {
+        $script:httpsLater += " -Port $activePort"
+        $script:activePort = $savedPort; $script:portChanged = $false
+        $script:url = Get-Url
+    }
+    # The task is there already: it only has to start what was stopped.
+    if ($taskOurs) { $script:StartAtLogon = $stopped }
+}
 # A new certificate or address needs a restart, as a new port does.
 if ($httpsTodo -in 'adopt', 'make' -and $taskOurs) { $StartAtLogon = $true }
 
@@ -525,8 +545,8 @@ if ($StartAtLogon) {
 # The step as administrator binds the certificate only while nothing listens on the port: a program that is there
 # already could be another account's. So the dashboard is stopped first, and that must be possible.
 if ($httpsTodo -eq 'make') {
-    if ((Test-InstanceRunning $dataDir) -and -not ($taskOurs -and (Test-Stoppable))) { throw 'The dashboard runs, started by hand. -Https needs its port free: press Ctrl+C in its window, then run this again.' }
-    if ((Test-PortInUse) -and -not (Test-InstanceRunning $dataDir $activePort)) { throw "Another program uses port $activePort, so HTTPS cannot be set up there. Stop it, or choose another port, for example -Port $(Get-FreePort ($activePort + 1))." }
+    if ((Test-InstanceRunning $dataDir) -and -not ($taskOurs -and (Test-Stoppable))) { Stop-Https 'The dashboard runs, started by hand. -Https needs its port free: press Ctrl+C in its window, then run this again.' }
+    elseif ((Test-PortInUse) -and -not (Test-InstanceRunning $dataDir $activePort)) { Stop-Https "Another program uses port $activePort, so HTTPS cannot be set up there. Stop it, or choose another port, for example -Port $(Get-FreePort ($activePort + 1))." }
 }
 # A new port must be free. The saved one may be in use by this dashboard itself.
 if (($StartAtLogon -or $portChanged) -and (Test-PortInUse) -and ($portChanged -or -not (Test-Answering))) {
@@ -554,10 +574,10 @@ $parentText = Get-ParentText
 if ($parentText) { Write-Warning $parentText }
 if ($httpsTodo -eq 'make') {
     $risk = Get-FolderRisk
-    if ($risk) { throw "-Https was not started. The command that runs as administrator is made from tools\Https.ps1 in this folder. $risk $riskNote" }
+    if ($risk) { Stop-Https "-Https was not started. The command that runs as administrator is made from tools\Https.ps1 in this folder. $risk $riskNote" }
 }
 
-if ($Firewall) {
+function Set-FirewallRule {
     $make = "Remove-NetFirewallRule -DisplayName '$ruleName' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Protocol TCP -LocalPort $activePort -Action Block | Out-Null"
     $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if ((Get-FirewallState) -eq 'ok') { Write-Host "The firewall rule for port $activePort is there already." }
@@ -569,12 +589,14 @@ if ($Firewall) {
     if ((Get-FirewallState) -eq 'ok') { Write-Host "A firewall rule closes port $activePort to other computers. To remove it (as administrator): Remove-NetFirewallRule -DisplayName '$ruleName'" }
     else { Write-Warning "The firewall rule was not made. Run this in a PowerShell window that you opened as administrator: $make" }
 }
+# After the questions, HTTPS comes first: when it cannot be done, the port can stay the old one.
+if ($Firewall -and -not $interactive) { Set-FirewallRule }
 
 $newThumb = ''
 $httpsSwitched = $false   # true when a new access token is needed
 if ($httpsTodo -eq 'ok') { Write-Host "HTTPS is set up already for port $activePort." }
 elseif ($httpsTodo) {
-    $command = ''; $stopped = $false
+    $command = ''
     if ($httpsTodo -eq 'make') {
         $install = @{ Port = $activePort; Sid = $mySid; OldPort = $(if ($portChanged -and $httpsOn) { $savedPort } else { 0 }); OldThumbprint = $savedThumb; All = [bool]$RemoveHttpsLeftovers }
         $command = Get-HttpsElevatedCommand @install
@@ -583,24 +605,31 @@ elseif ($httpsTodo) {
             $stopped = $true
             # The stopped processes need a moment to end and to let go of the lock.
             for ($i = 0; $i -lt 50 -and (Test-InstanceRunning $dataDir); $i++) { Start-Sleep -Milliseconds 200 }
-            if (Test-InstanceRunning $dataDir) { throw 'The dashboard could not be stopped, so -Https was not started. Stop it, then run this again.' }
+            if (Test-InstanceRunning $dataDir) { Stop-Https 'The dashboard could not be stopped, so -Https was not started. Stop it, then run this again.' }
         }
-        Invoke-Elevated (Get-HttpsElevatedCommand @install -Compact)
-        $found = Get-HttpsBoundThumbprint $activePort
+        if (-not $httpsRefused) {
+            Invoke-Elevated (Get-HttpsElevatedCommand @install -Compact)
+            $found = Get-HttpsBoundThumbprint $activePort
+        }
     }
-    if ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') { $newThumb = $found }
+    if ($httpsRefused) { $found = $null }
+    elseif ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') { $newThumb = $found }
     else {
         Write-ElevatedCommand $command
         $again = "Setup.ps1 -Https$(if ($portChanged) { " -Port $activePort" })"
         if ($httpsOn) {
             # The config stays as it is, with HTTPS on. The parts of the saved port were not removed: start it again.
-            if ($stopped) { try { & (Join-Path $root 'tools\Register-StartupTask.ps1') -Restart -TaskName $TaskName } catch { Write-Warning $_.Exception.Message } }
-            if ($portChanged) { throw "HTTPS is not ready for port $activePort, so the port was not changed. Run the command above as administrator, then run $again again." }
-            throw "HTTPS was not repaired. It is still on in the config, so the dashboard does not start while a part is missing (Setup.ps1 -Check names it). Run the command above as administrator, then run $again again."
+            if ($stopped -and -not $interactive) { try { & (Join-Path $root 'tools\Register-StartupTask.ps1') -Restart -TaskName $TaskName } catch { Write-Warning $_.Exception.Message } }
+            if ($portChanged) { Stop-Https "HTTPS is not ready for port $activePort, so the port was not changed. Run the command above as administrator, then run $again again." }
+            else { Stop-Https "HTTPS was not repaired. It is still on in the config, so the dashboard does not start while a part is missing (Setup.ps1 -Check names it). Run the command above as administrator, then run $again again." }
         }
-        Write-Warning "HTTPS was not set up, and the dashboard stays on plain HTTP. Run the command above as administrator, then run $again again."
+        else {
+            $httpsRefused = $interactive
+            Write-Warning "HTTPS was not set up, and the dashboard stays on plain HTTP. Run the command above as administrator, then run $again again."
+        }
     }
 }
+if ($Firewall -and $interactive) { Set-FirewallRule }
 
 if ($portChanged -or $newThumb) {
     if ($newThumb -and ($newThumb -ne $savedThumb -or -not $httpsOn)) {
@@ -651,17 +680,19 @@ if ($StatusLine) {
 
 if ($StartAtLogon) {
     & (Join-Path $root 'tools\Register-StartupTask.ps1') -Start -TaskName $TaskName
-    if (-not $?) { exit 1 }   # HTTPS is not complete: the script said what to do
+    $started = $?
+    if (-not $started -and -not $interactive) { exit 1 }   # HTTPS is not complete: the script said what to do
+    if (-not $started) { $httpsRefused = $true; $httpsLater += ' -StartAtLogon' }
     # The first start compiles the core and reads all transcripts.
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
     $up = $false
-    while (-not $up -and [DateTime]::UtcNow -lt $deadline) {
+    while ($started -and -not $up -and [DateTime]::UtcNow -lt $deadline) {
         Start-Sleep -Milliseconds 500
         $up = Test-Answering
     }
-    if (-not $up) { throw "The dashboard does not answer on $url. Run Start-Dashboard.ps1 by hand to see the error." }
-    Write-Host "The dashboard runs: $url"
-    if (-not $NoBrowser) { & (Join-Path $root 'tools\Open-Dashboard.ps1') }
+    if ($started -and -not $up) { throw "The dashboard does not answer on $url. Run Start-Dashboard.ps1 by hand to see the error." }
+    if ($up) { Write-Host "The dashboard runs: $url" }
+    if ($up -and -not $NoBrowser) { & (Join-Path $root 'tools\Open-Dashboard.ps1') }
 }
 elseif (-not (Test-InstanceRunning $dataDir)) { Write-Host "Start the dashboard by hand with: pwsh -File `"$startScript`"" }
 if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {
@@ -670,4 +701,8 @@ if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {
 
 if ($PlanReading) {
     & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -TaskName $planTaskName
+}
+if ($httpsRefused) {
+    Write-Warning "HTTPS was not $(if ($httpsOn) { 'repaired or moved to another port' } else { 'set up' }). The messages above say why. Setup went on with your other answers. To do it later, run: $httpsLater"
+    exit 1
 }

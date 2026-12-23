@@ -60,7 +60,7 @@ pwsh -NoProfile -File .\tools\Lint.ps1
 - Add a test for what you change. The tests are in `tests\Run-Tests.ps1`, one `Test-Case` per behaviour.
 - Fix what the linters report in the code you changed. Do not reformat code you did not change.
 
-GitHub runs the same tests and linters on every pull request. For a pull request from outside the project, a maintainer starts that run by hand, so it can take a while before you see a result.
+GitHub runs the same tests and linters on every pull request. For a pull request from outside the project, a maintainer must approve that run first, so it can take a while before you see a result. That is a setting of the repository on GitHub (approval for all outside contributors), not something the workflow file does.
 
 ## Reviewing a pull request
 
@@ -68,7 +68,7 @@ The tests and the linters run the code of the pull request as you, with your rig
 
 - Read the whole diff first, these files included, before you run anything from the branch.
 - Never run it in an elevated PowerShell, also not the HTTPS group. GitHub's throwaway runner does that part.
-- For a pull request from outside the project, start the workflow run only after you read the diff.
+- For a pull request from outside the project, approve the workflow run only after you read the diff.
 
 ## Rules for a change
 

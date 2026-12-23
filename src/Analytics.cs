@@ -2213,7 +2213,8 @@ namespace CcDash
                 bySid[root] = a;
             }
             var prompts = S.EventList.Where(e => e.K == 'p' && e.Ts >= from && e.Ts < to).GroupBy(e => Root(e.Sid)).ToDictionary(g => g.Key, g => g.Count());
-            var mainBySid = MainStepsBySid(s => s.Ts >= from && s.Ts < to);
+            // The same filter as the period totals, so the rows add up to them.
+            var mainBySid = MainStepsBySid(s => s.Ts >= from && s.Ts < to && keep(s));
             long now = Now();
             // Cold starts per transcript (each has its own cache), summed per chain.
             var cold = new Dictionary<string, (int n, double usd)>();

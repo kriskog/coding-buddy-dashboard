@@ -46,7 +46,7 @@ pwsh -File .\Setup.ps1 -StartAtLogon -StatusLine
 
 The dashboard uses port 8787. If that is taken, or the user wants another one, add `-Port <number>`. It is saved, so later runs keep it. To change the port later, run `Setup.ps1 -Port <number>` on its own. With HTTPS on, that needs administrator rights again.
 
-Without switches, `Setup.ps1` asks for the port and about each part. It asks about the folder only when other accounts can change it. The dashboard opens in the browser at the end (`-NoBrowser` turns that off).
+Without switches, `Setup.ps1` asks for the port and about each part. It asks about the folder only when other accounts can change it. The dashboard opens in the browser at the end (`-NoBrowser` turns that off). When HTTPS was chosen and cannot be set up, it does the other steps, says how to do HTTPS later, and ends with exit code 1.
 
 With none of the parts, start the dashboard by hand when you want it: `pwsh -File .\Start-Dashboard.ps1`. It runs until Ctrl+C. To sign in another browser: `pwsh -File .\tools\Open-Dashboard.ps1`
 

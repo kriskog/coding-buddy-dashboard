@@ -20,7 +20,7 @@ It is an unofficial project. It is not made by, affiliated with or endorsed by A
 
 > **All dollar amounts are API list prices, not what you pay.** Every value in the dashboard (session value, window value, re-cache cost, report totals) is token count × the per-token API price in `pricing.json`. It shows what the same usage would cost if you paid for it per token through the Anthropic API. With a subscription you pay a fixed price. The values only tell you how heavy the usage is, and how much of the plan's usage windows it is likely to take.
 
-Everything stays on the machine. The dashboard reads the transcripts Claude Code already writes, keeps a small derived store in `./data`, and serves the UI on `http://localhost:8787` only (or on `https://localhost:8787`, see [HTTPS](#https)). It has no telemetry, no CDN and no external fonts, and the dashboard itself never calls any API. PowerShell itself sends basic usage telemetry to Microsoft at start-up, unless you set the environment variable `POWERSHELL_TELEMETRY_OPTOUT` to `1` in Windows. One part of the dashboard uses the network, and it is optional: the plan reading task (setup step 5) runs Claude Code's `/usage` command once an hour. Claude Code then asks Anthropic for your plan limits. No prompt goes to a model, and no plan quota is used.
+Everything stays on the machine. The dashboard reads the transcripts Claude Code already writes, keeps a small derived store in `./data`, and serves the UI on `http://localhost:8787` only (or on `https://localhost:8787`, see [HTTPS](#https)). It has no telemetry, no CDN and no external fonts, and the dashboard itself never calls any API. PowerShell itself sends basic usage telemetry to Microsoft at start-up, unless you set the environment variable `POWERSHELL_TELEMETRY_OPTOUT` to `1` in Windows. One part of the dashboard uses the network, and it is optional: the plan reading task (setup step 5) runs Claude Code's `/usage` command once an hour. Claude Code then asks Anthropic for your plan limits. No prompt goes to a model, and no plan quota is used. Claude Code itself may also send its own telemetry and error reports and check for updates at each of these starts, as it does in normal use.
 
 ## Requirements
 
@@ -203,6 +203,11 @@ Skip the steps for parts you did not set up.
 4. In the browser, clear the site data for `localhost:8787` (access token, pins, incognito names, panel sizes).
 5. Delete the dashboard folder. It holds the store (`data\`), so this also deletes the counts. If you set another `dataDir`, delete that folder too.
 6. Older versions of the plan reading task started a session for each reading. They left small transcripts in `~/.claude/projects`, in the folder whose name ends in `--plan-reading`. If you have that folder, you can delete it.
+
+Two more things stay:
+
+- The access rights that `-ProtectFolder` set on the dashboard folder. They go away with the folder. If you keep the folder, the table in [`SETUP.md`](SETUP.md#4-choose-the-parts) has the command to undo them.
+- Reports that you exported. They are HTML files in your Downloads folder, or where your browser saves downloads. Delete those you do not need.
 
 ### Troubleshooting
 
@@ -425,7 +430,7 @@ What is tested: setup, the dashboard over HTTPS, a port change, the repair of a 
 pwsh -File .\Setup.ps1 -Https
 ```
 
-Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. The part that runs as administrator is a fixed text with six values in front of it: the port, your account's SID, the old port (after a port change), the old certificate's thumbprint, whether to make or to remove, and whether to remove the parts on all other ports too (`-RemoveHttpsLeftovers`). It runs no file from the dashboard folder. The fixed text itself comes from `tools\Https.ps1`, so setup refuses `-Https` while another account can change the files of the dashboard folder (run `Setup.ps1 -ProtectFolder` first) or can put another folder in its place (move the folder). That does not undo a change that someone already made: read the command that setup prints before you run it by hand. The dashboard must not run during this step. Setup stops the one that its logon task started, and starts it again afterwards. It does this, in this order:
+Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. When you answered the questions and HTTPS cannot be set up, setup still does the other steps, says how to do HTTPS later, and ends with exit code 1. The part that runs as administrator is a fixed text with six values in front of it: the port, your account's SID, the old port (after a port change), the old certificate's thumbprint, whether to make or to remove, and whether to remove the parts on all other ports too (`-RemoveHttpsLeftovers`). It runs no file from the dashboard folder. The fixed text itself comes from `tools\Https.ps1`, so setup refuses `-Https` while another account can change the files of the dashboard folder (run `Setup.ps1 -ProtectFolder` first) or can put another folder in its place (move the folder). That does not undo a change that someone already made: read the command that setup prints before you run it by hand. The dashboard must not run during this step. Setup stops the one that its logon task started, and starts it again afterwards. It does this, in this order:
 
 - It refuses when the port has any other address reservation, for `http` or `https`, with any host name (also `+` and `*`) or path: the account that such a reservation names could listen behind the certificate. The dashboard checks the same before each start, and `Setup.ps1 -Check` too. `netsh http show urlacl` shows the reservations.
 - It reserves three addresses for your account (`netsh http add urlacl`), unless they are reserved for you already: `https://localhost:<port>/`, `https://127.0.0.1:<port>/` and `https://[::1]:<port>/`. So the dashboard can listen there without administrator rights, and other accounts cannot. The two loopback addresses are part of it because Windows lets every account listen on a loopback address that has no reservation, and a reservation for the name does not cover them. It refuses when one of the three is reserved for another account. If a later step fails, it removes the reservations that it made.
@@ -480,7 +485,7 @@ To check it, run `Get-NetFirewallRule -DisplayName 'Coding Buddy Dashboard - blo
 pwsh -NoProfile -File .\tests\Run-Tests.ps1
 ```
 
-GitHub runs the tests and the linters on every push to `main` and on every pull request (`.github/workflows/tests.yml`). A maintainer starts the run for a pull request from outside.
+GitHub runs the tests and the linters on every push to `main` and on every pull request (`.github/workflows/tests.yml`). For a pull request from outside, a maintainer must approve the run first. That is a setting of the repository on GitHub (approval for all outside contributors), not something the workflow file does.
 
 ## Lint
 

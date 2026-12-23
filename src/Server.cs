@@ -23,7 +23,7 @@ namespace CcDash
         readonly object _gate = new object();
         readonly string _token;
         HttpListener _listener;
-        DateTime _lastScan = DateTime.MinValue;
+        long? _lastScan;   // Environment.TickCount64: a change of the system clock does not move it
         volatile bool _stopping;
 
 
@@ -160,10 +160,13 @@ namespace CcDash
 
         void ScanIfDue()
         {
-            if ((DateTime.UtcNow - _lastScan).TotalSeconds < 2.5) return;
+            if (!ScanDue(_lastScan, Environment.TickCount64)) return;
             _store.Scan();
-            _lastScan = DateTime.UtcNow;
+            _lastScan = Environment.TickCount64;
         }
+
+        /// <summary>True when there was no scan yet, or the last one is 2.5 s old. Both times are in ms, from a clock that only goes forward.</summary>
+        public static bool ScanDue(long? lastMs, long nowMs) => lastMs == null || nowMs - lastMs.Value >= 2500;
 
         /// <summary>Only the name localhost with the port. With HTTPS, http.sys also routes requests for the two loopback addresses here: they get 403.</summary>
         public static bool HostOk(string host, int port) => (host ?? "").ToLowerInvariant() == $"localhost:{port}";

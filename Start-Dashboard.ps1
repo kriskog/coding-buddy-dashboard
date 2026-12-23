@@ -34,7 +34,9 @@ if (Test-Path -LiteralPath $localPath) {
 $savedPort = if ($cfg.port) { "$($cfg.port)" } else { '8787' }
 if ($Port) { $cfg.port = $Port }
 # ConvertFrom-Json turns ISO date strings into DateTime; keep the anchor as an exact UTC ISO string.
+# A value with no Z or offset is UTC, as the name of the key says.
 if ($cfg.weeklyResetAnchorUtc -is [datetime]) {
+    if ($cfg.weeklyResetAnchorUtc.Kind -eq 'Unspecified') { $cfg.weeklyResetAnchorUtc = [datetime]::SpecifyKind($cfg.weeklyResetAnchorUtc, 'Utc') }
     $cfg.weeklyResetAnchorUtc = $cfg.weeklyResetAnchorUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)
 }
 if (-not $cfg.claudeDir) { $cfg.claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' } }
@@ -91,7 +93,7 @@ if (-not (Test-PrivateFolder $cfg.dataDir)) {
 if ($Rebuild) {
     foreach ($f in 'steps.tsv', 'events.tsv', 'sessions.json', 'state.json', 'sessions.json.tmp', 'state.json.tmp', 'steps.tsv.old', 'steps.tsv.new') {
         $p = Join-Path $cfg.dataDir $f
-        if (Test-Path $p) { Remove-Item -LiteralPath $p }
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p }
     }
 }
 

@@ -2458,6 +2458,12 @@ Test-Case 'server: background scan reads new lines without a page request' {
     Assert-True ($s.Steps.ContainsKey('bg1:req_bg1')) 'step ingested'
     $s2 = New-LoadedStore $e
     Assert-True ($s2.Steps.ContainsKey('bg1:req_bg1')) 'step persisted'
+    # The next scan waits 2.5 s, on a clock that a change of the system time does not move.
+    Assert-True ([CcDash.Server]::ScanDue($null, 0)) 'no scan yet, also right after the computer started'
+    Assert-True (-not [CcDash.Server]::ScanDue(10000, 12499)) 'too early'
+    Assert-True ([CcDash.Server]::ScanDue(10000, 12500)) 'due'
+    $due = [regex]::Match((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')), '(?s)void ScanIfDue\(\).*?\n        \}').Value
+    Assert-True ($due -like '*ScanDue(_lastScan, Environment.TickCount64)*_lastScan = Environment.TickCount64;*' -and $due -notlike '*DateTime*') "not the system clock: $due"
     Assert-Equal ([CcDash.Config]::FromJson('{"backgroundScanMinutes": 0}').BackgroundScanMinutes) 0 '0 = off'
     Assert-Equal ([CcDash.Config]::FromJson('{"backgroundScanMinutes": -3}').BackgroundScanMinutes) 5 'negative keeps default'
 }
@@ -2561,6 +2567,25 @@ Test-Case 'report: cache hit rate, cold starts and per-session rollup' {
     Assert-Equal @($r.sessionsAll).Count 1 'one session row'
     Assert-Equal $r.sessionsAll[0].coldStarts 1 'session cold starts'
     Assert-Equal @($r.sessionsAll[0].perPeriod).Count 1 'perPeriod length = periods'
+}
+
+Test-Case 'report: the cold starts of the rows add up to the total, for every scope and project filter' {
+    $e = New-TestEnv
+    $line = { param([string]$Sid, [int]$Min, [string]$Id, [string]$Cwd, [switch]$Side) New-AssistantLine -Sid $Sid -Ts ($T0 + $Min * $MS_MIN) -MsgId $Id -Cwd $Cwd -Side:$Side -Usage (New-Usage -In 0 -Cw5 2000 -Cw1h 0 -Cr 0 -Out 10) }
+    # S1 has a cold start in its main thread, and a subagent. S2 has two, in another project.
+    Add-Lines (Get-TranscriptPath $e 'S1') @((& $line S1 0 c1 'C:\work\alpha'), (& $line S1 20 c2 'C:\work\alpha'))
+    Add-Lines (Get-SubagentPath $e 'S1') @((& $line S1 21 c3 'C:\work\alpha' -Side), (& $line S1 50 c4 'C:\work\alpha' -Side))
+    Add-Lines (Get-TranscriptPath $e 'S2' 'C--work-beta') @((& $line S2 0 c5 'C:\work\beta'), (& $line S2 20 c6 'C:\work\beta'), (& $line S2 40 c7 'C:\work\beta'))
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    foreach ($x in @('all', $null, 3), @('main', $null, 3), @('sub', $null, 0), @('all', 'C:\work\beta', 2), @('sub', 'C:\work\alpha', 0)) {
+        $scope, $project, $want = $x
+        $r = ConvertTo-Plain ($an.Report($T0 - 1000, $T0 + 2 * $MS_HOUR, 0, $(if ($project) { , (New-ProjectSet @($project)) } else { $null }), $scope))
+        Assert-True (@($r.sessionsAll).Count -gt 0) "$scope $project : rows"
+        Assert-Equal $r.periods[0].coldStarts $want "$scope $project : total"
+        Assert-Equal ([int]($r.sessionsAll | Measure-Object coldStarts -Sum).Sum) $want "$scope $project : rows"
+        Assert-Near ($r.sessionsAll | Measure-Object recacheUsd -Sum).Sum $r.periods[0].recacheUsd "$scope $project : cost" 1e-6
+    }
 }
 
 Test-Case 'config: budgets accept numeric strings, bad values become null' {
@@ -2697,6 +2722,7 @@ Test-Case 'incognito: the page shows nothing of a hidden project, also for its o
     }
     $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
     $mask = [regex]::Match($js, '(?s)  function privacyEntry\(root, sid\).*?(?=  /\*\* Shows a change at once)').Value
+    $shortPath = [regex]::Match($js, '(?s)  function shortPath\(p\).*?\n  \}').Value
     $hiddenDiff = [regex]::Match($js, '(?s)  function hiddenDiff\(sid\).*?(?=  function sessionWho\()').Value
     $toolsTable = [regex]::Match($js, '(?s)  function toolsTable\(.*?(?=  function footnotes\()').Value
     Assert-True ($mask -like '*function applyPrivacy(url, d)*' -and $hiddenDiff -and $toolsTable) 'the page code was found'
@@ -2713,6 +2739,7 @@ function savePrivacy() { }
 var HIDDEN = '-', privacy = {}, cards = [], message = '';
 function findSession(sid) { return cards.filter(function (x) { return x.sid === sid; })[0] || null; }
 function renderDiffMsg(m) { message = m; }
+$shortPath
 $mask
 $hiddenDiff
 var SHOW_ROWS = 10;
@@ -2774,6 +2801,14 @@ var usual = { projectKey: 'c:\\work\\hush', broadFolder: false }, broad = { proj
 assert.ok(hidesProject({}, usual) && hidesProject(old, usual) && !hidesProject({ hideProject: false }, usual));
 assert.ok(!hidesProject({}, broad) && !hidesProject(old, broad) && hidesProject({ hideProject: true, below: true }, broad));
 assert.ok(!hidesProject({}, { projectKey: '' }) && hidesProject(on, { projectKey: null }));
+
+// The folder that the form names: as on the cards, in the spelling of the session's folder when the page has it.
+assert.strictEqual(folderText('c:\\users\\someone\\code\\app', 'C:\\Users\\Someone\\Code\\App'), '~\\Code\\App');
+assert.strictEqual(folderText('c:\\users\\someone\\code\\app', 'C:/Users/Someone/Code/App/src'), '~\\Code\\App');
+assert.strictEqual(folderText('c:\\users\\someone\\code', 'D:\\Work\\Other'), '~\\code');
+assert.strictEqual(folderText('c:\\users\\someone\\code', ''), '~\\code');
+assert.strictEqual(folderText('d:\\', 'D:\\Work'), 'D:\\');
+assert.strictEqual(folderText('', 'D:\\Work'), '');
 
 // Undo from another session: every entry that covers it, and no other. The incognito sessions stay incognito.
 privacy = { a: { on: true, hideProject: true, projectKey: 'c:\\work\\hushed', below: true }, b: { on: true, hideProject: true, projectKey: 'c:\\work', below: true },
@@ -3913,6 +3948,94 @@ function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
     Assert-Equal ([regex]::Matches($text, 'Type a number').Count) 2 $text
     Assert-True ($text -like "*Another program uses port*Saved port $port*left 0*") $text
     Assert-Equal (Get-Content -Raw $f | ConvertFrom-Json).port $port 'saved'
+}
+# Runs setup with its questions, in a hidden console. $Answers: a part of the question = the answer; any other question gets
+# 'n'. Windows is never asked for administrator rights: the stand-in for Start-Process says no, as a user can. The scripts
+# that register the tasks are stand-ins too: they write a line, and the dashboard then counts as running.
+function Invoke-SetupQuestions([string]$App, [string]$ClaudeDir, [hashtable]$Answers) {
+    $work = New-TempDir; $log = Join-Path $work 'log.txt'; $run = Join-Path $work 'run.ps1'; $done = Join-Path $App 'done.txt'
+    [IO.File]::WriteAllText((Join-Path $App 'tools\Register-StartupTask.ps1'), "[IO.File]::AppendAllText('$done', `"start `$args;`")", $Utf8)
+    [IO.File]::WriteAllText((Join-Path $App 'tools\Register-PlanReadingTask.ps1'), "[IO.File]::AppendAllText('$done', `"plan;`")", $Utf8)
+    [IO.File]::AppendAllText((Join-Path $App 'tools\Instance.ps1'), "`nfunction Test-InstanceRunning { Test-Path -LiteralPath '$done' }`n")
+    $list = ($Answers.Keys | ForEach-Object { "'$_' = '$($Answers[$_])'" }) -join '; '
+    [IO.File]::WriteAllText($run, @"
+`$env:CLAUDE_CONFIG_DIR = '$ClaudeDir'
+`$global:answers = @{ $list }
+function global:Read-Host { param([string]`$Prompt) foreach (`$k in `$global:answers.Keys) { if (`$Prompt.Contains(`$k)) { return `$global:answers[`$k] } }; 'n' }
+function global:Start-Process { Write-Host 'asked for rights'; throw 'The operation was canceled by the user.' }
+function global:Invoke-WebRequest { @{ Content = [IO.File]::ReadAllText('$(Join-Path $App 'www\index.html')') } }
+function global:claude { }
+& '$(Join-Path $App 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
+exit `$LASTEXITCODE
+"@, $Utf8)
+    $psi = [Diagnostics.ProcessStartInfo]::new('pwsh', "-NoProfile -File `"$run`""); $psi.UseShellExecute = $true; $psi.WindowStyle = 'Hidden'
+    $p = [Diagnostics.Process]::Start($psi)
+    if (-not $p.WaitForExit(60000)) { $p.Kill($true); throw 'setup did not end' }
+    @{ code = $p.ExitCode; text = [IO.File]::ReadAllText($log) -replace '\x1b\[[0-9;]*m' -replace '\s+', ' '; done = $(if (Test-Path -LiteralPath $done) { [IO.File]::ReadAllText($done) } else { '' }) }
+}
+Test-Case 'setup: when HTTPS is refused after the questions, the other answers still count' {
+    # The HTTPS check refuses: other accounts can change the folder, and the user keeps it so.
+    $dir = New-TempDir; $app = New-AppCopy; $port = Get-FreePort
+    Add-Access $app 'S-1-5-11' 'Modify'
+    $yes = @{ 'Port for' = "$port"; 'every logon' = 'y'; 'status line' = 'y'; 'every hour' = 'y'; 'over HTTPS' = 'y' }
+    $r = Invoke-SetupQuestions $app $dir $yes
+    Assert-Equal $r.code 1 "exit code: $($r.text)"
+    Assert-True ($r.text -like '*-Https was not started*HTTPS was not set up*pwsh -File .\Setup.ps1 -Https*' -and $r.text -notlike '*asked for rights*') $r.text
+    Assert-True ($r.done -like 'start *-Start*;plan;') "both tasks: $($r.done)"
+    Assert-True ((Get-Content -Raw (Join-Path $dir 'settings.json') | ConvertFrom-Json).statusLine.command -like '*statusline.ps1*') 'status line'
+    $c = Get-Content -Raw (Join-Path $app 'config.local.json') | ConvertFrom-Json
+    Assert-Equal $c.port $port 'the port is saved'; Assert-True ($c.PSObject.Properties.Name -notcontains 'https') 'no HTTPS'
+    # The switch still stops at once.
+    $r = Invoke-Setup $app $dir @('-Https', '-PlanReading'); Assert-Equal $r.code 1 $r.text; Assert-True ($r.text -notlike '*went on*') $r.text
+}
+Test-Case 'setup: a declined administrator prompt after the questions leaves only HTTPS out, and keeps the port of a dashboard with HTTPS' {
+    if (Test-Elevated) { Skip-Test 'this process has administrator rights: setup would not ask for them' }
+    $yes = @{ 'every logon' = 'y'; 'status line' = 'y'; 'every hour' = 'y'; 'over HTTPS' = 'y' }
+    $dir = New-TempDir; $app = New-AppCopy; $yes['Port for'] = "$(Get-FreePort)"
+    $r = Invoke-SetupQuestions $app $dir $yes
+    Assert-Equal $r.code 1 "exit code: $($r.text)"
+    Assert-True ($r.text -like '*asked for rights*stays on plain HTTP*To do it later, run: pwsh -File .\Setup.ps1 -Https*') $r.text
+    Assert-True ($r.done -like 'start *-Start*;plan;' -and (Test-Path (Join-Path $dir 'settings.json'))) "the rest: $($r.done)"
+    # HTTPS is on: the new port has no certificate, so the old port stays in the config.
+    $old = Get-FreePort; $dir = New-TempDir; $app = New-AppCopy @{ port = $old; https = $true; httpsThumbprint = ('AB' * 20) }; $f = Join-Path $app 'config.local.json'
+    $before = [IO.File]::ReadAllText($f); $new = Get-FreePort; $yes['Port for'] = "$new"
+    $r = Invoke-SetupQuestions $app $dir $yes
+    Assert-Equal $r.code 1 "exit code: $($r.text)"
+    Assert-True ($r.text -like "*asked for rights*so the port was not changed*The dashboard runs: https://localhost:$old/*To do it later, run: pwsh -File .\Setup.ps1 -Https -Port $new*") $r.text
+    Assert-True ($r.done -like 'start *-Start*;plan;' -and (Test-Path (Join-Path $dir 'settings.json'))) "the rest: $($r.done)"
+    Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
+}
+# One statement of a script, found by a text that only it has. It runs here without the rest of the script.
+function Get-ScriptPart([string]$File, [string]$Type, [string]$Text) {
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot $File), [ref]$null, [ref]$null)
+    $found = @($ast.FindAll({ param($n) $n.GetType().Name -eq $Type -and $n.Parent.Parent -is [Management.Automation.Language.ScriptBlockAst] -and $n.Extent.Text.Contains($Text) }, $false))
+    Assert-Equal $found.Count 1 "$File has one $Type with $Text"
+    [scriptblock]::Create($found[0].Extent.Text)
+}
+Test-Case 'config: setup leaves out the keys that start with _, as the other scripts do' {
+    $root = New-TempDir; $Check = $false; $Uninstall = $false
+    [IO.File]::WriteAllText((Join-Path $root 'config.json'), '{ "_comment": "a", "port": 1111, "browser": "edge" }', $Utf8)
+    [IO.File]::WriteAllText((Join-Path $root 'config.local.json'), '{ "_note": "b", "port": 2222 }', $Utf8)
+    $cfg = @{}
+    . (Get-ScriptPart 'Setup.ps1' 'ForEachStatementAst' "'config.json', 'config.local.json'")
+    Assert-SetEqual $cfg.Keys @('port', 'browser') "keys (root $root, $Check, $Uninstall)"; Assert-Equal $cfg.port 2222 'the local value wins'
+}
+Test-Case 'config: a weekly reset time with no offset is UTC' {
+    $part = Get-ScriptPart 'Start-Dashboard.ps1' 'IfStatementAst' 'weeklyResetAnchorUtc -is'
+    foreach ($x in @('2026-01-04T06:00:00', '2026-01-04T06:00:00Z'), @('2026-01-04T06:00:00Z', '2026-01-04T06:00:00Z'), @('2026-01-04T06:00:00+02:00', '2026-01-04T04:00:00Z'), @('', '')) {
+        $cfg = "{ `"weeklyResetAnchorUtc`": `"$($x[0])`" }" | ConvertFrom-Json -AsHashtable
+        . $part
+        Assert-Equal $cfg.weeklyResetAnchorUtc $x[1] "'$($x[0])'"
+    }
+}
+Test-Case 'start: -Rebuild deletes the store also in a folder with square brackets' {
+    $part = Get-ScriptPart 'Start-Dashboard.ps1' 'IfStatementAst' "'steps.tsv', 'events.tsv'"
+    $cfg = @{ dataDir = Join-Path (New-TempDir) 'dash [1]' }; [void][IO.Directory]::CreateDirectory($cfg.dataDir)
+    foreach ($n in 'steps.tsv', 'state.json', 'ratelimits.json') { [IO.File]::WriteAllText((Join-Path $cfg.dataDir $n), 'x') }
+    $Rebuild = $false; . $part
+    Assert-Equal @([IO.Directory]::GetFiles($cfg.dataDir)).Count 3 "nothing without the switch ($Rebuild)"
+    $Rebuild = $true; . $part
+    Assert-SetEqual ([IO.Directory]::GetFiles($cfg.dataDir) | ForEach-Object { [IO.Path]::GetFileName($_) }) @('ratelimits.json') "only the store is gone ($Rebuild)"
 }
 Test-Case 'setup: -ProtectFolder removes the access of other accounts, also from single files, and keeps the rest' {
     $dir = New-TempDir; $app = New-AppCopy; $line = Join-Path $app 'tools\statusline.ps1'

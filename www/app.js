@@ -239,6 +239,11 @@
       .filter(function (e) { return e && e.on && e.hideProject && e.projectKey; });
   }
   function isIn(key, folder) { return (key + '\\').indexOf(folder.replace(/\\$/, '') + '\\') === 0; }
+  /** The hidden folder as the cards show one. The key is lower case, so the text comes from the session's folder when that is in it. */
+  function folderText(key, cwd) {
+    var p = String(cwd || '').replace(/\//g, '\\');
+    return shortPath(key && isIn(p.toLowerCase(), key) ? p.slice(0, key.length) : key);
+  }
   function anyProjectHidden() { return hidingEntries().length > 0; }
   /** True for a session or project row of a hidden project, also when the session is in its folder now (cwdKey). A row with no
       project counts as hidden while any project is. */
@@ -1513,14 +1518,14 @@
     on = !!(on && detailData);
     D.inc.hidden = !on;
     D.btnInc.setAttribute('aria-expanded', on ? 'true' : 'false');
-    setText(D.incFolder, ''); // the real folder is on the page only while the form is open
+    setText(D.incFolder, ''); D.incFolder.title = ''; // the real folder is on the page only while the form is open
     if (!on) return;
     var e = privacyEntry(detailData.root, detailData.sid) || {};
     var folder = detailData.projectKey || e.projectKey || '';
     INC_FIELDS.forEach(function (f) { D.incIn[f[0]].value = e[f[0]] || ''; });
     Object.keys(D.incHide).forEach(function (k) { D.incHide[k].checked = !showsReal(e, k); });
     D.incCost.checked = !!e.reportCost;
-    setText(D.incFolder, folder);
+    setText(D.incFolder, folderText(folder, detailData.cwd)); D.incFolder.title = folder;
     D.incProj.checked = hidesProject(e, detailData);
     D.incProj.disabled = !folder;
     var note = !folder ? 'The project folder of this session is not known, so only this chat is hidden.'
