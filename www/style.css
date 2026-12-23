@@ -244,7 +244,9 @@ button, input, select { font: inherit; color: inherit; }
 .ch-hunk > div { padding: 0 10px; }
 .ch-hunk > .l-add { background: color-mix(in srgb, var(--add) 12%, transparent); }
 .ch-hunk > .l-del { background: color-mix(in srgb, var(--del) 12%, transparent); }
-.ch-code > .ch-short { padding: 4px 10px; }
+.ch-code > .ch-short, .ch-code > .ch-wait { padding: 4px 10px; }
+.ch-wait { color: var(--muted); font: 12px/1.45 var(--sans); white-space: normal; }
+.ch-more { padding: 0 2px; text-decoration: underline; }
 
 /* ---------- feed ---------- */
 .feed { overflow-y: auto; display: flex; flex-direction: column; margin: 0 -16px; padding: 0 16px; }

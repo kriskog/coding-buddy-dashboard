@@ -1446,7 +1446,7 @@ namespace CcDash
         // ---------- /api/diff ----------
 
         /// <summary>What the changes panel shows for a session. The server uses the two parts, so it reads files outside the store lock.</summary>
-        public object Diff(string sid) => Changes(FindChanges(sid));
+        public object Diff(string sid, string open = null, string all = null) => Changes(FindChanges(sid), open, all);
 
         /// <summary>What Changes needs from the store.</summary>
         public sealed class ChangesTarget
@@ -1469,23 +1469,30 @@ namespace CcDash
             return t;
         }
 
-        /// <summary>The changes of a session: from its transcript, or from Git in a folder the user trusts. Safe to call outside the store lock.</summary>
-        public object Changes(ChangesTarget t)
+        /// <summary>
+        /// The changes of a session: from its transcript, or from Git in a folder the user trusts. Safe to call outside the store lock.
+        /// "open" has the ids of the files that are open on the page: only those get lines. Null: the page does not know the ids
+        /// yet, and the first files count as open. "all" has the ids of the files to show whole.
+        /// </summary>
+        public object Changes(ChangesTarget t, string open = null, string all = null)
         {
             if (!C.DiffEnabled || t.Git) return DiffForCwd(t.Cwd);
             if (t.File == null) return NoChanges(t.Cwd, "No transcript for this session yet");
             long now = Now();
-            if (_changesCache.TryGetValue(t.Sid, out var c) && now - c.at < 4000) return c.result;
             try
             {
-                if (!File.Exists(t.File)) return NoChanges(t.Cwd, "The transcript of this session is gone (Claude Code deletes old ones), so its changes cannot be shown");
-                var files = TranscriptFiles(t);
-                // A transcript that did not grow is not read again.
-                var sig = t.Cwd + "|" + string.Join("|", files.Select(f => { var fi = new FileInfo(f); return f + ":" + fi.Length + ":" + fi.LastWriteTimeUtc.Ticks; }));
-                var r = c.sig == sig ? c.result : TranscriptChanges(t, files);
-                if (_changesCache.Count > 20) _changesCache.Clear();
-                _changesCache[t.Sid] = (now, sig, r);
-                return r;
+                if (!_changesCache.TryGetValue(t.Sid, out var c) || now - c.at >= 4000)
+                {
+                    if (!File.Exists(t.File)) return NoChanges(t.Cwd, "The transcript of this session is gone (Claude Code deletes old ones), so its changes cannot be shown");
+                    var files = TranscriptFiles(t);
+                    // A transcript that did not grow is not read again.
+                    var sig = t.Cwd + "|" + string.Join("|", files.Select(f => { var fi = new FileInfo(f); return f + ":" + fi.Length + ":" + fi.LastWriteTimeUtc.Ticks; }));
+                    c = (now, sig, c.sig == sig ? c.files : ReadChanges(t, files));
+                    // An entry holds the text of the edits, not only what one answer shows, so few are kept.
+                    if (_changesCache.Count > 5) _changesCache.Clear();
+                    _changesCache[t.Sid] = c;
+                }
+                return ChangesAnswer(t, c.files, FileIds(open, ChangesMaxFiles), FileIds(all, ChangesMaxWhole));
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
@@ -1493,10 +1500,28 @@ namespace CcDash
             }
         }
 
+        /// <summary>
+        /// The file ids in a request, or null when it names no list. They are only compared with the ids of the session's files,
+        /// so an unknown one does nothing. A list that is too long counts as empty, and a part that is no id is skipped.
+        /// </summary>
+        public static HashSet<string> FileIds(string list, int max)
+        {
+            if (list == null) return null;
+            var ids = new HashSet<string>();
+            if (list.Length > max * (FileIdLength + 1)) return ids;
+            foreach (var id in list.Split(',')) if (PlainFileId.IsMatch(id) && ids.Count < max) ids.Add(id);
+            return ids;
+        }
+        const int FileIdLength = 16;
+        static readonly Regex PlainFileId = Rx(@"^[0-9A-F]{16}\z");
         static object NoChanges(string cwd, string reason) => new { source = "transcript", repo = false, cwd, reason };
 
-        readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long at, string sig, object result)> _changesCache =
-            new System.Collections.Concurrent.ConcurrentDictionary<string, (long, string, object)>();
+        /// <summary>The changed files of a session as read, latest first. The rows are made for each request, because they depend on the open files.</summary>
+        readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long at, string sig, List<ChangedFile> files)> _changesCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, (long, string, List<ChangedFile>)>();
+        int _changesReads;
+        /// <summary>How often the transcript of a session was read for its changes. For the tests.</summary>
+        public int ChangesReads => _changesReads;
 
         static readonly Regex PlainSid = Rx(@"^[A-Za-z0-9-]+\z");
 
@@ -1516,22 +1541,39 @@ namespace CcDash
         }
 
         public const int ChangesMaxFiles = 50, ChangesMaxFileLines = 300, ChangesMaxLines = 2000, ChangesMaxLineLength = 1000;
-        /// <summary>Text kept while reading. More than is shown, because lines are cut after the redaction: half a key does not look like one.</summary>
-        const int KeepFileLines = 2 * ChangesMaxFileLines, KeepLines = 8 * ChangesMaxLines, KeepLineLength = 4 * ChangesMaxLineLength;
+        /// <summary>Files that count as open when the page names none (OPEN_FILES in app.js), files shown whole at a time (WHOLE_FILES), and lines of such a file.</summary>
+        public const int ChangesOpenFiles = 3, ChangesMaxWhole = 5, ChangesMaxWholeLines = 20000;
+        /// <summary>
+        /// Text kept while reading. More than is shown, because lines are cut after the redaction: half a key does not look like one.
+        /// Half of KeepLines stays when it is full: enough for every file in the list, as the page can open any of them.
+        /// </summary>
+        const int KeepFileLines = 2 * ChangesMaxFileLines, KeepLines = 2 * ChangesMaxFiles * KeepFileLines, KeepLineLength = 4 * ChangesMaxLineLength, KeepWholeLines = 2 * ChangesMaxWholeLines;
 
         sealed class ChangedFile
         {
-            public string File;
+            public string Key, Id, File;
             public long Last;
             public int Add, Del, Edits, Kept;
             public bool New, Replaced, Shortened;
             /// <summary>The latest edits, oldest first.</summary>
-            public readonly List<(long ts, List<List<string>> hunks, int lines)> Text = new List<(long, List<List<string>>, int)>();
-            public void DropOldest() { Kept -= Text[0].lines; Text.RemoveAt(0); Shortened = true; }
+            public readonly List<EditText> Text = new List<EditText>();
+            public void DropOldest() { Kept -= Text[0].Lines; Text.RemoveAt(0); Shortened = true; }
         }
 
-        object TranscriptChanges(ChangesTarget t, List<string> transcripts)
+        sealed class EditText
         {
+            public long Ts;
+            public int Lines;
+            public List<List<string>> Hunks;
+            List<List<string>> _shown;
+            /// <summary>The hunks for the page. Redacted once, and only when the file is open.</summary>
+            public List<List<string>> Shown => _shown ??= Hunks.SelectMany(h => ShowHunk(h)).ToList();
+        }
+
+        /// <summary>The changed files in the transcripts, latest first. With a set of file keys: only those files, with the high limit per file and none for all.</summary>
+        List<ChangedFile> ReadChanges(ChangesTarget t, List<string> transcripts, HashSet<string> only = null)
+        {
+            System.Threading.Interlocked.Increment(ref _changesReads);
             var files = new Dictionary<string, ChangedFile>();
             var seen = new HashSet<string>();
             int kept = 0;
@@ -1554,80 +1596,143 @@ namespace CcDash
                     catch (Exception) { continue; } // torn or bad line, also half a surrogate pair: skipped, as the ingest does
                     if (e == null || e.Ts == 0) continue;
                     var key = Store.ProjectKey(e.File);
-                    if (!files.TryGetValue(key, out var f)) files[key] = f = new ChangedFile { File = e.File };
+                    if (only != null && !only.Contains(key)) continue;
+                    if (!files.TryGetValue(key, out var f)) files[key] = f = new ChangedFile { Key = key, Id = FileId(e.File), File = e.File };
                     f.Add += e.Add; f.Del += e.Del; f.Edits++;
                     f.New |= e.Kind == "new"; f.Replaced |= e.Kind == "replaced";
                     f.Last = Math.Max(f.Last, e.Ts);
-                    kept += Keep(f, e);
-                    if (kept > KeepLines)
+                    kept += Keep(f, e, only == null ? KeepFileLines : KeepWholeLines);
+                    if (only == null && kept > KeepLines)
                         foreach (var old in files.Values.OrderBy(x => x.Last).ToList())
                         {
-                            while (old.Text.Count > 0 && kept > KeepLines / 2) { kept -= old.Text[0].lines; old.DropOldest(); }
+                            while (old.Text.Count > 0 && kept > KeepLines / 2) { kept -= old.Text[0].Lines; old.DropOldest(); }
                             if (kept <= KeepLines / 2) break;
                         }
                 }
             }
-            var ordered = files.Values.OrderByDescending(f => f.Last).ToList();
+            return files.Values.OrderByDescending(f => f.Last).ToList();
+        }
+
+        /// <summary>The answer for one set of open files. They share the lines in the order of the list. A folded file, and one shown whole, takes none of them.</summary>
+        object ChangesAnswer(ChangesTarget t, List<ChangedFile> files, HashSet<string> open, HashSet<string> all)
+        {
+            var list = files.Take(ChangesMaxFiles).ToList();
+            open ??= list.Take(ChangesOpenFiles).Select(f => f.Id).ToHashSet();
+            var whole = WholeFiles(t, all == null ? new List<ChangedFile>() : list.Where(f => all.Contains(f.Id)).ToList());
             int left = ChangesMaxLines;
-            var rows = ordered.Take(ChangesMaxFiles).Select(f => FileRow(f, t.Cwd, ref left)).ToList();
+            var rows = new List<object>();
+            foreach (var f in list)
+            {
+                bool isWhole = whole.TryGetValue(f.Id, out var text), isOpen = isWhole || open.Contains(f.Id), noRoom = false;
+                if (isOpen && !isWhole)
+                {
+                    noRoom = left == 0 && f.Text.Count > 0;
+                    text = TakeLines(f, Math.Min(ChangesMaxFileLines, left));
+                    left -= text.Lines;
+                }
+                rows.Add(FileRow(f, t.Cwd, text, isOpen, isWhole, noRoom));
+            }
             return new
             {
-                source = "transcript", repo = false, cwd = t.Cwd, reason = (string)null, files = rows, fileTotal = ordered.Count,
-                add = ordered.Sum(f => f.Add), del = ordered.Sum(f => f.Del)
+                source = "transcript", repo = false, cwd = t.Cwd, reason = (string)null, files = rows, fileTotal = files.Count,
+                add = files.Sum(f => f.Add), del = files.Sum(f => f.Del)
             };
         }
 
+        readonly object _wholeLock = new object();
+        /// <summary>The lines of files shown whole, by session and file. "stamp" tells whether the file has edits since then.</summary>
+        readonly Dictionary<string, (string stamp, ShownText text)> _wholeCache = new Dictionary<string, (string, ShownText)>();
+
+        /// <summary>
+        /// All lines of these files, by id. The list keeps only the latest lines of a file, so this reads the transcript again,
+        /// but only when one of the files changed since the last time. One read at a time: a second request waits, and finds the result.
+        /// </summary>
+        Dictionary<string, ShownText> WholeFiles(ChangesTarget t, List<ChangedFile> files)
+        {
+            var result = new Dictionary<string, ShownText>();
+            if (files.Count == 0) return result;
+            string CacheKey(ChangedFile f) => t.Sid + "|" + f.Id;
+            lock (_wholeLock)
+            {
+                var stale = new List<ChangedFile>();
+                foreach (var f in files)
+                    if (_wholeCache.TryGetValue(CacheKey(f), out var w) && w.stamp == Stamp(f)) result[f.Id] = w.text; else stale.Add(f);
+                if (stale.Count == 0) return result;
+                var read = ReadChanges(t, TranscriptFiles(t), stale.Select(f => f.Key).ToHashSet()).ToDictionary(f => f.Id);
+                if (_wholeCache.Count + stale.Count > 2 * ChangesMaxWhole) _wholeCache.Clear();
+                foreach (var f in stale)
+                {
+                    if (!read.TryGetValue(f.Id, out var full)) continue;
+                    var text = TakeLines(full, ChangesMaxWholeLines);
+                    result[f.Id] = text;
+                    _wholeCache[CacheKey(f)] = (Stamp(f), text);
+                }
+            }
+            return result;
+        }
+
+        static string Stamp(ChangedFile f) => f.Edits + "|" + f.Last + "|" + f.Add + "|" + f.Del;
+
         /// <summary>Keeps the text of an edit, within the limit per file. Returns by how much the kept lines changed.</summary>
-        static int Keep(ChangedFile f, FileEdit e)
+        static int Keep(ChangedFile f, FileEdit e, int limit)
         {
             int before = f.Kept, lines = 0;
             var hunks = new List<List<string>>();
             foreach (var h in e.Hunks)
             {
-                int room = KeepFileLines - lines;
+                int room = limit - lines;
                 if (h.Count > room) f.Shortened = true;
                 if (room <= 0) break;
                 var part = h.Take(room).Select(l => l.Length <= KeepLineLength ? l : l.Substring(0, KeepLineLength)).ToList();
                 hunks.Add(part); lines += part.Count;
             }
             int at = f.Text.Count;
-            while (at > 0 && f.Text[at - 1].ts > e.Ts) at--;
-            f.Text.Insert(at, (e.Ts, hunks, lines));
+            while (at > 0 && f.Text[at - 1].Ts > e.Ts) at--;
+            f.Text.Insert(at, new EditText { Ts = e.Ts, Hunks = hunks, Lines = lines });
             f.Kept += lines;
-            while (f.Text.Count > 1 && f.Kept - f.Text[0].lines >= KeepFileLines) f.DropOldest();
+            while (f.Text.Count > 1 && f.Kept - f.Text[0].Lines >= limit) f.DropOldest();
             return f.Kept - before;
         }
 
-        /// <summary>One file for the page. Takes its lines from the latest edits, and lowers the number of lines left for the answer.</summary>
-        static object FileRow(ChangedFile f, string cwd, ref int left)
+        /// <summary>The lines of a file for the page. Shortened: the file has more.</summary>
+        sealed class ShownText
         {
-            int room = Math.Min(ChangesMaxFileLines, left);
-            var hunks = new List<object>();
+            public List<object> Hunks = new List<object>();
+            public bool Shortened;
+            public int Lines;
+        }
+
+        /// <summary>Takes lines from the latest edits of a file, up to the limit. Changes nothing in the file: other requests use it too.</summary>
+        static ShownText TakeLines(ChangedFile f, int room)
+        {
+            var text = new ShownText { Shortened = f.Shortened };
             for (int i = f.Text.Count - 1; i >= 0; i--)
             {
-                var shown = f.Text[i].hunks.SelectMany(h => ShowHunk(h)).ToList();
-                int size = shown.Sum(h => h.Count);
                 // An edit is shown whole or not at all, except the latest one.
-                if (size > room && (hunks.Count > 0 || room == 0)) { f.Shortened = true; break; }
+                if (room == 0) { text.Shortened = true; break; }
+                var shown = f.Text[i].Shown;
+                if (text.Hunks.Count > 0 && shown.Sum(h => h.Count) > room) { text.Shortened = true; break; }
                 var part = new List<object>();
                 foreach (var h in shown)
                 {
-                    if (h.Count > room) f.Shortened = true;
+                    if (h.Count > room) text.Shortened = true;
                     if (room == 0) break;
                     var lines = h.Take(room).ToList();
-                    room -= lines.Count; left -= lines.Count;
-                    part.Add(new { ts = f.Text[i].ts, lines });
+                    room -= lines.Count; text.Lines += lines.Count;
+                    part.Add(new { ts = f.Text[i].Ts, lines });
                 }
-                hunks.InsertRange(0, part);
+                text.Hunks.InsertRange(0, part);
             }
-            return new
-            {
-                // A file name can hold a key too, so the page gets an id to tell files apart, not the raw path.
-                id = FileId(f.File), file = RedactPath(f.File), path = RedactPath(RelativeTo(f.File, cwd)), folder = FolderKey(f.File, cwd), add = f.Add, del = f.Del, edits = f.Edits, ts = f.Last,
-                tag = f.New ? "new file" : f.Replaced ? "replaced" : null, hunks, shortened = f.Shortened
-            };
+            return text;
         }
 
+        /// <summary>One file for the page. A folded file has no text.</summary>
+        static object FileRow(ChangedFile f, string cwd, ShownText text, bool open, bool all, bool noRoom) => new
+        {
+            // A file name can hold a key too, so the page gets an id to tell files apart, not the raw path.
+            id = f.Id, file = RedactPath(f.File), path = RedactPath(RelativeTo(f.File, cwd)), folder = FolderKey(f.File, cwd), add = f.Add, del = f.Del, edits = f.Edits, ts = f.Last,
+            tag = f.New ? "new file" : f.Replaced ? "replaced" : null, open, all, noRoom, hunks = text?.Hunks ?? new List<object>(), shortened = text?.Shortened ?? false
+        };
         /// <summary>
         /// Redacts a hunk, then keeps one line of context at each change. Lines further apart become hunks of their own.
         /// The sign in front of a line would change how the redaction reads it ("-password x" is a command line flag), so
@@ -1658,7 +1763,7 @@ namespace CcDash
         static string RedactPath(string path) => Redact(path?.Replace('/', '\\'));
 
         static string FileId(string file) =>
-            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Store.ProjectKey(file)))).Substring(0, 16);
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Store.ProjectKey(file)))).Substring(0, FileIdLength);
 
         /// <summary>
         /// The folder of an edited file, spelled as a project key, so the page can tell whether the file is in a hidden project.

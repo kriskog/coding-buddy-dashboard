@@ -272,7 +272,7 @@ namespace CcDash
                 // Ask the store under the lock, read the transcript (or run git) outside it: a slow one never blocks other requests.
                 Analytics.ChangesTarget target;
                 lock (_gate) { target = _an.FindChanges(q["sid"]); }
-                body = JsonSerializer.SerializeToUtf8Bytes(_an.Changes(target), JsonOpts);
+                body = JsonSerializer.SerializeToUtf8Bytes(_an.Changes(target, q["open"], q["all"]), JsonOpts);
                 Send(ctx, 200, "application/json; charset=utf-8", body);
                 return;
             }
