@@ -70,4 +70,4 @@ The label in the panel says which one you see: "From the transcript" or "From Gi
 
 ## How the store is kept current
 
-The first start reads all transcripts. On a large history (hundreds of MB) that takes a few seconds. After that, only new lines are read: every 2.5 s while the page is open, and every `backgroundScanMinutes` (default 5) while no page is open. So the store keeps counting sessions whose transcripts Claude Code later deletes, as long as the dashboard runs.
+The first start reads all transcripts. On a large history (hundreds of MB) that takes a few seconds. After that, only new lines are read: every 2.5 s while the page is open, and every `backgroundScanMinutes` (default 5) while no page is open. While the page is open, the 2.5 s check looks only at the transcripts that grew in the last 30 minutes, and every 10 s all of them are checked. So a session that starts, or one that wakes up after a long pause, can take up to 10 s to show its first new numbers. So the store keeps counting sessions whose transcripts Claude Code later deletes, as long as the dashboard runs.

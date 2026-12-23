@@ -24,6 +24,7 @@ namespace CcDash
         readonly object _gate = new object();
         readonly string _token;
         HttpListener _listener;
+        long? _lastFullScan;   // Environment.TickCount64
         long? _lastScan;   // Environment.TickCount64: a change of the system clock does not move it
         volatile bool _stopping;
 
@@ -63,6 +64,7 @@ namespace CcDash
         public Server(Store store, Analytics an)
         {
             _store = store; _an = an; _cfg = store.Cfg;
+            _store.SaveEveryMs = 30_000;
             _token = LoadOrCreateToken(Path.Combine(_cfg.DataDir, "token"));
         }
 
@@ -148,6 +150,12 @@ namespace CcDash
             _stopping = true;
             try { _bgTimer?.Dispose(); } catch { }
             try { _listener?.Stop(); } catch { }
+            // sessions.json and state.json may still wait for their next write.
+            if (Monitor.TryEnter(_gate, 2000))
+            {
+                try { _store.Flush(); } catch { }
+                finally { Monitor.Exit(_gate); }
+            }
         }
 
         Timer _bgTimer;
@@ -175,9 +183,14 @@ namespace CcDash
         void ScanIfDue()
         {
             if (!ScanDue(_lastScan, Environment.TickCount64)) return;
-            _store.Scan();
+            // A full scan asks Windows for every transcript. In between, only the ones that grew a short while ago are checked.
+            if (FullScanDue(_lastFullScan, Environment.TickCount64)) { _store.Scan(); _lastFullScan = Environment.TickCount64; }
+            else _store.ScanHot();
             _lastScan = Environment.TickCount64;
         }
+
+        /// <summary>True when there was no full scan yet, or the last one is 10 s old. Both times are in ms, from a clock that only goes forward.</summary>
+        public static bool FullScanDue(long? lastMs, long nowMs) => lastMs == null || nowMs - lastMs.Value >= 10_000;
 
         /// <summary>True when there was no scan yet, or the last one is 2.5 s old. Both times are in ms, from a clock that only goes forward.</summary>
         public static bool ScanDue(long? lastMs, long nowMs) => lastMs == null || nowMs - lastMs.Value >= 2500;

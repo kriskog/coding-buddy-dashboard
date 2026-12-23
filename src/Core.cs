@@ -429,6 +429,20 @@ namespace CcDash
         readonly List<Step> _newSteps = new List<Step>();
         readonly List<Ev> _newEvents = new List<Ev>();
         bool _sessionsDirty;
+        // Transcripts that grew a short while ago, with the time (Environment.TickCount64). ScanHot checks only these.
+        readonly Dictionary<string, long> _hot = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        public const int HotMinutes = 30;
+        /// <summary>
+        /// How long sessions.json and state.json may wait for the next write, in ms. 0 writes them at every scan that read something.
+        /// Each write is flushed to the disk, so the server sets a wait. A crash in between loses nothing: the lines are read
+        /// again from the old offsets, and steps and events are keyed, so nothing counts twice.
+        /// </summary>
+        public long SaveEveryMs;
+        bool _sessionsUnsaved, _stateUnsaved;
+        long? _lastSave;   // Environment.TickCount64
+
+        /// <summary>True when the files that may wait can be written now. Both times are in ms, from a clock that only goes forward.</summary>
+        public static bool SaveDue(long? lastMs, long nowMs, long everyMs) => everyMs <= 0 || lastMs == null || nowMs - lastMs.Value >= everyMs;
 
         public string StepsPath => Path.Combine(Cfg.DataDir, "steps.tsv");
         public string EventsPath => Path.Combine(Cfg.DataDir, "events.tsv");
@@ -634,7 +648,13 @@ namespace CcDash
               .Append(Clean(s.Key)).Append('\t').Append(s.Agent ? "1" : "0").Append('\t').Append(s.Fast ? "1" : "0").Append('\t')
               .Append(s.In).Append('\t').Append(s.Cw5).Append('\t').Append(s.Cw1h).Append('\t').Append(s.Cr).Append('\t').Append(s.Out).Append('\n');
 
-        void Persist()
+        /// <summary>Writes what waits in memory: for a stop of the dashboard.</summary>
+        public void Flush()
+        {
+            if (_newSteps.Count > 0 || _newEvents.Count > 0 || _sessionsDirty || _sessionsUnsaved || _stateUnsaved) Persist(true);
+        }
+
+        void Persist(bool now = false)
         {
             if (_newSteps.Count > 0)
             {
@@ -652,7 +672,10 @@ namespace CcDash
                 AppendRows(EventsPath, sb.ToString());
                 _newEvents.Clear();
             }
-            if (_sessionsDirty)
+            // The rows above are on the disk at once. The two files below are written whole and flushed, so they may wait.
+            _sessionsUnsaved |= _sessionsDirty; _sessionsDirty = false; _stateUnsaved = true;
+            if (!now && !SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) return;
+            if (_sessionsUnsaved)
             {
                 var dict = Sessions.ToDictionary(kv => kv.Key, kv => new
                 {
@@ -661,9 +684,12 @@ namespace CcDash
                     forkOf = kv.Value.ForkOf, contOf = kv.Value.ContOf, born = kv.Value.Born, linkV = kv.Value.LinkChecked ? LinkVersion : 0
                 });
                 WriteAtomic(SessionsPath, JsonSerializer.Serialize(dict));
-                _sessionsDirty = false;
+                _sessionsUnsaved = false;
             }
+            // After the sessions: an offset on the disk never runs ahead of what the sessions file knows.
             WriteAtomic(StatePath, JsonSerializer.Serialize(new { version = StateVersion, offsets = _offsets }));
+            _stateUnsaved = false;
+            _lastSave = Environment.TickCount64;
         }
 
         /// <summary>Bump when the ingest counts something new in lines it has already read. Steps and events are keyed, so a second
@@ -729,17 +755,35 @@ namespace CcDash
         }
 
         /// <summary>Reads new transcript lines since the last scan. Returns the number of new records.</summary>
-        public int Scan(Action<string> progress = null)
+        public int Scan(Action<string> progress = null) => Scan(progress, false);
+
+        /// <summary>
+        /// A scan of only the transcripts that grew in the last HotMinutes. A full scan asks Windows for every transcript, and
+        /// that takes time with thousands of them. So the server does a full scan now and then, and this one in between: a
+        /// session that works is followed closely, and one that starts or wakes up is found by the next full scan.
+        /// </summary>
+        public int ScanHot() => Scan(null, true);
+
+        int Scan(Action<string> progress, bool hotOnly)
         {
             if (!Directory.Exists(ProjectsDir)) return 0;
             int before = _newSteps.Count + _newEvents.Count, added = 0;
+            long tick = Environment.TickCount64;
             List<string> files;
-            try
+            if (hotOnly)
             {
-                var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
-                files = Directory.EnumerateFiles(ProjectsDir, "*.jsonl", opts).ToList();
+                foreach (var old in _hot.Where(kv => tick - kv.Value > HotMinutes * 60_000L).Select(kv => kv.Key).ToList()) _hot.Remove(old);
+                files = _hot.Keys.ToList();
             }
-            catch (Exception) { return 0; } // folder removed mid-enumeration (cleanup); try again next scan
+            else
+            {
+                try
+                {
+                    var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                    files = Directory.EnumerateFiles(ProjectsDir, "*.jsonl", opts).ToList();
+                }
+                catch (Exception) { return 0; } // folder removed mid-enumeration (cleanup); try again next scan
+            }
             int i = 0;
             bool anyRead = false;
             var hiddenDir = HiddenProjectDir;
@@ -769,15 +813,26 @@ namespace CcDash
                         if (next == newOff) break;
                         newOff = next;
                     }
-                    if (newOff != off) { _offsets[path] = newOff; anyRead = true; }
+                    if (newOff != off)
+                    {
+                        _offsets[path] = newOff; anyRead = true;
+                        // Not the old transcripts that a first start or a rebuild reads.
+                        if (DateTime.UtcNow - fi.LastWriteTimeUtc < TimeSpan.FromMinutes(HotMinutes)) _hot[path] = tick;
+                    }
                 }
                 catch (Exception) { /* deleted, locked or unreadable: skip this round */ }
+            }
+            // Nothing grew: the links and names are as the last scan left them.
+            if (hotOnly && !anyRead && !_sessionsDirty)
+            {
+                if (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)) { try { Persist(); } catch (Exception) { /* retried next scan */ } }
+                return 0;
             }
             LinkSessions();   // cheap once every session is checked
             NameExcluded();
             if (anyRead || _sessionsDirty) _parentCache.Clear();   // titles, times or links may have changed
             added = _newSteps.Count + _newEvents.Count - before;
-            if (added > 0 || _sessionsDirty || anyRead)
+            if (added > 0 || _sessionsDirty || anyRead || (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)))
             {
                 try { Persist(); } catch (Exception) { /* store file locked (AV/indexer); retried next scan */ }
             }

@@ -2953,6 +2953,68 @@ Test-Case 'changes: the server starts no Git process unless a folder is in gitDi
     Assert-True ([CcDash.Analytics]::GitRuns -gt $before) 'the counter counts'
 }
 
+Test-Case 'scan: between full scans only the transcripts that grew lately are checked' {
+    $e = New-TestEnv
+    $s = New-Store $e; $s.Load(); [void]$s.Scan()
+    $f1 = Get-TranscriptPath $e 'S1'; $old = Get-TranscriptPath $e 'OLD'
+    Add-Lines $f1 @((New-AssistantLine -Ts $T0 -MsgId 'h1'))
+    Add-Lines $old @((New-AssistantLine -Ts $T0 -MsgId 'o1' -Sid 'OLD'))
+    [IO.File]::SetLastWriteTimeUtc($old, [DateTime]::UtcNow.AddHours(-2))
+    Assert-Equal ($s.ScanHot()) 0 'nothing is hot yet: a new transcript waits for the full scan'
+    Assert-True ($s.Scan() -gt 0 -and $s.Steps.ContainsKey('h1:req_h1') -and $s.Steps.ContainsKey('o1:req_o1')) 'the full scan reads both'
+    # S1 grew just now, so the hot scan follows it. OLD was read too, but its last change is hours old.
+    Add-Lines $f1 @((New-AssistantLine -Ts ($T0 + 1000) -MsgId 'h2'))
+    [IO.File]::AppendAllText($old, ((New-AssistantLine -Ts ($T0 + 1000) -MsgId 'o2' -Sid 'OLD') + "`n"))
+    [IO.File]::SetLastWriteTimeUtc($old, [DateTime]::UtcNow.AddHours(-2))
+    $f2 = Get-TranscriptPath $e 'S2'
+    Add-Lines $f2 @((New-AssistantLine -Ts ($T0 + 2000) -MsgId 'n1' -Sid 'S2'))
+    Assert-True ($s.ScanHot() -gt 0 -and $s.Steps.ContainsKey('h2:req_h2')) 'the hot scan reads the transcript that grew lately'
+    Assert-True (-not $s.Steps.ContainsKey('n1:req_n1') -and -not $s.Steps.ContainsKey('o2:req_o2')) 'and leaves the others to the full scan'
+    Assert-Equal ($s.ScanHot()) 0 'nothing new'
+    [void]$s.Scan()
+    Assert-True ($s.Steps.ContainsKey('n1:req_n1') -and $s.Steps.ContainsKey('o2:req_o2')) 'the full scan finds a new transcript and one that woke up'
+    # A hot transcript that is deleted or rewritten shorter does no harm.
+    [IO.File]::WriteAllText($f1, ((New-AssistantLine -Ts ($T0 + 3000) -MsgId 'h3') + "`n"))
+    Remove-Item -LiteralPath $f2
+    [void]$s.ScanHot()
+    Assert-True ($s.Steps.ContainsKey('h3:req_h3')) 'rewritten shorter: read from the start'
+    # The server: a full scan at the first request and every 10 s, on a clock that a change of the system time does not move.
+    Assert-True ([CcDash.Server]::FullScanDue($null, 0)) 'no full scan yet'
+    Assert-True (-not [CcDash.Server]::FullScanDue(5000, 14999)) 'too early'
+    Assert-True ([CcDash.Server]::FullScanDue(5000, 15000)) 'due'
+    $due = [regex]::Match((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')), '(?s)void ScanIfDue\(\).*?\n        \}').Value
+    Assert-True ($due -match '(?s)if \(FullScanDue\(_lastFullScan, Environment\.TickCount64\)\) \{ _store\.Scan\(\); _lastFullScan = Environment\.TickCount64; \}\s*else _store\.ScanHot\(\);') "full or hot: $due"
+}
+Test-Case 'store: sessions.json and state.json may wait for their write, the rows do not, and nothing counts twice' {
+    $e = New-TestEnv
+    $f = Get-TranscriptPath $e 'S1'
+    $s = New-Store $e; $s.Load(); $s.SaveEveryMs = 600000
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'w1'))
+    [void]$s.Scan()
+    $first = Get-StateOffset $e $f
+    Assert-Equal $first ([IO.FileInfo]::new($f).Length) 'the first write does not wait'
+    Add-Lines $f @((New-AssistantLine -Ts ($T0 + 1000) -MsgId 'w2'))
+    [void]$s.Scan()
+    Assert-True ([IO.File]::ReadAllText((Join-Path $e.DataDir 'steps.tsv')).Contains('w2:req_w2')) 'the row is on the disk at once'
+    Assert-Equal (Get-StateOffset $e $f) $first 'the offset waits'
+    # As after a crash: a new store reads the lines again from the old offset, and counts each step once.
+    $s2 = New-LoadedStore $e; [void]$s2.Scan()
+    Assert-Equal $s2.Steps.Count 2 'two steps, not three'
+    Assert-Equal (@($s2.StepList | ForEach-Object { $_.Out }) -join ',') (@($s.StepList | ForEach-Object { $_.Out }) -join ',') 'the same counts'
+    $s3 = New-LoadedStore $e
+    Assert-Equal $s3.Steps.Count 2 'and the store on the disk has no step twice'
+    # A stop writes what waits.
+    Add-Lines $f @((New-AssistantLine -Ts ($T0 + 2000) -MsgId 'w3'))
+    [void]$s.Scan()
+    $s.Flush()
+    Assert-Equal (Get-StateOffset $e $f) ([IO.FileInfo]::new($f).Length) 'Flush writes the offset'
+    Assert-True ([CcDash.Store]::SaveDue($null, 0, 30000)) 'no write yet'
+    Assert-True (-not [CcDash.Store]::SaveDue(1000, 30999, 30000)) 'too early'
+    Assert-True ([CcDash.Store]::SaveDue(1000, 31000, 30000)) 'due'
+    Assert-True ([CcDash.Store]::SaveDue(1000, 1001, 0)) '0 = at every scan'
+    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
+    Assert-True ($code -match '_store\.SaveEveryMs = 30_000;' -and $code -match '(?s)public void Stop\(\).*?_store\.Flush\(\)') 'the server waits 30 s, and writes at a stop'
+}
 Test-Case 'server: background scan reads new lines without a page request' {
     $e = New-TestEnv
     $s = New-Store $e; $s.Load(); [void]$s.Scan()
