@@ -2437,10 +2437,11 @@ Test-Case 'changes: the server starts no Git process unless a folder is in gitDi
     [void]$an.Session('S1'); [void]$an.Feed(80); [void]$an.Projects(0, $T0 + $MS_DAY); [void]$an.Report($T0 - 1000, $T0 + $MS_HOUR, 0, $null, 'all')
     Assert-True ((ConvertTo-Plain $an.DiffForCwd($repo)).reason -like '*gitDiffFolders*') 'the Git part refuses the folder itself too'
     Assert-Equal ([CcDash.Analytics]::GitRuns) $before 'no Git process'
-    # The counter sees every start: one place in the server starts a process, and it counts there.
+    # The counter sees every Git start: Git starts in one place, and it counts there. The only other start is Explorer for the tools folder.
     $src = ([IO.Directory]::GetFiles((Join-Path $RepoRoot 'src'), '*.cs') | ForEach-Object { [IO.File]::ReadAllText($_) }) -join "`n"
-    Assert-Equal ([regex]::Matches($src, 'Process\.Start\(|new Process\(|new ProcessStartInfo\(').Count) 2 'one start, with its start info'
+    Assert-Equal ([regex]::Matches($src, 'Process\.Start\(|new Process\(|new ProcessStartInfo\(').Count) 4 'two starts, each with its start info'
     Assert-True ($src -match 'Interlocked\.Increment\(ref _gitRuns\);\s*using var p = Process\.Start\(psi\);') 'counted right before the start'
+    Assert-True ($src -match '(?s)ShowFolder = dir =>\s*\{\s*var psi = new ProcessStartInfo\(Path\.Combine\([^;]*"explorer\.exe"\)\)[^;]*;\s*psi\.ArgumentList\.Add\(dir\);\s*using var p = Process\.Start\(psi\);') 'the other start is Explorer'
     # Control: with the folder in the list Git does run, so the count above means something.
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found; the control did not run' }
     $e.Cfg.GitDiffFolders.Add($repo)
