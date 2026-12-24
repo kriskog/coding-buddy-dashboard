@@ -2088,15 +2088,31 @@ Test-Case 'plan memory: a changed list of excluded sessions drops the budgets le
     [IO.File]::WriteAllText($ex, "S-NONE`n", $Utf8)
     $an3 = [CcDash.Analytics]::new((New-LoadedStore $e))
     Assert-Equal "$($an3.Memory().FiveSamples.Count) $($an3.Memory().WeekBudgetUsd)" '2 0' 'S-KEY counts again: its windows have no sample now, and the week is learned again'
-    # A memory file from before the list was kept counts as learned with no excluded session.
+    # A list that cannot be read yet (its drive is not there, or an editor replaces the file) says nothing: no budget is dropped.
+    [IO.File]::WriteAllText($ex, "S-KEY`n", $Utf8); [void]$an3.Memory(); $an3.LearnFromReading()
+    Assert-True ($an3.Memory().WeekBudgetUsd -gt 0) 'fixture: a budget that can be lost'
+    $kept = "$($an3.Memory().FiveSamples.Count) $($an3.Memory().WeekBudgetUsd)"
+    [IO.File]::Move($ex, "$ex.away")
+    $gone = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Equal "$($gone.Memory().FiveSamples.Count) $($gone.Memory().WeekBudgetUsd)" $kept 'the file is missing at the start'
+    [IO.File]::Move("$ex.away", $ex)
+    $lock = [IO.File]::Open($ex, 'Open', 'Read', 'None')
+    try {
+        $gone = [CcDash.Analytics]::new((New-LoadedStore $e))
+        Assert-Equal "$($gone.Memory().FiveSamples.Count) $($gone.Memory().WeekBudgetUsd)" $kept 'the file is locked at the start'
+    }
+    finally { $lock.Dispose() }
+    Assert-Equal "$($gone.Memory().FiveSamples.Count) $($gone.Memory().WeekBudgetUsd)" $kept 'and it is the same list when it can be read'
+    # A memory file from before the list was kept: it was learned with the list of that time, which is taken as the one of now.
     $file = Join-Path $e.DataDir 'plan-memory.json'
     $old = Get-Content -Raw $file | ConvertFrom-Json; $old.PSObject.Properties.Remove('excluded')
     $old.fiveSamples = @($resets | ForEach-Object { @{ resetsAt = $_; budgetUsd = 30 } }); $old.fiveBudgetUsd = 30
     [IO.File]::WriteAllText($file, ($old | ConvertTo-Json -Compress -Depth 5), $Utf8)
     [IO.File]::WriteAllText($ex, "S-KEY`n", $Utf8)
     $an4 = [CcDash.Analytics]::new((New-LoadedStore $e))
-    Assert-Equal $an4.Memory().FiveSamples.Count 2 'the window with a step of a listed session is dropped once'
-    Assert-True ((Get-Content -Raw $file).Contains('"excluded":["S-KEY"]')) 'and the file names the list'
+    Assert-Equal $an4.Memory().FiveSamples.Count 3 'nothing is dropped at the update'
+    $an4.LearnFromReading()
+    Assert-True ((Get-Content -Raw $file).Contains('"excluded":["S-KEY"]')) 'and the file names the list from the next reading on'
 }
 Test-Case 'live: the projection past a reading stops at 100 % until the plan says so' {
     $e = New-TestEnv
@@ -6282,6 +6298,11 @@ Test-Case 'setup: the register scripts leave the task of a dashboard in another 
             Assert-True ([IO.File]::ReadAllText($log) -like '*Unregister;Register;') "$mine : $([IO.File]::ReadAllText($log))"
         }
     }
+    # The task runs a folder that is gone: a restart would stop the dashboard and start nothing.
+    $log = Set-TaskStandIn $app 'C:\no-such-folder\Start-Dashboard.ps1'
+    $r = Invoke-TaskScript $app 'Register-StartupTask' @('-Restart')
+    Assert-True ($r.code -eq 1 -and $r.text -like '*folder that is gone*Nothing was stopped*-Start*') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($log)) '' 'nothing was stopped'
     # -Stop is for the dashboard of this folder: it stops that one, and not the task of the other.
     $log = Set-TaskStandIn $app (Join-Path $other 'Start-Dashboard.ps1')
     $r = Invoke-TaskScript $app 'Register-StartupTask' @('-Stop'); Assert-Equal $r.code 0 $r.text
@@ -6313,8 +6334,8 @@ Test-Case 'setup: the firewall rule is for one port, and the rules for other por
         $activePort = 8791; $script:list = $x[1]
         Assert-Equal (Get-FirewallState) $x[0] "state on port $activePort with: $(@($x[1] | ForEach-Object Name) -join ', ')"
     }
-    if (Test-Elevated) { return }   # setup would make the rule
-    $r = Invoke-Setup (New-AppCopy) (New-TempDir) @('-Firewall')
+    $app = New-AppCopy; Set-NotElevated $app   # with the rights, setup would make the rule
+    $r = Invoke-Setup $app (New-TempDir) @('-Firewall')
     Assert-Equal $r.code 1 "a rule that was not made: $($r.text)"
     Assert-True ($r.text -like '*The firewall rule was not made*as administrator*New-NetFirewallRule*Not done: the firewall rule.*') $r.text
 }
@@ -7161,9 +7182,51 @@ Test-Case 'setup: uninstall goes on when a task cannot be removed' {
     Assert-True ($r.text -like '*made-up reason Register-PlanReadingTask*made-up reason Register-StartupTask*Removed the status line entry*Not done: the task *plan reading*the task *') $r.text
     Assert-Equal ([IO.File]::ReadAllText($settings).Trim()) '{}' 'the status line entry is gone'
 }
+Test-Case 'setup: uninstall with a port that is not a usable number removes only the parts of the saved certificate' {
+    # Another copy of the dashboard under this account uses the default port. The config of this folder has a damaged port.
+    $dir = New-TempDir; $app = New-AppCopy; $f = Join-Path $app 'config.local.json'; Set-NotElevated $app
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $port = Get-FreePort
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
+    $mine = 'AB' * 20; $theirs = 'CD' * 20
+    $all = { param([int]$P) (Get-DashUrl $P | ForEach-Object { Get-ReservationText $_ $me }) -join '' }
+    [IO.File]::WriteAllText($f, (@{ port = 'auto'; https = $true; httpsThumbprint = $mine } | ConvertTo-Json), $Utf8)
+    $before = [IO.File]::ReadAllText($f)
+    # The saved certificate is bound nowhere: no way to tell which port was meant.
+    Set-HttpsStandIn $app (Get-BindingText 8787 $theirs) (& $all 8787)
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*"port" in *Not done: the HTTPS parts.*' -and $r.text -notlike '*$remove = $true*' -and $r.text -notlike '*Removed the HTTPS*') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config still names the parts'
+    # It is bound to a port: that one is meant.
+    Set-HttpsStandIn $app ((Get-BindingText 8787 $theirs) + (Get-BindingText $port $mine)) ((& $all 8787) + (& $all $port))
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like "*`$port = $port *`$remove = `$true*" -and $r.text -notlike '*$port = 8787 *') $r.text
+}
+Test-Case 'setup: with switches, HTTPS that is on and cannot be repaired does not stop the other steps' {
+    $port, $new = Get-FreePort 2; $thumb = 'AB' * 20
+    foreach ($extra in @(), @('-Port', "$new")) {
+        $app = New-AppCopy @{ port = $port; https = $true; httpsThumbprint = $thumb }; $dir = New-TempDir; $f = Join-Path $app 'config.local.json'
+        Set-NotElevated $app; Set-HttpsStandIn $app '' ''; $before = [IO.File]::ReadAllText($f)
+        $r = Invoke-Setup $app $dir (@('-Https', '-StatusLine') + $extra); Assert-Equal $r.code 1 "$extra $($r.text)"
+        Assert-True ($r.text -like '*$sid = *Added the status line*Not done: HTTPS.*') "$extra $($r.text)"
+        Assert-True (Test-Path -LiteralPath (Join-Path $dir 'settings.json')) 'the status line is set'
+        Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
+    }
+}
+Test-Case 'setup: HTTPS parts on another port that stay are named, and the exit code is 1' {
+    $port, $old = Get-FreePort 2; $cert = New-TestCert; $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
+    $all = { param([int]$P) (Get-DashUrl $P | ForEach-Object { Get-ReservationText $_ $me }) -join '' }
+    foreach ($x in @($cert.Thumbprint, @('-Https')), @(('CD' * 20), @('-Https', '-RemoveHttpsLeftovers'))) {
+        $app = New-AppCopy @{ port = $port; https = $true; httpsThumbprint = $cert.Thumbprint }; Set-NotElevated $app
+        Set-HttpsStandIn $app ((Get-BindingText $port $cert.Thumbprint) + (Get-BindingText $old $x[0])) ((& $all $port) + (& $all $old)) @($cert)
+        [IO.File]::AppendAllText((Join-Path $app 'tools\lib\Https.ps1'), "`nfunction Get-HttpsState { @{ State = 'ok' } }`n", $Utf8)
+        $r = Invoke-Setup $app (New-TempDir) $x[1]; Assert-Equal $r.code 1 $r.text
+        Assert-True ($r.text -like "*on port $old*`$sid = *Not done: the HTTPS parts on other ports.*") $r.text
+    }
+}
 Test-Case 'https: a port that cannot be used is refused before the step as administrator, with the reason' {
-    # Refused before anything is asked of Windows, so this changes nothing on any computer.
-    $dir = New-TempDir; $port = Get-FreePort; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
+    # Refused before anything is asked of Windows. Without the rights in any case, so a broken check changes nothing either.
+    $dir = New-TempDir; $port = Get-FreePort; $app = New-AppCopy @{ port = $port }; Set-NotElevated $app; $f = Join-Path $app 'config.local.json'
     $before = [IO.File]::ReadAllText($f); $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'
     foreach ($x in @((Get-ReservationText "https://localhost:$port/" $other), '', 'is reserved for another account'),
         @((Get-ReservationText "https://+:$port/" $other), '', "has another address reservation: https://+:$port/"),

@@ -90,6 +90,7 @@ $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 # Everything that can refuse comes first, so a refusal stops and changes nothing.
 if ($taskState -eq 'other' -and ($Restart -or -not $Stop)) { throw (Get-OtherTaskText $TaskName) }
 if ($Restart -and -not $existing) { throw "No task named '$TaskName'. Nothing was stopped. Register the task first: pwsh -File .\tools\Register-StartupTask.ps1 -Start" }
+if ($Restart -and $taskState -eq 'stale') { throw "The task '$TaskName' runs a dashboard in a folder that is gone. Nothing was stopped. Register the task again: pwsh -File .\tools\Register-StartupTask.ps1 -Start" }
 if ($Stop -or $Restart) {
     $n = Stop-Dashboard
     Write-Host ($(if ($n) { "Stopped the dashboard ($n process(es))." } else { 'The dashboard was not running.' }))

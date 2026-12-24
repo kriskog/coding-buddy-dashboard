@@ -276,7 +276,7 @@ namespace CcDash
         void ForgetExcluded(PlanMemory m)
         {
             var now = S.ExcludedSids();
-            if (ReferenceEquals(now, m.ExcludedSeen)) return;
+            if (!S.ExcludedKnown || ReferenceEquals(now, m.ExcludedSeen)) return;
             m.ExcludedSeen = now;
             var before = m.Excluded;
             m.Excluded = new HashSet<string>(now, StringComparer.OrdinalIgnoreCase);
@@ -309,9 +309,9 @@ namespace CcDash
                     // weights (version 1), are on another scale: drop them; the next reading learns them again.
                     // Before version 3, excluded sessions were counted in them.
                     if (J.Num(r, "version") < 3 || Math.Abs(PositiveDouble(r, "fableWeight") - C.FableWeight) > 1e-9) return m;
-                    // A file from before this list was kept: as an empty list.
-                    m.Excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    if (J.Arr(r, "excluded", out var ex))
+                    // A file from before this list was kept: null, so the list of now is taken as the one it was learned with.
+                    if (J.Arr(r, "excluded", out var ex)) m.Excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (m.Excluded != null)
                         foreach (var x in ex.EnumerateArray()) if (x.ValueKind == JsonValueKind.String) m.Excluded.Add(J.Text(x));
                     m.FiveBudgetUsd = PositiveDouble(r, "fiveBudgetUsd");
                     m.WeekBudgetUsd = PositiveDouble(r, "weekBudgetUsd");

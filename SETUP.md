@@ -48,7 +48,7 @@ The dashboard uses port 8787. If that is taken, or the user wants another one, a
 
 Without switches, `Setup.ps1` asks for the port and about each part. It asks about the folder only when other accounts can change it. When the dashboard starts at logon, it opens in the browser at the end (`-NoBrowser` turns that off).
 
-Setup does not ask about a part that cannot be done, and says why. When a step fails, setup still does the steps that do not need it, names what was not done, and ends with exit code 1. The same goes for `-Https` or `-Firewall` when Windows did not give administrator rights.
+Setup does not ask about a part that cannot be done, and says why. When a step fails, setup still does the steps that do not need it, names what was not done, and ends with exit code 1. The same goes for `-Https` or `-Firewall` when Windows did not give administrator rights. What setup can see before it changes anything, such as a port that is taken, stops a run with switches at once.
 
 With none of the parts, start the dashboard by hand when you want it: `pwsh -File .\Start-Dashboard.ps1`. It runs until Ctrl+C. To sign in another browser: `pwsh -File .\tools\Open-Dashboard.ps1`
 
@@ -81,4 +81,4 @@ With HTTPS on, an update from version 1.1.0 needs one more step, with administra
 pwsh -File .\Setup.ps1 -Uninstall
 ```
 
-This stops the dashboard and removes the tasks and the status line entry. Uninstall does every step it can. When something is left, it names it and ends with exit code 1. With HTTPS on, it also removes the certificate, its binding to the port and the reservations. That needs administrator rights: Windows asks for them, or setup prints the command and says what is left. HTTPS parts of the dashboard that the config of this folder does not name (a second copy, or a setup that was not finished) are not removed: uninstall names them and prints the command with `-RemoveHttpsLeftovers`. Ask the user before you run that one. The "Uninstall" section in [`docs/manual-setup.md`](docs/manual-setup.md#uninstall) lists what is left.
+This stops the dashboard and removes the tasks and the status line entry. Uninstall does every step it can. When something of this folder is left, it names it and ends with exit code 1. Parts that belong, or can belong, to another account or another copy are only named. With HTTPS on, it also removes the certificate, its binding to the port and the reservations. That needs administrator rights: Windows asks for them, or setup prints the command and says what is left. HTTPS parts of the dashboard that the config of this folder does not name (a second copy, or a setup that was not finished) are not removed: uninstall names them and prints the command with `-RemoveHttpsLeftovers`. Ask the user before you run that one. The "Uninstall" section in [`docs/manual-setup.md`](docs/manual-setup.md#uninstall) lists what is left.

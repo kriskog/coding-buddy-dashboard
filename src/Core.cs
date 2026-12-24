@@ -1147,6 +1147,9 @@ namespace CcDash
         HashSet<string> _excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         (string path, long length, DateTime mtime) _excludedKey;
 
+        /// <summary>False when the list could not be read, so an empty list says nothing.</summary>
+        public bool ExcludedKnown { get; private set; }
+
         /// <summary>Ids of the excluded sessions. Read again when the file changes.</summary>
         public HashSet<string> ExcludedSids()
         {
@@ -1157,12 +1160,14 @@ namespace CcDash
                 {
                     if (_excluded.Count > 0) _excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     _excludedKey = default;
+                    ExcludedKnown = fi == null;   // a file that is missing can be on a drive that is not there yet
                     return _excluded;
                 }
                 var key = (fi.FullName, fi.Length, fi.LastWriteTimeUtc);
                 if (key == _excludedKey) return _excluded;
                 _excluded = new HashSet<string>(ReadLinesShared(fi.FullName).Select(l => l.Trim()).Where(l => l.Length > 0), StringComparer.OrdinalIgnoreCase);
                 _excludedKey = key;
+                ExcludedKnown = true;
             }
             catch (Exception) { /* locked or being written: keep the last list, try again next time */ }
             return _excluded;

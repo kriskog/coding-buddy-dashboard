@@ -446,12 +446,22 @@ if ($Uninstall) {
             Add-NotDone 'the HTTPS setting in config.local.json' "The HTTPS parts are removed, but the setting is not: $why $(if ($KeepThumbprint) { 'Set "https" to false in it by hand' } else { 'Delete "https" and "httpsThumbprint" from it by hand' }). Until then the dashboard does not start."
         }
     }
+    # A port that cannot be read names nothing. The default in its place can be the port of another copy, so only the port
+    # that has the saved certificate counts.
+    $portUnknown = $false
+    if ($portProblem -and $httpsNamed) {
+        $bound = @(Get-HttpsMovedPort 0)
+        if ($bound.Count) { $savedPort = $bound[0] } else { $portUnknown = $true }
+    }
     # The HTTPS parts that the config of this folder names are removed: those of the saved port, the saved
     # certificate where it is bound, and certificates that no port uses. With -RemoveHttpsLeftovers, all parts of the
     # dashboard under this account. Without a name in the config and without the switch, nothing is removed: a part
     # that is found then can belong to another copy of the dashboard, so it is only reported.
     try {
-        if ($httpsNamed -or $RemoveHttpsLeftovers) {
+        if ($portUnknown) {
+            Add-NotDone 'the HTTPS parts' "The HTTPS parts were not removed. $portProblem Then run Setup.ps1 -Uninstall again."
+        }
+        elseif ($httpsNamed -or $RemoveHttpsLeftovers) {
             $remove = @{ Port = $savedPort; Sid = $mySid; OldThumbprint = $savedThumb; Remove = $true; All = [bool]$RemoveHttpsLeftovers }
             # What the step as administrator still has to remove, in words.
             $pending = {
@@ -486,7 +496,7 @@ if ($Uninstall) {
             }
             elseif ($RemoveHttpsLeftovers) { Write-Host 'No HTTPS parts of the dashboard are left that setup can find and remove under your account. Reservations without a certificate on other ports are not looked for: netsh http show urlacl lists them.' }
         }
-        if (-not $RemoveHttpsLeftovers) {
+        if (-not $RemoveHttpsLeftovers -and -not $portUnknown) {
             $ports = @(Get-HttpsLeftoverPort $savedPort $httpsNamed)
             $stray = if ($httpsNamed) { 0 } else { @(Get-HttpsStrayCert).Count }
             # Reservations without a binding: a setup that was stopped between the two steps.
@@ -597,10 +607,13 @@ $taskOurs = (Get-TaskState $TaskName $startScript) -eq 'ours'
 $stopped = $false        # the dashboard was stopped for the step as administrator
 $httpsRefused = $false   # the questions were answered, and HTTPS could not be done
 $httpsLater = 'pwsh -File .\Setup.ps1 -Https'
-# HTTPS cannot be done. With -Https, setup stops. After the questions, only HTTPS is left out: the other answers still count.
+$httpsBegan = $false     # the step as administrator was tried: from there on, setup does not stop for HTTPS
+# HTTPS cannot be done. With -Https, setup stops while nothing is changed. Later, and after the questions, only HTTPS is
+# left out: the other steps still count.
 function Stop-Https([string]$Text) {
-    if (-not $interactive) { throw $Text }
-    Write-Warning $Text
+    if ($interactive) { Write-Warning $Text }
+    elseif ($httpsBegan) { Add-NotDone 'HTTPS' $Text }
+    else { throw $Text }
     $script:httpsTodo = ''; $script:httpsRefused = $true
     if (-not $httpsOn) { return }
     # HTTPS stays on as it was, so the port stays too: its certificate is bound to the old one.
@@ -651,7 +664,7 @@ $settings = if ($StatusLine) { Read-Settings } else { $null }
 if ($ProtectFolder) {
     if ($open) {
         try { Protect-Folder $root; Write-Host "Only you, SYSTEM and Administrators can use the files in $root now. To undo it: icacls `"$root`" /reset" }
-        catch { if (-not $asked) { throw }; Write-Warning $_.Exception.Message }   # the other answers still count
+        catch { if (-not $asked) { throw }; Add-NotDone 'the protection of the folder' $_.Exception.Message }   # the other answers still count
     }
     else { Write-Host 'No other account can change the scripts already.' }
 }
@@ -685,6 +698,7 @@ elseif ($httpsTodo) {
     if ($httpsTodo -eq 'make') {
         $install = @{ Port = $activePort; Sid = $mySid; OldPort = $(if ($portChanged -and $httpsOn) { $savedPort } else { 0 }); OldThumbprint = $savedThumb; All = [bool]$RemoveHttpsLeftovers }
         $command = Get-HttpsElevatedCommand @install
+        $httpsBegan = $true
         if (Test-InstanceRunning $dataDir) {
             & (Join-Path $root 'tools\Register-StartupTask.ps1') -Stop -TaskName $TaskName
             $stopped = $true
@@ -698,13 +712,21 @@ elseif ($httpsTodo) {
         }
     }
     if ($httpsRefused) { $found = $null }
-    elseif ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') { $newThumb = $found }
+    elseif ($found -and (Get-HttpsState $activePort $found).State -eq 'ok') {
+        $newThumb = $found
+        # The parts of this port can be complete although the step did not run. Then those on other ports are still there.
+        $ports = if ($httpsTodo -eq 'make') { @(Get-HttpsMovedPort $activePort) + @(if ($RemoveHttpsLeftovers) { Get-HttpsLeftoverPort $activePort $true }) } else { @() }
+        if (@($ports).Count) {
+            Add-NotDone 'the HTTPS parts on other ports' "HTTPS works on port $activePort, but the dashboard's certificate binding and reservations on port $($ports -join ', ') are still there. Removing them needs administrator rights."
+            Write-ElevatedCommand $command
+        }
+    }
     else {
         Write-ElevatedCommand $command
         $again = "Setup.ps1 -Https$(if ($portChanged) { " -Port $activePort" })"
         if ($httpsOn) {
-            # The config stays as it is, with HTTPS on. The parts of the saved port were not removed: start it again.
-            if ($stopped -and -not $interactive) { try { & (Join-Path $root 'tools\Register-StartupTask.ps1') -Restart -TaskName $TaskName } catch { Write-Warning $_.Exception.Message } }
+            # The config stays as it is, with HTTPS on. The parts of the saved port were not removed: a dashboard that was
+            # stopped starts again below.
             if ($portChanged) { Stop-Https "HTTPS is not ready for port $activePort, so the port was not changed. Run the command above as administrator, then run $again again." }
             else { Stop-Https "HTTPS was not repaired. It is still on in the config, so the dashboard does not start while a part is missing (Setup.ps1 -Check names it). Run the command above as administrator, then run $again again." }
         }
@@ -794,7 +816,7 @@ if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {
 if ($PlanReading) {
     try { & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -TaskName $planTaskName } catch { Add-NotDone 'the plan reading task' $_.Exception.Message }
 }
-if ($httpsRefused) {
+if ($httpsRefused -and $interactive) {
     Write-Warning "HTTPS was not $(if ($httpsOn) { 'repaired or moved to another port' } else { 'set up' }). The messages above say why. Setup went on with your other answers. To do it later, run: $httpsLater"
 }
 if ($notDone.Count) { Write-Warning "Not done: $($notDone -join ', '). The messages above say why." }
