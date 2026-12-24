@@ -91,7 +91,8 @@ if (-not (Test-PrivateFolder $cfg.dataDir)) {
 }
 
 if ($Rebuild) {
-    foreach ($f in 'steps.tsv', 'events.tsv', 'sessions.json', 'state.json', 'sessions.json.tmp', 'state.json.tmp', 'steps.tsv.old', 'steps.tsv.new') {
+    # state.json first: it says which lines are in the other files already. If a delete fails half way, it must not stay.
+    foreach ($f in 'state.json', 'steps.tsv', 'events.tsv', 'sessions.json', 'sessions.json.tmp', 'state.json.tmp', 'steps.tsv.old', 'steps.tsv.new') {
         $p = Join-Path $cfg.dataDir $f
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p }
     }

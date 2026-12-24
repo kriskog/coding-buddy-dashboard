@@ -169,7 +169,28 @@ namespace CcDash
         public static string ToJson(object o) => JsonSerializer.Serialize(o, o?.GetType() ?? typeof(object));
 
         public static string Str(JsonElement e, string name) =>
-            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? Text(v) : null;
+
+        /// <summary>
+        /// The text of a JSON string. GetString throws for half of a character pair (an escape like \ud83d with no partner:
+        /// a text cut in the middle of an emoji). Such a half becomes U+FFFD, so one bad character costs only itself, and
+        /// not the line or the request that reads it.
+        /// </summary>
+        public static string Text(JsonElement v)
+        {
+            try { return v.GetString(); }
+            catch (InvalidOperationException) { return LooseText(v.GetRawText()); }
+        }
+
+        // A whole pair, half a pair, or any other escape (so the "\\" before a plain "ud83d" is not taken for one).
+        static readonly Regex Escape = new Regex(@"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[dD][89a-fA-F][0-9a-fA-F]{2}|\\.",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+        static string LooseText(string raw)
+        {
+            try { return JsonSerializer.Deserialize<string>(Escape.Replace(raw, m => m.Length == 6 ? "\\uFFFD" : m.Value)); }
+            catch (Exception) { return ""; }
+        }
         public static long Num(JsonElement e, string name) =>
             e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
         public static bool Bool(JsonElement e, string name) =>
@@ -332,7 +353,7 @@ namespace CcDash
                 if (J.Arr(tr, "structuredPatch", out var patch))
                     foreach (var h in patch.EnumerateArray())
                         if (J.Arr(h, "lines", out var lines))
-                            e.AddHunk(lines.EnumerateArray().Where(l => l.ValueKind == JsonValueKind.String).Select(l => l.GetString()));
+                            e.AddHunk(lines.EnumerateArray().Where(l => l.ValueKind == JsonValueKind.String).Select(l => J.Text(l)));
                 if (e.Add + e.Del == 0)
                 {
                     e.Hunks.Clear();
@@ -402,7 +423,7 @@ namespace CcDash
                 {
                     if ((J.Str(c, "id") ?? "cell-" + i) == id)
                         return J.Arr(c, "source", out var parts)
-                            ? string.Concat(parts.EnumerateArray().Where(p => p.ValueKind == JsonValueKind.String).Select(p => p.GetString()))
+                            ? string.Concat(parts.EnumerateArray().Where(p => p.ValueKind == JsonValueKind.String).Select(p => J.Text(p)))
                             : J.Str(c, "source");
                     i++;
                 }
@@ -472,6 +493,10 @@ namespace CcDash
         /// </summary>
         public long SaveEveryMs;
         bool _sessionsUnsaved, _stateUnsaved, _saveNow, _linksPending;
+        /// <summary>Rows were appended to the file and are not flushed to the disk yet.</summary>
+        bool _stepsUnsynced, _eventsUnsynced;
+        /// <summary>What Persist wrote, in order, when a test sets a list. "sync" is a flush of a row file to the disk.</summary>
+        public List<string> DiskLog;
         long? _lastSave;   // Environment.TickCount64
 
         /// <summary>True when the files that may wait can be written now. Both times are in ms, from a clock that only goes forward.</summary>
@@ -683,13 +708,17 @@ namespace CcDash
                     if (J.Num(doc.RootElement, "version") >= StateVersion && J.Obj(doc.RootElement, "offsets", out var o))
                         foreach (var p in o.EnumerateObject())
                             if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt64(out var n)) _offsets[p.Name] = n;
+                    if (_offsets.Count > 0 && !OffsetsBelong(doc.RootElement)) rescan = true;
                 }
                 catch (Exception ex) when (ex is JsonException || ex is IOException || ex is InvalidOperationException)
                 {
                     _offsets.Clear(); SetAside(StatePath);
                 }
             }
-            if (rescan) { _offsets.Clear(); _sessionsDirty = true; }
+            // The first save after it does not wait: until then, each start reads everything again.
+            if (rescan) { _offsets.Clear(); _sessionsDirty = true; _saveNow = true; }
+            // Another run can have left rows that it did not flush.
+            _stepsUnsynced = File.Exists(StepsPath); _eventsUnsynced = File.Exists(EventsPath);
             Changes++;
             _stepList = null; _bySid = null;
             _evList = null; _lastPrompts = null;
@@ -702,9 +731,11 @@ namespace CcDash
                 {
                     var sb = new StringBuilder();
                     foreach (var s in Steps.Values.OrderBy(s => s.Ts)) AppendStepRow(sb, s);
-                    var tmp = StepsPath + ".new";
-                    File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-                    File.Move(tmp, StepsPath, true);
+                    WriteAtomic(StepsPath, sb.ToString(), ".new");
+                    _stepsUnsynced = false;
+                    // The file is shorter now. The offsets on the disk count on its old length, and the next start would take
+                    // that for lost rows.
+                    if (!rescan && File.Exists(StatePath)) WriteState();
                 }
                 catch (Exception) { /* keep the old file; try again next start */ }
             }
@@ -715,6 +746,28 @@ namespace CcDash
                 if (s.Agent || string.IsNullOrEmpty(s.Cwd)) continue;
                 if (Sessions.TryGetValue(s.Sid, out var m) && string.IsNullOrEmpty(m.Pcwd)) { m.Pcwd = s.Cwd; _sessionsDirty = true; }
             }
+        }
+
+        /// <summary>
+        /// True when the offsets of state.json belong to the files next to it. The offsets say which lines are in those files
+        /// already. When a file has lost what the offsets count on, the lines behind them would never be read again. So the
+        /// offsets are dropped then, and all transcripts are read again: steps and events are keyed, so nothing counts twice.
+        /// Not together: sessions.json is missing (set aside as damaged, or deleted), or a row file is shorter than it was when
+        /// the offsets were written (deleted, or the rows did not reach the disk before a power cut).
+        /// </summary>
+        bool OffsetsBelong(JsonElement state)
+        {
+            // Persist writes sessions.json before every state.json.
+            if (!File.Exists(SessionsPath)) return false;
+            // A file of an older version does not say how long the row files were.
+            if (!J.Obj(state, "rows", out var rows)) return true;
+            return LengthOf(StepsPath) >= J.Num(rows, "steps") && LengthOf(EventsPath) >= J.Num(rows, "events");
+        }
+
+        static long LengthOf(string path)
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists ? fi.Length : 0;
         }
 
         /// <summary>
@@ -767,7 +820,9 @@ namespace CcDash
         /// <summary>Writes what waits when its time has come, also when no scan runs. Call under the store lock.</summary>
         public void FlushIfDue()
         {
-            if ((_sessionsDirty || _sessionsUnsaved || _stateUnsaved) && SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) Persist();
+            // Rows wait only after an append that failed (the file was locked): no scan may come to try it again.
+            bool rows = _newSteps.Count > 0 || _newEvents.Count > 0;
+            if ((rows || _sessionsDirty || _sessionsUnsaved || _stateUnsaved) && SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) Persist();
         }
 
         void Persist(bool now = false)
@@ -776,6 +831,7 @@ namespace CcDash
             {
                 var sb = new StringBuilder();
                 foreach (var s in _newSteps) AppendStepRow(sb, s);
+                _stepsUnsynced = true;
                 AppendRows(StepsPath, sb.ToString());
                 _newSteps.Clear();
             }
@@ -785,13 +841,19 @@ namespace CcDash
                 foreach (var e in _newEvents)
                     sb.Append(e.Ts).Append('\t').Append(Clean(e.Sid)).Append('\t').Append(e.K).Append('\t').Append(Clean(e.Key)).Append('\t')
                       .Append(e.Add).Append('\t').Append(e.Del).Append('\t').Append(e.Agent ? "1" : "0").Append('\t').Append(Clean(e.File)).Append('\n');
+                _eventsUnsynced = true;
                 AppendRows(EventsPath, sb.ToString());
                 _newEvents.Clear();
             }
-            // The rows above are on the disk at once. The two files below are written whole and flushed, so they may wait.
+            // The rows above are in the files at once, so a crash of the dashboard loses none. The two files below are written
+            // whole and flushed, so they may wait.
             _sessionsUnsaved |= _sessionsDirty; _sessionsDirty = false; _stateUnsaved = true;
             if (!now && !_saveNow && !SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) return;
-            if (_sessionsUnsaved)
+            // First the rows, to the disk: after a power cut, an offset must not say that lines are read whose rows are lost.
+            if (_stepsUnsynced) { Sync(StepsPath); _stepsUnsynced = false; }
+            if (_eventsUnsynced) { Sync(EventsPath); _eventsUnsynced = false; }
+            // Also when it is missing: Load takes offsets without a sessions file for damage.
+            if (_sessionsUnsaved || !File.Exists(SessionsPath))
             {
                 var dict = Sessions.ToDictionary(kv => kv.Key, kv => new
                 {
@@ -800,12 +862,31 @@ namespace CcDash
                     forkOf = kv.Value.ForkOf, contOf = kv.Value.ContOf, born = kv.Value.Born, linkV = kv.Value.LinkChecked ? LinkVersion : 0
                 });
                 WriteAtomic(SessionsPath, JsonSerializer.Serialize(dict));
+                DiskLog?.Add("sessions.json");
                 _sessionsUnsaved = false;
             }
             // After the sessions: an offset on the disk never runs ahead of what the sessions file knows.
-            WriteAtomic(StatePath, JsonSerializer.Serialize(new { version = StateVersion, offsets = _offsets }));
+            WriteState();
             _stateUnsaved = false; _saveNow = false;
             _lastSave = Environment.TickCount64;
+        }
+
+        /// <summary>The offsets, and how long the row files are now: see OffsetsBelong.</summary>
+        void WriteState()
+        {
+            WriteAtomic(StatePath, JsonSerializer.Serialize(new
+            {
+                version = StateVersion, offsets = _offsets, rows = new { steps = LengthOf(StepsPath), events = LengthOf(EventsPath) }
+            }));
+            DiskLog?.Add("state.json");
+        }
+
+        /// <summary>Flushes a file to the disk. Windows flushes the file, not the handle, so this covers the rows of earlier appends.</summary>
+        void Sync(string path)
+        {
+            if (!File.Exists(path)) return;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read)) fs.Flush(true);
+            DiskLog?.Add("sync " + Path.GetFileName(path));
         }
 
         /// <summary>Bump when the ingest counts something new in lines it has already read. Steps and events are keyed, so a second
@@ -826,9 +907,9 @@ namespace CcDash
             fs.Write(bytes, 0, bytes.Length);
         }
 
-        internal static void WriteAtomic(string path, string text)
+        internal static void WriteAtomic(string path, string text, string tmpSuffix = ".tmp")
         {
-            var tmp = path + ".tmp";
+            var tmp = path + tmpSuffix;
             var bytes = new UTF8Encoding(false).GetBytes(text);
             using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
@@ -849,9 +930,27 @@ namespace CcDash
         {
             if (Steps.TryGetValue(s.Key, out var old))
             {
+                // A line that two transcripts hold (see Owns). In the file, the last row of a step names its session.
+                bool moved = old.Sid != s.Sid && (track ? Owns(s.Sid, s.Agent, old.Sid, old.Agent) : s.Out >= old.Out);
+                if (moved)
+                {
+                    old.Sid = s.Sid; old.Agent = s.Agent;
+                    if (old.Cwd != s.Cwd)
+                    {
+                        old.Cwd = s.Cwd;
+                        _stepCwds.Clear(); _stepCwdsSeen.Clear();
+                        foreach (var x in Steps.Values) if (_stepCwdsSeen.Add(x.Cwd)) _stepCwds.Add(x.Cwd);
+                    }
+                    if (old.Ts != s.Ts) { old.Ts = s.Ts; _stepList = null; }
+                    _bySid = null;   // the lists and totals of both sessions
+                }
                 // Claude Code writes one entry per content block with the same usage;
                 // keep the most complete one (highest output count).
-                if (old.Out >= s.Out) return false;
+                if (old.Out >= s.Out)
+                {
+                    if (moved && track) _newSteps.Add(old);
+                    return moved;
+                }
                 old.Out = s.Out; old.In = s.In; old.Cw5 = s.Cw5; old.Cw1h = s.Cw1h; old.Cr = s.Cr;
                 if (track) _newSteps.Add(old);
                 // The step that is there keeps its session and its time, so only the totals are wrong now.
@@ -877,13 +976,66 @@ namespace CcDash
 
         void AddEvent(Ev e)
         {
-            if (string.IsNullOrEmpty(e.Key) || Events.ContainsKey(e.Key)) return;
+            if (string.IsNullOrEmpty(e.Key)) return;
+            if (Events.TryGetValue(e.Key, out var old))
+            {
+                if (old.Sid == e.Sid || !Owns(e.Sid, e.Agent, old.Sid, old.Agent)) return;
+                // In the file, the last row of an event counts.
+                old.Sid = e.Sid;
+                if (old.Ts != e.Ts) { old.Ts = e.Ts; _evList = null; }
+                _lastPrompts = null;
+                _newEvents.Add(old);
+                return;
+            }
             Events[e.Key] = e;
             _newEvents.Add(e);
             if (_evList == null) return;
             if (_evList.Count > 0 && e.Ts < _evList[_evList.Count - 1].Ts && ++_lateRows > LateRowsMax) { _evList = null; _lastPrompts = null; return; }
             InsertByTime(_evList, e, EvTs);
             if (_lastPrompts != null && e.K == 'p' && (!_lastPrompts.TryGetValue(e.Sid, out var last) || last < e.Ts)) _lastPrompts[e.Sid] = e.Ts;
+        }
+
+        /// <summary>
+        /// The owner of a line that two transcripts hold: a continued chat repeats the last messages of the old transcript
+        /// under its own id. The session whose transcript file was created first owns the step or the event, because the
+        /// line was written there. So the owner does not depend on which file is read first. True when the session of a line
+        /// read now takes the row from the session that has it. The row stays where it is when a time is not known (a
+        /// transcript is gone, or a session has no transcript with its own name), and for lines of subagents.
+        /// </summary>
+        bool Owns(string sid, bool agent, string oldSid, bool oldAgent)
+        {
+            if (agent || oldAgent) return false;
+            long mine = CreatedOf(sid), other = CreatedOf(oldSid);
+            if (mine == 0 || other == 0) return false;
+            return mine < other || (mine == other && string.CompareOrdinal(sid, oldSid) < 0);
+        }
+
+        /// <summary>Creation time of transcripts, for one scan.</summary>
+        readonly Dictionary<string, long> _created = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        long CreatedOf(string sid)
+        {
+            if (sid == null || !Sessions.TryGetValue(sid, out var m) || m.File == null) return 0;
+            if (!string.Equals(Path.GetFileNameWithoutExtension(m.File), sid, StringComparison.OrdinalIgnoreCase)) return 0;
+            if (_created.TryGetValue(m.File, out var t)) return t;
+            try { var fi = new FileInfo(m.File); t = fi.Exists ? fi.CreationTimeUtc.Ticks : 0; }
+            catch (Exception) { t = 0; }
+            return _created[m.File] = t;
+        }
+
+        /// <summary>True for a junction or a symbolic link, and for a path that cannot be checked. No scan reads through one: it can lead out of the projects folder.</summary>
+        internal static bool IsLink(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch (Exception) { return true; }
+        }
+
+        /// <summary>The folder with the subagent transcripts of a main transcript (file\..\sid\subagents), or null when there is none or a link leads to it.</summary>
+        internal static string SubagentDir(string mainFile, string sid)
+        {
+            var own = Path.Combine(Path.GetDirectoryName(mainFile) ?? "", sid);
+            var sub = Path.Combine(own, "subagents");
+            return Directory.Exists(sub) && !IsLink(own) && !IsLink(sub) ? sub : null;
         }
 
         /// <summary>Reads new transcript lines since the last scan. Returns the number of new records.</summary>
@@ -901,6 +1053,7 @@ namespace CcDash
             if (!Directory.Exists(ProjectsDir)) return 0;
             int before = _newSteps.Count + _newEvents.Count, added = 0;
             long tick = Environment.TickCount64;
+            _created.Clear();
             List<string> files;
             if (hotOnly)
             {
@@ -912,9 +1065,11 @@ namespace CcDash
                     try
                     {
                         if (!main.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)) continue;
-                        var sub = Path.Combine(main.Substring(0, main.Length - ".jsonl".Length), "subagents");
-                        if (!Directory.Exists(sub)) continue;
-                        foreach (var f in Directory.EnumerateFiles(sub, "*.jsonl")) if (!_hot.ContainsKey(f)) files.Add(f);
+                        // As the full scan: not through a link, and no file that is one.
+                        var sub = SubagentDir(main, Path.GetFileNameWithoutExtension(main));
+                        if (sub == null) continue;
+                        var top = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                        foreach (var f in Directory.EnumerateFiles(sub, "*.jsonl", top)) if (!_hot.ContainsKey(f)) files.Add(f);
                     }
                     catch (Exception) { /* removed just now: the full scan looks again */ }
                 }
@@ -943,9 +1098,10 @@ namespace CcDash
                     if (fi.Length < off)
                     {
                         // File was rewritten shorter: forget the old offset now, even if no complete line exists yet.
+                        // The save does not wait: after a crash, the old offset would skip lines once the file is longer than it.
                         off = 0;
                         _offsets[path] = 0;
-                        anyRead = true;
+                        anyRead = true; _saveNow = true;
                     }
                     if (fi.Length == off) continue;
                     progress?.Invoke($"[{i}/{files.Count}] {Path.GetFileName(Path.GetDirectoryName(path))}");
@@ -1301,7 +1457,7 @@ namespace CcDash
         public static string PromptText(JsonElement msg)
         {
             if (!msg.TryGetProperty("content", out var c)) return null;
-            if (c.ValueKind == JsonValueKind.String) return IsPrompt(c.GetString()) ? c.GetString() : null;
+            if (c.ValueKind == JsonValueKind.String) { var s = J.Text(c); return IsPrompt(s) ? s : null; }
             if (c.ValueKind != JsonValueKind.Array) return null;
             string found = null;
             foreach (var b in c.EnumerateArray())

@@ -241,6 +241,10 @@ namespace CcDash
             public long WeekAnchor; public double FiveBudgetUsd, WeekBudgetUsd;
             /// <summary>One implied five-hour budget per window (key: the window's reset time), oldest first.</summary>
             public readonly List<(long ResetsAt, double Budget)> FiveSamples = new List<(long, double)>();
+            /// <summary>The excluded sessions the budgets were learned with. Null: not known, so the list of now is taken.</summary>
+            internal HashSet<string> Excluded;
+            /// <summary>The list of the store that was compared last (the store makes a new one when the file changes).</summary>
+            internal HashSet<string> ExcludedSeen;
         }
         /// <summary>Five-hour windows kept for the median. The plan counts use this dashboard cannot see (claude.ai,
         /// the phone, other devices), so one window can imply a budget far too small or large.</summary>
@@ -258,7 +262,41 @@ namespace CcDash
 
         public PlanMemory Memory()
         {
-            if (_mem != null) return _mem;
+            _mem ??= LoadMemory();
+            ForgetExcluded(_mem);
+            return _mem;
+        }
+
+        /// <summary>
+        /// The budgets are our own value divided by the plan's %, and the value leaves out the excluded sessions. So when
+        /// the list of excluded sessions changes, a budget learned over the steps of a session that came or went is on
+        /// another scale. Those are dropped: the five-hour samples of the windows that hold such a step, and the weekly
+        /// budget. The next reading learns them again. A session with no steps changes nothing.
+        /// </summary>
+        void ForgetExcluded(PlanMemory m)
+        {
+            var now = S.ExcludedSids();
+            if (ReferenceEquals(now, m.ExcludedSeen)) return;
+            m.ExcludedSeen = now;
+            var before = m.Excluded;
+            m.Excluded = new HashSet<string>(now, StringComparer.OrdinalIgnoreCase);
+            if (before == null) return;
+            var changed = new HashSet<string>(now.Where(x => !before.Contains(x)).Concat(before.Where(x => !now.Contains(x))), StringComparer.OrdinalIgnoreCase);
+            if (changed.Count == 0) return;
+            var times = S.StepList.Where(s => changed.Contains(s.Sid)).Select(s => s.Ts).ToList();
+            if (times.Count > 0)
+            {
+                // A budget from an older file has no samples: its windows are not known.
+                int had = m.FiveSamples.Count;
+                m.FiveSamples.RemoveAll(x => times.Any(t => t >= x.ResetsAt - FiveHourMs && t < x.ResetsAt));
+                if (m.FiveSamples.Count < had || had == 0) m.FiveBudgetUsd = m.FiveSamples.Count > 0 ? Median(m.FiveSamples.Select(x => x.Budget)) : 0;
+                m.WeekBudgetUsd = 0;
+            }
+            SaveMemory(m);
+        }
+
+        PlanMemory LoadMemory()
+        {
             var m = new PlanMemory();
             try
             {
@@ -270,7 +308,11 @@ namespace CcDash
                     // Budgets are in weighted dollars (Fable x FableWeight). Ones learned with another weight, or before
                     // weights (version 1), are on another scale: drop them; the next reading learns them again.
                     // Before version 3, excluded sessions were counted in them.
-                    if (J.Num(r, "version") < 3 || Math.Abs(PositiveDouble(r, "fableWeight") - C.FableWeight) > 1e-9) return _mem = m;
+                    if (J.Num(r, "version") < 3 || Math.Abs(PositiveDouble(r, "fableWeight") - C.FableWeight) > 1e-9) return m;
+                    // A file from before this list was kept: as an empty list.
+                    m.Excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (J.Arr(r, "excluded", out var ex))
+                        foreach (var x in ex.EnumerateArray()) if (x.ValueKind == JsonValueKind.String) m.Excluded.Add(J.Text(x));
                     m.FiveBudgetUsd = PositiveDouble(r, "fiveBudgetUsd");
                     m.WeekBudgetUsd = PositiveDouble(r, "weekBudgetUsd");
                     if (r.TryGetProperty("fiveSamples", out var fs) && fs.ValueKind == JsonValueKind.Array)
@@ -298,7 +340,7 @@ namespace CcDash
                 }
             }
             catch (Exception) { m = new PlanMemory(); /* damaged: start empty, the next reading fills it again */ }
-            return _mem = m;
+            return m;
         }
 
         /// <summary>The plan rate ranges a memory file was learned with (none in files from before them).</summary>
@@ -450,7 +492,8 @@ namespace CcDash
                     version = 3, fableWeight = C.FableWeight, weekAnchor = m.WeekAnchor,
                     fiveBudgetUsd = Math.Round(m.FiveBudgetUsd, 4), weekBudgetUsd = Math.Round(m.WeekBudgetUsd, 4),
                     fiveSamples = m.FiveSamples.Select(x => new { resetsAt = x.ResetsAt, budgetUsd = Math.Round(x.Budget, 4) }),
-                    planRates = C.PlanRates.Select(x => new { from = x.From, to = x.To, rate = x.Rate })
+                    planRates = C.PlanRates.Select(x => new { from = x.From, to = x.To, rate = x.Rate }),
+                    excluded = (m.Excluded ?? S.ExcludedSids()).OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
                 }));
             }
             catch (Exception) { /* locked (AV/indexer): kept in memory, written on the next change */ }
@@ -1558,7 +1601,8 @@ namespace CcDash
                     part.Items.Add(new FeedItem { Ts = ts, Kind = "compact", Text = "Context compacted" });
                 }
             }
-            catch (JsonException) { }
+            // The second one: a line that System.Text.Json parses and then cannot read costs only that line, not the feed.
+            catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException) { }
         }
 
         static IEnumerable<string> TailLines(string path, int bytes)
@@ -1587,6 +1631,9 @@ namespace CcDash
         /// <summary>What the changes panel shows for a session. The server uses the two parts, so it reads files outside the store lock.</summary>
         public object Diff(string sid, string open = null, string all = null, string version = null) => Changes(FindChanges(sid), open, all, version);
 
+        /// <summary>tick: see Changes.</summary>
+        public object Diff(string sid, string open, string all, string version, long tick) => Changes(FindChanges(sid), open, all, version, tick);
+
         /// <summary>What Changes needs from the store.</summary>
         public sealed class ChangesTarget
         {
@@ -1614,27 +1661,32 @@ namespace CcDash
         /// yet, and the first files count as open. "all" has the ids of the files to show whole. "version" is the version of the
         /// answer that the page shows: when the new one would be the same, the answer only says so.
         /// </summary>
-        public object Changes(ChangesTarget t, string open = null, string all = null, string version = null)
+        public object Changes(ChangesTarget t, string open = null, string all = null, string version = null) =>
+            Changes(t, open, all, version, Environment.TickCount64);
+
+        /// <summary>tick: the time in ms on a clock that only goes forward (Environment.TickCount64). The age of what is kept is
+        /// counted on it, as for the live view and the feed: a system clock that is set back must not keep an old list.</summary>
+        public object Changes(ChangesTarget t, string open, string all, string version, long tick)
         {
             if (!C.DiffEnabled || t.Git) return DiffForCwd(t.Cwd);
             if (t.File == null) return NoChanges(t.Cwd, "No transcript for this session yet");
             try
             {
-                var entry = CacheEntry(t.Sid);
+                var entry = CacheEntry(t.Sid, tick);
                 var list = entry.List;
-                if (list == null || Now() - list.At >= ChangesFreshMs)
+                if (list == null || tick - list.At >= ChangesFreshMs)
                     lock (entry.Reading)
                     {
                         // Another request can have read it in the meantime.
                         list = entry.List;
-                        if (list == null || Now() - list.At >= ChangesFreshMs)
+                        if (list == null || tick - list.At >= ChangesFreshMs)
                         {
                             if (!File.Exists(t.File))
                             {
                                 Forget(entry);
                                 return NoChanges(t.Cwd, "The transcript of this session is gone (Claude Code deletes old ones), so its changes cannot be shown");
                             }
-                            long at = Now();
+                            long at = tick;
                             var files = TranscriptFiles(t);
                             // A transcript that did not grow is not read again.
                             var sig = t.Cwd + "|" + string.Join("|", files.Select(f => { var fi = new FileInfo(f); return f + ":" + fi.Length + ":" + fi.LastWriteTimeUtc.Ticks; }));
@@ -1646,9 +1698,9 @@ namespace CcDash
                 var allIds = FileIds(all, ChangesMaxWhole);
                 var next = AnswerVersion(list, openIds, allIds);
                 // Before the whole files are looked up: a page that only checks for news costs no read.
-                if (version == next) { TrimCache(Now(), entry, allIds); return new { source = "transcript", unchanged = true, version = next }; }
-                var answer = ChangesAnswer(t, entry, list, openIds, allIds, next);
-                TrimCache(Now(), entry, allIds);
+                if (version == next) { TrimCache(tick, entry, allIds); return new { source = "transcript", unchanged = true, version = next }; }
+                var answer = ChangesAnswer(t, entry, list, openIds, allIds, next, tick);
+                TrimCache(tick, entry, allIds);
                 return answer;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -1722,16 +1774,17 @@ namespace CcDash
         long _cacheOrder;
         System.Threading.Timer _cacheTimer;
 
-        void Touch(CacheItem x) { x.Used = Now(); x.Order = ++_cacheOrder; }
+        /// <summary>tick: Environment.TickCount64, as all times of these caches.</summary>
+        void Touch(CacheItem x, long tick) { x.Used = tick; x.Order = ++_cacheOrder; }
 
-        ChangesEntry CacheEntry(string sid)
+        ChangesEntry CacheEntry(string sid, long tick)
         {
             lock (_changesCache)
             {
                 if (!_changesCache.TryGetValue(sid, out var e)) _changesCache[sid] = e = new ChangesEntry();
-                Touch(e);
+                Touch(e, tick);
                 // Runs once, and again while the cache holds something. So the text also goes when no more requests come.
-                _cacheTimer ??= new System.Threading.Timer(_ => TrimCache(Now()));
+                _cacheTimer ??= new System.Threading.Timer(_ => TrimCache(Environment.TickCount64));
                 _cacheTimer.Change(60_000, System.Threading.Timeout.Infinite);
                 return e;
             }
@@ -1750,7 +1803,7 @@ namespace CcDash
         {
             lock (_changesCache)
             {
-                if (current != null && ids != null) foreach (var id in ids) if (current.Whole.TryGetValue(id, out var w)) Touch(w);
+                if (current != null && ids != null) foreach (var id in ids) if (current.Whole.TryGetValue(id, out var w)) Touch(w, now);
                 foreach (var x in _changesCache.Where(x => x.Value != current && now - x.Value.Used >= ChangesIdleMs).ToList()) _changesCache.Remove(x.Key);
                 var sessions = _changesCache.OrderBy(x => x.Value.Order).ToList();
                 int count = sessions.Count;
@@ -1775,7 +1828,7 @@ namespace CcDash
             }
         }
 
-        /// <summary>Drops the text that is too old at the given time, and says what is left. For the tests.</summary>
+        /// <summary>Drops the text that is too old at the given time (as Environment.TickCount64), and says what is left. For the tests.</summary>
         public string TrimChanges(long now) { var (sessions, whole) = TrimCache(now); return sessions + " " + whole; }
 
         int _changesReads;
@@ -1790,8 +1843,9 @@ namespace CcDash
             var list = new List<string> { t.File };
             // The id comes from the transcript. One like "\\host\share" or "..\x" would lead out of the project folder.
             if (!PlainSid.IsMatch(t.Sid)) return list;
-            var sub = Path.Combine(Path.GetDirectoryName(t.File), t.Sid, "subagents");
-            if (Directory.Exists(sub))
+            // Not through a link, as the scans of the store.
+            var sub = Store.SubagentDir(t.File, t.Sid);
+            if (sub != null)
             {
                 var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
                 list.AddRange(Directory.EnumerateFiles(sub, "*.jsonl", opts).OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
@@ -1904,12 +1958,12 @@ namespace CcDash
         }
 
         /// <summary>The answer for one set of open files. They share the lines in the order of the list. A folded file, and one shown whole, takes none of them.</summary>
-        object ChangesAnswer(ChangesTarget t, ChangesEntry entry, ChangesList read, HashSet<string> open, HashSet<string> all, string version)
+        object ChangesAnswer(ChangesTarget t, ChangesEntry entry, ChangesList read, HashSet<string> open, HashSet<string> all, string version, long tick)
         {
             var files = read.Files;
             var list = files.Take(ChangesMaxFiles).ToList();
             open ??= list.Take(ChangesOpenFiles).Select(f => f.Id).ToHashSet();
-            var whole = WholeFiles(t, entry, all == null ? new List<ChangedFile>() : list.Where(f => all.Contains(f.Id)).ToList());
+            var whole = WholeFiles(t, entry, all == null ? new List<ChangedFile>() : list.Where(f => all.Contains(f.Id)).ToList(), tick);
             int left = ChangesMaxLines, wholeChars = ChangesMaxAllWholeChars;
             bool notChecked = false;
             var rows = new List<object>();
@@ -1943,7 +1997,7 @@ namespace CcDash
         /// All lines of these files, by id. The list keeps only the latest lines of a file, so this reads the transcript again,
         /// but only when one of the files changed since the last time.
         /// </summary>
-        Dictionary<string, ShownText> WholeFiles(ChangesTarget t, ChangesEntry entry, List<ChangedFile> files)
+        Dictionary<string, ShownText> WholeFiles(ChangesTarget t, ChangesEntry entry, List<ChangedFile> files, long tick)
         {
             var result = new Dictionary<string, ShownText>();
             List<ChangedFile> Missing()
@@ -1966,7 +2020,7 @@ namespace CcDash
                     // Not when a part could not be checked: that can go well the next time.
                     if (text.NotChecked) { entry.Whole.TryRemove(f.Id, out _); continue; }
                     var w = new WholeText { Stamp = Stamp(f), Text = text };
-                    lock (_changesCache) Touch(w);
+                    lock (_changesCache) Touch(w, tick);
                     entry.Whole[f.Id] = w;
                 }
             }
