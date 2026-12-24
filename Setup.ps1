@@ -96,14 +96,15 @@ $ruleName = 'Coding Buddy Dashboard - block inbound'   # and the port; the rules
 function ConvertTo-Quoted([string]$s) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
 $unblockCommand = "Get-ChildItem -LiteralPath $(ConvertTo-Quoted $root) -Recurse -File | Unblock-File"
 
-$cfg = @{}
+$cfg = @{}; $configProblems = @()
 foreach ($name in 'config.json', 'config.local.json') {
     $p = Join-Path $root $name
     if (Test-Path -LiteralPath $p) {
         try { $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable }
         catch {
             if (-not ($Check -or $Uninstall)) { throw "$p is not valid JSON: $($_.Exception.Message)" }
-            Write-Warning "$p is not valid JSON, so its settings are not used here."
+            if ($Check) { $configProblems += "$p is not valid JSON, so the dashboard does not start. Correct it: $($_.Exception.Message) The lines below do not use its settings." }
+            else { Write-Warning "$p is not valid JSON, so its settings are not used here." }
             continue
         }
         foreach ($k in $c.Keys) { if ($k -notlike '_*') { $cfg[$k] = $c[$k] } }
@@ -301,6 +302,10 @@ function Get-FolderRisk {
 }
 $riskNote = 'That does not undo a change that someone already made to the files: read the command that setup prints before you run it as administrator.'
 
+$noClaudeText = if ($cfg.claudeDir) { 'The path comes from "claudeDir" in the config. Correct it there if Claude Code uses another folder.' }
+elseif ($env:CLAUDE_CONFIG_DIR) { 'The path comes from the environment variable CLAUDE_CONFIG_DIR. Correct it if Claude Code uses another folder.' }
+else { 'Install Claude Code and start one session first.' }
+
 # ---------- check ----------
 
 if ($Check) {
@@ -309,8 +314,10 @@ if ($Check) {
         if ($State -eq 'MISSING') { $script:missing++ }
         Write-Host ('{0,-8} {1}' -f $State, $Text)
     }
-    if (Test-Path -LiteralPath $claudeDir) { Write-State 'OK' "Claude Code folder: $claudeDir" }
-    else { Write-State 'MISSING' "Claude Code folder: $claudeDir. Install Claude Code and start one session first." }
+    foreach ($p in $configProblems) { Write-State 'MISSING' $p }
+    if (-not (Test-Path -LiteralPath $claudeDir)) { Write-State 'MISSING' "Claude Code folder: $claudeDir. $noClaudeText" }
+    elseif (-not (Test-Path -LiteralPath (Join-Path $claudeDir 'projects'))) { Write-State 'OPTION' "Claude Code folder: $claudeDir. It has no sessions yet (no folder `"projects`"). $noClaudeText" }
+    else { Write-State 'OK' "Claude Code folder: $claudeDir" }
     if ($portProblem) { Write-State 'MISSING' $portProblem }
     $blocked = @(Get-BlockedFile)
     if ($blocked.Count) { Write-State 'MISSING' "$($blocked.Count) scripts are blocked (downloaded files). Run: $unblockCommand" }
@@ -334,7 +341,7 @@ if ($Check) {
     }
     if (Test-Answering) { Write-State 'OK' "The dashboard runs: $url" }
     elseif (Test-InstanceRunning $dataDir) { Write-State 'OPTION' "The dashboard runs, but does not answer on $url. It is still starting, or it uses another port or older files: restart it." }
-    elseif (Test-PortInUse) { Write-State 'MISSING' "Another program uses port $activePort. Choose another one: Setup.ps1 -Port $(Get-FreePort ($activePort + 1)), with the parts you want." }
+    elseif (Test-PortInUse) { Write-State 'MISSING' "Another program uses port $activePort. Choose another one: pwsh -File .\Setup.ps1 -Port $(Get-FreePort ($activePort + 1))" }
     else { Write-State 'OPTION' 'The dashboard does not run' }
     foreach ($t in @{ n = $TaskName; s = $startScript; o = 'StartAtLogon' }, @{ n = $planTaskName; s = $planScript; o = 'PlanReading' }) {
         switch (Get-TaskState $t.n $t.s) {
@@ -351,7 +358,7 @@ if ($Check) {
     try {
         switch (Get-StatusLineState (Read-Settings)) {
             'ours' { Write-State 'OK' 'The status line is set' }
-            'other' { Write-State 'OPTION' 'settings.json has another status line, so no plan percentages are recorded from it' }
+            'other' { Write-State 'OPTION' 'settings.json has another status line, so no plan percentages are recorded from it (-PlanReading gets them another way)' }
             'stale' { Write-State 'OPTION' 'The status line points to a folder that is gone (-StatusLine replaces it)' }
             'none' { Write-State 'OPTION' 'The status line is not set (-StatusLine)' }
         }
@@ -522,7 +529,7 @@ if ($Uninstall) {
 
 # ---------- setup ----------
 
-if (-not (Test-Path -LiteralPath $claudeDir)) { throw "No Claude Code folder at $claudeDir. Install Claude Code and start one session first." }
+if (-not (Test-Path -LiteralPath $claudeDir)) { throw "No Claude Code folder at $claudeDir. $noClaudeText" }
 if (@(Get-BlockedFile).Count) { throw "Windows blocks the scripts because they were downloaded. Run: $unblockCommand" }
 if (-not $cfg.claudeDir -and $env:CLAUDE_CONFIG_DIR -and -not ([Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'User') -or [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', 'Machine'))) {
     Write-Warning 'CLAUDE_CONFIG_DIR is set only in this session, so the scheduled tasks do not see it. Set "claudeDir" in config.local.json too.'

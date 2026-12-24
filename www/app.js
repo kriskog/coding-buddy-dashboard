@@ -111,7 +111,7 @@
     if (a === 0) return '$0';
     if (a < 0.001) return sign === '-' ? '>-$0.001' : '<$0.001';
     if (a >= 1e6) return sign + '$' + fmtC(a);
-    if (a >= 1000) return sign + '$' + Math.round(a).toLocaleString('en-US');
+    if (a >= 999.995) return sign + '$' + Math.round(a).toLocaleString('en-US');
     if (a >= 0.1) return sign + '$' + a.toFixed(2);
     return sign + '$' + a.toFixed(3);
   }
@@ -2026,6 +2026,8 @@
     if (!first) return;
     var from = Math.floor(first / 60000) * 60000;
     var to = Math.ceil((last + 1) / 60000) * 60000 + 60000;
+    // A date field cannot tell the two hours apart that the end of summer time repeats: it always means the first one.
+    if (fromLocalInput(toLocalInput(to)) < to) to += HOUR;
     setView('report');
     markPreset('custom');
     $('r-from').value = toLocalInput(from);
@@ -2106,14 +2108,16 @@
   function resolveRange() {
     var scope = $('r-scope').value;
     var now = nowMs();
-    if (preset === '7d') return Promise.resolve({ from: now - 7 * DAY, to: now, split: 0, scope: scope });
-    if (preset === '30d') return Promise.resolve({ from: now - 30 * DAY, to: now, split: 0, scope: scope });
-    if (preset === 'wow') return weekStart().then(function (ws) { return { from: ws - 7 * DAY, to: nowMs(), split: ws, scope: scope }; });
-    return Promise.resolve({ from: fromLocalInput($('r-from').value), to: fromLocalInput($('r-to').value), split: fromLocalInput($('r-split').value), scope: scope });
+    var p = preset;
+    if (p === '7d') return Promise.resolve({ preset: p, from: now - 7 * DAY, to: now, split: 0, scope: scope });
+    if (p === '30d') return Promise.resolve({ preset: p, from: now - 30 * DAY, to: now, split: 0, scope: scope });
+    if (p === 'wow') return weekStart().then(function (ws) { return { preset: p, from: ws - 7 * DAY, to: nowMs(), split: ws, scope: scope }; });
+    return Promise.resolve({ preset: p, from: fromLocalInput($('r-from').value), to: fromLocalInput($('r-to').value), split: fromLocalInput($('r-split').value), scope: scope });
   }
 
+  /** Not when the choice changed while the weekly window was on its way: its dates are no longer wanted then. */
   function fillInputs(f) {
-    if (preset === 'custom') return f;
+    if (preset === 'custom' || preset !== f.preset) return f;
     $('r-from').value = toLocalInput(f.from);
     $('r-to').value = toLocalInput(f.to);
     $('r-split').value = toLocalInput(f.split);
@@ -2492,9 +2496,11 @@
     });
     if (hasSplit) {
       var idx = -1;
-      for (var k = 0; k < days.length; k++) if (d.split >= days[k].start && d.split < days[k].start + DAY) { idx = k; break; }
+      // The day of the split by its date: a day with a change of the clock has 23 or 25 hours.
+      var splitDay = dayKey(d.split), next = new Date(d.split); next.setHours(24, 0, 0, 0);
+      for (var k = 0; k < days.length; k++) if (days[k].key === splitDay) { idx = k; break; }
       if (idx >= 0) {
-        var fr = (d.split - days[idx].start) / DAY;
+        var fr = (d.split - days[idx].start) / (next.getTime() - days[idx].start);
         var sx = ml + (idx + fr) * bw;
         svg.appendChild(s('line', { x1: sx, x2: sx, y1: mt - 10, y2: mt + ph, class: 'split-line', style: 'stroke: var(--fg2)', 'stroke-dasharray': '4 4', 'stroke-width': 1 }));
         svg.appendChild(s('text', { x: sx - 6, y: mt - 12, 'text-anchor': 'end' }, 'Before'));

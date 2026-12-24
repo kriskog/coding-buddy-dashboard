@@ -24,11 +24,15 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 
 $cfgPath = Join-Path $root 'config.json'
-$cfg = if (Test-Path -LiteralPath $cfgPath) { Get-Content -Raw -LiteralPath $cfgPath | ConvertFrom-Json -AsHashtable } else { @{} }
+function Read-Config([string]$Path) {
+    try { Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json -AsHashtable }
+    catch { throw "$Path is not valid JSON, so the dashboard does not start. Correct it: $($_.Exception.Message)" }
+}
+$cfg = if (Test-Path -LiteralPath $cfgPath) { Read-Config $cfgPath } else { @{} }
 # Personal overrides (budgets, reset anchor) live in config.local.json, which git ignores.
 $localPath = Join-Path $root 'config.local.json'
 if (Test-Path -LiteralPath $localPath) {
-    $local = Get-Content -Raw -LiteralPath $localPath | ConvertFrom-Json -AsHashtable
+    $local = Read-Config $localPath
     foreach ($k in $local.Keys) { if ($k -notlike '_*') { $cfg[$k] = $local[$k] } }
 }
 . (Join-Path $root 'tools\lib\Config.ps1')
@@ -76,7 +80,7 @@ New-Item -ItemType Directory -Force -Path $cfg.dataDir | Out-Null
 . (Join-Path $root 'tools\lib\Instance.ps1')
 $mutex = [Threading.Mutex]::new($false, (Get-InstanceMutexName $cfg.dataDir))
 if (-not $mutex.WaitOne(0)) {
-    throw "Another dashboard already uses $($cfg.dataDir). Stop it first, or set another dataDir in config.local.json."
+    throw "Another dashboard already uses $($cfg.dataDir). Stop it first: press Ctrl+C in its window, or run tools\Register-StartupTask.ps1 -Stop when the logon task started it. Or set another dataDir in config.local.json."
 }
 
 # The store and the access token are private: only this user, SYSTEM and Administrators, whatever rules or owner the
@@ -109,6 +113,9 @@ $store = [CcDash.Store]::new($config, $pricing)
 $store.Load()
 
 Write-Host "Reading transcripts from $($config.ClaudeDir)\projects ..."
+if (-not (Test-Path -LiteralPath (Join-Path $config.ClaudeDir 'projects'))) {
+    Write-Warning "That folder does not exist, so there is nothing to show yet. Start a Claude Code session, or correct `"claudeDir`" in config.local.json if Claude Code uses another folder."
+}
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $added = $store.Scan()
 Write-Host ("Store ready: {0:N0} steps, {1:N0} events, {2:N0} sessions ({3:N0} new records in {4:N1} s)" -f `
@@ -118,7 +125,7 @@ $analytics = [CcDash.Analytics]::new($store)
 $server = [CcDash.Server]::new($store, $analytics)
 try { $server.Start() }   # bind the port before the browser asks for it
 catch {
-    if (-not $cfg.https) { throw }
+    if (-not $cfg.https) { throw "The dashboard cannot listen on $($server.BaseUrl) ($($_.Exception.InnerException.Message ?? $_.Exception.Message)) When another program uses the port, choose another one: pwsh -File .\Setup.ps1 -Port <number>" }
     throw "Windows did not let the dashboard listen on $($server.BaseUrl) ($($_.Exception.Message)). To repair it, run: $repair"
 }
 $portPath = Join-Path $cfg.dataDir 'port'

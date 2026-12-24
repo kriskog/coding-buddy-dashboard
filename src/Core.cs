@@ -280,6 +280,8 @@ namespace CcDash
         public double[] VP;
         public long VPOut = -1;
         public bool KnownModel = true;
+        /// <summary>For a line read now from a subagent transcript: the name of the session folder that the file is in. Not stored.</summary>
+        internal string Folder;
         public long Cw => Cw5 + Cw1h;
         public long Raw => In + Cw5 + Cw1h + Cr + Out;
         public long Context => In + Cw5 + Cw1h + Cr;
@@ -312,6 +314,88 @@ namespace CcDash
         public char K;
         public int Add, Del;
         public bool Agent;
+        /// <summary>As Step.Folder.</summary>
+        internal string Folder;
+    }
+
+    /// <summary>
+    /// The Edit and Write calls in the transcript of a subagent. Claude Code writes no data about the change into the result
+    /// line there, so the change is read from the input of the call. A result that says it worked finishes the call.
+    /// </summary>
+    internal sealed class EditCalls
+    {
+        readonly Dictionary<string, FileEdit> _open = new Dictionary<string, FileEdit>();
+        readonly bool _text;
+        /// <summary>The calls of the lines before are here, or were looked up. Once for each transcript: many results without a call must not read the file each time.</summary>
+        public bool Complete;
+        public int Count => _open.Count;
+
+        /// <summary>text: keep the lines of the changes too, for the changes panel. The ingest needs only the counts.</summary>
+        public EditCalls(bool text) { _text = text; }
+
+        /// <summary>block: a tool_use block.</summary>
+        public void Remember(JsonElement block)
+        {
+            var tool = J.Str(block, "name"); var id = J.Str(block, "id");
+            if (id == null || !(tool == "Edit" || tool == "Write") || !J.Obj(block, "input", out var input)) return;
+            var e = FileEdit.FromCall(tool, input);
+            if (e == null) return;
+            if (!_text) e.Hunks.Clear();
+            _open[id] = e;
+        }
+
+        /// <summary>
+        /// The change that a result line finishes, or null. path: the transcript. The call is looked up there when the
+        /// dashboard was started between the call and its result.
+        /// </summary>
+        public FileEdit Finish(JsonElement line, JsonElement message, string path = null)
+        {
+            if (!J.Arr(message, "content", out var content)) return null;
+            foreach (var b in content.EnumerateArray())
+            {
+                if (J.Str(b, "type") != "tool_result") continue;
+                var id = J.Str(b, "tool_use_id"); var text = ResultText(b);
+                if (id == null) continue;
+                bool created = text != null && text.StartsWith("File created successfully", StringComparison.Ordinal);
+                bool worked = created || (text != null && text.StartsWith("The file ", StringComparison.Ordinal) && text.Contains(" has been updated"));
+                if (!_open.Remove(id, out var e))
+                {
+                    if (!worked || Complete || path == null) continue;
+                    LookBack(path);
+                    if (!_open.Remove(id, out e)) continue;
+                }
+                // A result with data was read before this, with no change in it.
+                if (!worked || FileEdit.Failed(line) || J.Obj(line, "toolUseResult", out _)) return null;
+                if (created) e.Kind = "new";
+                e.Ts = J.ParseTs(J.Str(line, "timestamp"));
+                return e;
+            }
+            return null;
+        }
+
+        static string ResultText(JsonElement block)
+        {
+            if (!block.TryGetProperty("content", out var c)) return null;
+            if (c.ValueKind == JsonValueKind.String) return J.Text(c);
+            if (c.ValueKind == JsonValueKind.Array) foreach (var x in c.EnumerateArray()) if (J.Str(x, "type") == "text") return J.Str(x, "text");
+            return null;
+        }
+
+        void LookBack(string path)
+        {
+            Complete = true;
+            foreach (var l in Store.ReadLinesShared(path))
+            {
+                if (!l.Contains("\"tool_use\"") || !l.Contains("\"file_path\"")) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(l);
+                    if (!J.Obj(doc.RootElement, "message", out var m) || !J.Arr(m, "content", out var content)) continue;
+                    foreach (var b in content.EnumerateArray()) if (J.Str(b, "type") == "tool_use") Remember(b);
+                }
+                catch (Exception) { /* torn or bad line, as in the ingest */ }
+            }
+        }
     }
 
     /// <summary>
@@ -364,8 +448,27 @@ namespace CcDash
             return e.Add + e.Del > 0 ? e : null;
         }
 
+        /// <summary>
+        /// The change of a call whose result line has no data, from the input of the call. Null as Read. The old text of a file
+        /// that Write replaced is not in the transcript, so all its lines count as new ones. With replace_all, the call does not
+        /// say how many places changed: one counts.
+        /// </summary>
+        internal static FileEdit FromCall(string tool, JsonElement input)
+        {
+            var file = J.Str(input, "file_path");
+            if (string.IsNullOrEmpty(file)) return null;
+            var e = new FileEdit { File = file };
+            if (tool == "Write")
+            {
+                e.Kind = "replaced";
+                e.Compare(null, J.Str(input, "content"));
+            }
+            else e.Compare(J.Str(input, "old_string"), J.Str(input, "new_string"), true);
+            return e.Add + e.Del > 0 ? e : null;
+        }
+
         /// <summary>True when the transcript marks the call as failed.</summary>
-        static bool Failed(JsonElement r)
+        internal static bool Failed(JsonElement r)
         {
             if (!J.Obj(r, "message", out var msg) || !J.Arr(msg, "content", out var content)) return false;
             foreach (var b in content.EnumerateArray()) if (J.Str(b, "type") == "tool_result" && J.Bool(b, "is_error")) return true;
@@ -385,8 +488,11 @@ namespace CcDash
             if (hunk.Count > 0) Hunks.Add(hunk);
         }
 
-        /// <summary>One hunk from an old and a new text: lines that are the same at the start and the end are not a change.</summary>
-        void Compare(string oldText, string newText)
+        /// <summary>
+        /// One hunk from an old and a new text: lines that are the same at the start and the end are not a change. With inside,
+        /// the same goes for lines between two changes, as in the patch that Claude Code writes for a main session.
+        /// </summary>
+        void Compare(string oldText, string newText, bool inside = false)
         {
             var a = Lines(oldText); var b = Lines(newText);
             int max = Math.Min(a.Length, b.Length), pre = 0, post = 0;
@@ -394,9 +500,34 @@ namespace CcDash
             while (post < max - pre && a[a.Length - 1 - post] == b[b.Length - 1 - post]) post++;
             if (pre == a.Length && pre == b.Length) return;
             AddHunk(a.Take(pre).Skip(Math.Max(0, pre - SameLines)).Select(l => " " + l)
-                .Concat(a.Skip(pre).Take(a.Length - pre - post).Select(l => "-" + l))
-                .Concat(b.Skip(pre).Take(b.Length - pre - post).Select(l => "+" + l))
+                .Concat(Middle(a.AsSpan(pre, a.Length - pre - post).ToArray(), b.AsSpan(pre, b.Length - pre - post).ToArray(), inside))
                 .Concat(a.Skip(a.Length - post).Take(SameLines).Select(l => " " + l)));
+        }
+
+        /// <summary>Largest table for the search of same lines (old lines times new lines). A larger change counts as one block.</summary>
+        const long MaxTable = 1_000_000;
+
+        static List<string> Middle(string[] a, string[] b, bool inside)
+        {
+            var o = new List<string>(a.Length + b.Length);
+            int i = 0, j = 0;
+            if (inside && a.Length > 0 && b.Length > 0 && (long)a.Length * b.Length <= MaxTable)
+            {
+                // same[i, j]: the most lines that a from i and b from j have in common, in order.
+                var same = new int[a.Length + 1, b.Length + 1];
+                for (int x = a.Length - 1; x >= 0; x--)
+                    for (int y = b.Length - 1; y >= 0; y--)
+                        same[x, y] = a[x] == b[y] ? same[x + 1, y + 1] + 1 : Math.Max(same[x + 1, y], same[x, y + 1]);
+                while (i < a.Length && j < b.Length)
+                {
+                    if (a[i] == b[j]) { o.Add(" " + a[i]); i++; j++; }
+                    else if (same[i + 1, j] >= same[i, j + 1]) o.Add("-" + a[i++]);
+                    else o.Add("+" + b[j++]);
+                }
+            }
+            while (i < a.Length) o.Add("-" + a[i++]);
+            while (j < b.Length) o.Add("+" + b[j++]);
+            return o;
         }
 
         /// <summary>Counts as J.CountLines does: a line break at the end does not start another line.</summary>
@@ -908,8 +1039,9 @@ namespace CcDash
         }
 
         /// <summary>Bump when the ingest counts something new in lines it has already read. Steps and events are keyed, so a second
-        /// read only adds what is missing. Version 2: notebook edits, and edits without a patch.</summary>
-        public const int StateVersion = 2;
+        /// read only adds what is missing. Version 2: notebook edits, and edits without a patch. Version 3: edits of subagents, prompts
+        /// typed while Claude worked, and the session of copied subagent transcripts.</summary>
+        public const int StateVersion = 3;
 
         /// <summary>Appends rows; if a crash left a torn last row (no newline), starts on a fresh line.</summary>
         static void AppendRows(string path, string rows)
@@ -949,7 +1081,7 @@ namespace CcDash
             if (Steps.TryGetValue(s.Key, out var old))
             {
                 // A line that two transcripts hold (see Owns). In the file, the last row of a step names its session.
-                bool moved = old.Sid != s.Sid && (track ? Owns(s.Sid, s.Agent, old.Sid, old.Agent) : s.Out >= old.Out);
+                bool moved = old.Sid != s.Sid && (track ? Owns(s.Sid, s.Agent, s.Folder, old.Sid, old.Agent) : s.Out >= old.Out);
                 if (moved)
                 {
                     old.Sid = s.Sid; old.Agent = s.Agent;
@@ -997,7 +1129,8 @@ namespace CcDash
             if (string.IsNullOrEmpty(e.Key)) return;
             if (Events.TryGetValue(e.Key, out var old))
             {
-                if (old.Sid == e.Sid || !Owns(e.Sid, e.Agent, old.Sid, old.Agent)) return;
+                bool moved = old.Sid != e.Sid && Owns(e.Sid, e.Agent, e.Folder, old.Sid, old.Agent);
+                if (!moved) return;
                 // In the file, the last row of an event counts.
                 old.Sid = e.Sid;
                 if (old.Ts != e.Ts) { old.Ts = e.Ts; _evList = null; }
@@ -1018,14 +1151,43 @@ namespace CcDash
         /// under its own id. The session whose transcript file was created first owns the step or the event, because the
         /// line was written there. So the owner does not depend on which file is read first. True when the session of a line
         /// read now takes the row from the session that has it. The row stays where it is when a time is not known (a
-        /// transcript is gone, or a session has no transcript with its own name), and for lines of subagents.
+        /// transcript is gone, or a session has no transcript with its own name). folder: the session folder of a subagent
+        /// transcript, else null. Version 1.4.0 and older gave its lines to that folder, also when they name another session.
         /// </summary>
-        bool Owns(string sid, bool agent, string oldSid, bool oldAgent)
+        bool Owns(string sid, bool agent, string folder, string oldSid, bool oldAgent)
         {
-            if (agent || oldAgent) return false;
+            if (agent != oldAgent) return false;
+            if (folder != null && string.Equals(oldSid, folder, StringComparison.OrdinalIgnoreCase)) return true;
             long mine = CreatedOf(sid), other = CreatedOf(oldSid);
             if (mine == 0 || other == 0) return false;
             return mine < other || (mine == other && string.CompareOrdinal(sid, oldSid) < 0);
+        }
+
+        /// <summary>The main transcripts of the last full scan, by session id: the owner of a line must not depend on which file is read first.</summary>
+        readonly Dictionary<string, string> _transcripts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// The main transcript with the session's own name, also when it is not read yet. Null when there is none. A fork gets
+        /// copies of the subagent transcripts of its source, and their lines still name the source: that session made them. A
+        /// line that names no session with a transcript belongs to the session whose folder the file is in.
+        /// </summary>
+        string TranscriptOf(string sid)
+        {
+            if (string.IsNullOrEmpty(sid)) return null;
+            if (Sessions.TryGetValue(sid, out var m) && m.File != null && string.Equals(Path.GetFileNameWithoutExtension(m.File), sid, StringComparison.OrdinalIgnoreCase)) return m.File;
+            return _transcripts.TryGetValue(sid, out var f) ? f : null;
+        }
+
+        static readonly string SubagentsPart = Path.DirectorySeparatorChar + "subagents" + Path.DirectorySeparatorChar;
+        static bool IsSubagentFile(string path) => path.Contains(SubagentsPart, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Open edit calls of each subagent transcript, until their result is read: only the paths and the counts, no text.</summary>
+        readonly Dictionary<string, EditCalls> _editCalls = new Dictionary<string, EditCalls>(StringComparer.OrdinalIgnoreCase);
+
+        EditCalls CallsOf(string path)
+        {
+            if (!_editCalls.TryGetValue(path, out var c)) _editCalls[path] = c = new EditCalls(false);
+            return c;
         }
 
         /// <summary>Creation time of transcripts, for one scan.</summary>
@@ -1033,12 +1195,12 @@ namespace CcDash
 
         long CreatedOf(string sid)
         {
-            if (sid == null || !Sessions.TryGetValue(sid, out var m) || m.File == null) return 0;
-            if (!string.Equals(Path.GetFileNameWithoutExtension(m.File), sid, StringComparison.OrdinalIgnoreCase)) return 0;
-            if (_created.TryGetValue(m.File, out var t)) return t;
-            try { var fi = new FileInfo(m.File); t = fi.Exists ? fi.CreationTimeUtc.Ticks : 0; }
+            var file = TranscriptOf(sid);
+            if (file == null) return 0;
+            if (_created.TryGetValue(file, out var t)) return t;
+            try { var fi = new FileInfo(file); t = fi.Exists ? fi.CreationTimeUtc.Ticks : 0; }
             catch (Exception) { t = 0; }
-            return _created[m.File] = t;
+            return _created[file] = t;
         }
 
         /// <summary>True for a junction or a symbolic link, and for a path that cannot be checked. No scan reads through one: it can lead out of the projects folder.</summary>
@@ -1056,6 +1218,16 @@ namespace CcDash
             return Directory.Exists(sub) && !IsLink(own) && !IsLink(sub) ? sub : null;
         }
 
+        /// <summary>The subagent folders of a session: its own, then those that Claude Code moved aside (sid.superseded-id). sid: a plain name, no path.</summary>
+        internal static IEnumerable<string> SubagentDirs(string mainFile, string sid)
+        {
+            var own = SubagentDir(mainFile, sid);
+            if (own != null) yield return own;
+            foreach (var d in Directory.EnumerateDirectories(Path.GetDirectoryName(mainFile) ?? "", sid + Aside + "*").OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+                if (SubagentDir(mainFile, Path.GetFileName(d)) is string sub) yield return sub;
+        }
+        const string Aside = ".superseded-";
+
         /// <summary>Reads new transcript lines since the last scan. Returns the number of new records.</summary>
         public int Scan(Action<string> progress = null) => Scan(progress, false);
 
@@ -1072,10 +1244,10 @@ namespace CcDash
             int before = _newSteps.Count + _newEvents.Count, added = 0;
             long tick = Environment.TickCount64;
             _created.Clear();
+            foreach (var old in _hot.Where(kv => tick - kv.Value > HotMinutes * 60_000L).Select(kv => kv.Key).ToList()) _hot.Remove(old);
             List<string> files;
             if (hotOnly)
             {
-                foreach (var old in _hot.Where(kv => tick - kv.Value > HotMinutes * 60_000L).Select(kv => kv.Key).ToList()) _hot.Remove(old);
                 files = _hot.Keys.ToList();
                 // A session that works starts subagents, and each one writes a transcript of its own, next to the main one.
                 foreach (var main in _hot.Keys.ToList())
@@ -1101,9 +1273,16 @@ namespace CcDash
                 }
                 catch (Exception) { return 0; } // folder removed mid-enumeration (cleanup); try again next scan
             }
+            if (!hotOnly)
+            {
+                _transcripts.Clear();
+                foreach (var f in files) if (!IsSubagentFile(f)) _transcripts[Path.GetFileNameWithoutExtension(f)] = f;
+            }
             int i = 0;
             bool anyRead = false;
             var hiddenDir = HiddenProjectDir;
+            // Calls whose result never came. Their transcripts no longer grow.
+            if (!hotOnly) foreach (var old in _editCalls.Keys.Where(k => !_hot.ContainsKey(k)).ToList()) _editCalls.Remove(old);
             foreach (var path in files)
             {
                 i++;
@@ -1459,10 +1638,13 @@ namespace CcDash
             }
 
             // <proj>\<sid>\subagents\agent-*.jsonl, also deeper (subagents\workflows\wf_*\agent-*.jsonl).
-            var marker = Path.DirectorySeparatorChar + "subagents" + Path.DirectorySeparatorChar;
-            int mi = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            int mi = path.IndexOf(SubagentsPart, StringComparison.OrdinalIgnoreCase);
             bool subagentFile = mi >= 0;
-            string parentSid = subagentFile ? Path.GetFileName(path.Substring(0, mi)) : null;
+            string folder = subagentFile ? Path.GetFileName(path.Substring(0, mi)) : null, parentSid = folder;
+            // <sid>.superseded-<id>: Claude Code moved these aside.
+            int aside = subagentFile ? parentSid.IndexOf(Aside, StringComparison.OrdinalIgnoreCase) : -1;
+            if (aside > 0) parentSid = parentSid.Substring(0, aside);
+            if (subagentFile && offset == 0) CallsOf(path).Complete = true;
 
             int start = 0;
             for (int p = 0; p <= lastNl; p++)
@@ -1472,7 +1654,7 @@ namespace CcDash
                 if (len > 2)
                 {
                     var line = Encoding.UTF8.GetString(buf, start, len);
-                    try { ParseLine(line, path, subagentFile, parentSid); } catch (Exception) { /* malformed line */ }
+                    try { ParseLine(line, path, folder, parentSid); } catch (Exception) { /* malformed line */ }
                 }
                 start = p + 1;
             }
@@ -1484,10 +1666,22 @@ namespace CcDash
             "<system-reminder>", "<command-", "<local-command", "Caveat:", "[Request interrupted", "<bash-", "<task-notification", "<side-sessions"
         };
 
-        /// <summary>Returns the first text of a user message that looks typed by a person, or null.</summary>
-        public static string PromptText(JsonElement msg)
+        /// <summary>
+        /// The text of a prompt that a person typed while Claude worked, or null. Claude Code writes no user line for it, but an
+        /// attachment. The same kind of attachment carries messages of programs and other sessions, which are not prompts.
+        /// </summary>
+        public static string QueuedPrompt(JsonElement r)
         {
-            if (!msg.TryGetProperty("content", out var c)) return null;
+            if (J.Str(r, "type") != "attachment" || !J.Obj(r, "attachment", out var a) || J.Str(a, "type") != "queued_command") return null;
+            if (J.Str(a, "commandMode") != "prompt" || J.Bool(a, "isMeta") || J.Bool(r, "isMeta") || !J.Obj(a, "origin", out var origin) || J.Str(origin, "kind") != "human") return null;
+            return a.TryGetProperty("prompt", out var p) ? TypedText(p) : null;
+        }
+
+        /// <summary>Returns the first text of a user message that looks typed by a person, or null.</summary>
+        public static string PromptText(JsonElement msg) => msg.TryGetProperty("content", out var c) ? TypedText(c) : null;
+
+        static string TypedText(JsonElement c)
+        {
             if (c.ValueKind == JsonValueKind.String) { var s = J.Text(c); return IsPrompt(s) ? s : null; }
             if (c.ValueKind != JsonValueKind.Array) return null;
             string found = null;
@@ -1514,16 +1708,20 @@ namespace CcDash
 
         // Cheap pre-filter so huge request blobs and attachments are never parsed.
         static bool Interesting(string line) =>
-            line.Contains("\"usage\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary") || line.Contains("\"custom-title\"");
+            line.Contains("\"usage\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary") || line.Contains("\"custom-title\"")
+            || line.Contains("\"queued_command\"");
 
-        void ParseLine(string line, string path, bool subagentFile, string parentSid)
+        void ParseLine(string line, string path, string folder, string parentSid)
         {
+            bool subagentFile = folder != null;
             if (!Interesting(line)) return;
             using var doc = JsonDocument.Parse(line);
             var r = doc.RootElement;
             if (r.ValueKind != JsonValueKind.Object) return;
             var type = J.Str(r, "type");
-            var sid = subagentFile ? parentSid : J.Str(r, "sessionId");
+            var sid = J.Str(r, "sessionId");
+            // The spelling of the file name: an id in other letter case is not another session.
+            if (subagentFile) sid = TranscriptOf(sid) is string own ? Path.GetFileNameWithoutExtension(own) : parentSid;
             if (string.IsNullOrEmpty(sid)) return;
             long ts = J.ParseTs(J.Str(r, "timestamp"));
             bool agent = subagentFile || J.Bool(r, "isSidechain");
@@ -1557,7 +1755,7 @@ namespace CcDash
                     var key = mid != null ? mid + ":" + (rid ?? "") : uuid;
                     var s = new Step
                     {
-                        Ts = ts, Sid = sid, Cwd = J.Str(r, "cwd") ?? "", Model = model, Key = key, Agent = agent,
+                        Ts = ts, Sid = sid, Cwd = J.Str(r, "cwd") ?? "", Model = model, Key = key, Agent = agent, Folder = folder,
                         Fast = J.Str(u, "speed") == "fast",
                         In = J.Num(u, "input_tokens"), Cw5 = cw5, Cw1h = cw1h, Cr = J.Num(u, "cache_read_input_tokens"), Out = J.Num(u, "output_tokens")
                     };
@@ -1568,7 +1766,8 @@ namespace CcDash
                     foreach (var b in content.EnumerateArray())
                     {
                         if (J.Str(b, "type") != "tool_use") continue;
-                        AddEvent(new Ev { Ts = ts, Sid = sid, K = 't', Key = J.Str(b, "id"), File = ShortTool(J.Str(b, "name")), Agent = agent });
+                        AddEvent(new Ev { Ts = ts, Sid = sid, K = 't', Key = J.Str(b, "id"), File = ShortTool(J.Str(b, "name")), Agent = agent, Folder = folder });
+                        if (subagentFile) CallsOf(path).Remember(b);
                     }
                 }
                 return;
@@ -1580,13 +1779,19 @@ namespace CcDash
                 if (!agent && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary") && uuid != null && PromptText(umsg) != null)
                     AddEvent(new Ev { Ts = ts, Sid = sid, K = 'p', Key = uuid, Agent = agent });
 
-                var ed = uuid != null ? FileEdit.Read(r) : null;
-                if (ed != null) AddEvent(new Ev { Ts = ts, Sid = sid, K = 'e', Key = uuid + ":e", Add = ed.Add, Del = ed.Del, File = ed.File, Agent = agent });
+                var ed = uuid == null ? null : FileEdit.Read(r) ?? (subagentFile ? CallsOf(path).Finish(r, umsg, path) : null);
+                if (ed != null) AddEvent(new Ev { Ts = ts, Sid = sid, K = 'e', Key = uuid + ":e", Add = ed.Add, Del = ed.Del, File = ed.File, Agent = agent, Folder = folder });
+                return;
+            }
+
+            if (type == "attachment")
+            {
+                if (!agent && uuid != null && QueuedPrompt(r) != null) AddEvent(new Ev { Ts = ts, Sid = sid, K = 'p', Key = uuid, Agent = agent });
                 return;
             }
 
             if (type == "system" && J.Str(r, "subtype") == "compact_boundary" && uuid != null)
-                AddEvent(new Ev { Ts = ts, Sid = sid, K = 'c', Key = uuid, Agent = agent });
+                AddEvent(new Ev { Ts = ts, Sid = sid, K = 'c', Key = uuid, Agent = agent, Folder = folder });
         }
 
         public static string ShortTool(string name)
@@ -1626,7 +1831,7 @@ namespace CcDash
                 var br = J.Str(r, "gitBranch");
                 if (latest && !string.IsNullOrEmpty(br) && m.Branch != br) { m.Branch = br; _sessionsDirty = true; }
                 var ep = J.Str(r, "entrypoint");
-                if (!string.IsNullOrEmpty(ep) && m.Entry != ep) { m.Entry = ep; _sessionsDirty = true; }
+                if ((latest || string.IsNullOrEmpty(m.Entry)) && !string.IsNullOrEmpty(ep) && m.Entry != ep) { m.Entry = ep; _sessionsDirty = true; }
             }
             else if (string.IsNullOrEmpty(m.Cwd))
             {

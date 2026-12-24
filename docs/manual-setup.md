@@ -119,7 +119,7 @@ pwsh -File .\Start-Dashboard.ps1
 | `-NoBrowser` | Do not open the browser |
 | `-Rebuild` | Delete the derived store and ingest all transcripts again. **The counts of transcripts that Claude Code has already deleted are lost for good**: copy `data\` first if you want to keep them |
 
-Only one instance can run per data directory. Stop the scheduled one first (`pwsh -File .\tools\Register-StartupTask.ps1 -Stop`) before you start the dashboard by hand.
+Only one instance can run per data directory. Stop the scheduled one first (`pwsh -File .\tools\Register-StartupTask.ps1 -Stop`) before you start the dashboard by hand. `-Stop` does not find one that you started by hand: press Ctrl+C in its window.
 
 ## Manage the scheduled task
 
@@ -129,6 +129,7 @@ Only one instance can run per data directory. Stop the scheduled one first (`pws
 | Stop | `pwsh -File .\tools\Register-StartupTask.ps1 -Stop` |
 | Start again | `Start-ScheduledTask "Coding Buddy Dashboard ($env:USERNAME)"` |
 | Show status | `Get-ScheduledTask "Coding Buddy Dashboard ($env:USERNAME)" \| Get-ScheduledTaskInfo` |
+| Pause for some days | `-Stop` lasts until the next logon. For longer, remove the task as below, and the plan reading task with `pwsh -File .\tools\Register-PlanReadingTask.ps1 -Unregister`. To go on, run `pwsh -File .\Setup.ps1 -StartAtLogon -PlanReading` (leave out `-PlanReading` if you did not use it). Your counts stay |
 | Remove | `pwsh -File .\tools\Register-StartupTask.ps1 -Unregister` |
 
 `-Restart` needs the logon task: without it, nothing is stopped. The register scripts do not change a task that runs the dashboard of another folder.
@@ -144,7 +145,7 @@ git -C "$HOME\coding-buddy-dashboard" pull
 pwsh -File "$HOME\coding-buddy-dashboard\tools\Register-StartupTask.ps1" -Restart
 ```
 
-The derived store in `data\` stays. The first start after an update from version 1.0.1 or older reads all transcripts once more, to add notebook edits and some file edits that the old version did not count. Sessions whose transcript is gone keep the counts they had. If you start the dashboard by hand, press Ctrl+C in its window and start it again, instead of the second command above. With HTTPS on, after an update from version 1.1.0 the second command starts nothing and says that not all of the addresses are reserved: run `pwsh -File .\Setup.ps1 -Https` once (see [HTTPS](privacy-and-security.md#https)). For an update from a zip, see [`SETUP.md`](../SETUP.md#update).
+The derived store in `data\` stays. The first start after an update from version 1.4.0 or older reads all transcripts once more, to add what the old version did not count: edits made by subagents, and prompts that you typed while Claude worked. So the totals of old sessions can go up. Sessions whose transcript is gone keep the counts they had. If you start the dashboard by hand, press Ctrl+C in its window and start it again, instead of the second command above. With HTTPS on, after an update from version 1.1.0 the second command starts nothing and says that not all of the addresses are reserved: run `pwsh -File .\Setup.ps1 -Https` once (see [HTTPS](privacy-and-security.md#https)). For an update from a zip, see [`SETUP.md`](../SETUP.md#update).
 
 ## Uninstall
 
@@ -160,7 +161,7 @@ Skip the steps for parts you did not set up.
 
 2. Remove the pace check lines from `~/.claude/CLAUDE.md`, and any `settings.json.bak-…` files in `~/.claude` that `Setup.ps1` made before version 1.1.0 (they hold everything that `settings.json` held, also keys in `env`; `Setup.ps1 -Check` lists them).
 3. Remove the firewall rule (see [Close the port to the network](privacy-and-security.md#close-the-port-to-the-network)).
-4. In the browser, clear the site data for `localhost:8787` (access token, pins, incognito names, panel sizes).
+4. In the browser, clear the site data for `localhost:8787`, or the port you use (access token, pins, incognito names, panel sizes).
 5. Delete the dashboard folder. It holds the store (`data\`), so this also deletes the counts. If you set another `dataDir`, delete that folder too.
 6. Older versions of the plan reading task started a session for each reading. They left small transcripts in `~/.claude/projects`, in the folder whose name ends in `--plan-reading`. If you have that folder, you can delete it.
 

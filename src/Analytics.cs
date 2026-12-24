@@ -1823,6 +1823,8 @@ namespace CcDash
                     if (block.Success) return Block(m.Index, block.Index + block.Length);
                 }
                 int j = s[i] == '\\' && AtEol(i + 1) ? i + 1 : i;
+                // A backtick at the end of a line that no other one closes: the statement goes on in the next line.
+                if (s[i] == '`' && AtEol(i + 1) && QuotedEnd(i, i, 0) <= i + 1) j = i + 1;
                 if (AtEol(j)) return NextLine(m.Index, j, colon && FlagIsSecret(name), weak, core == ":");
                 return ValueAt(i, colon, phrase, weak);
             }
@@ -2626,7 +2628,7 @@ namespace CcDash
 
         void AddFeedItems(FeedPart part, string line, string sessionCwd)
         {
-            if (!(line.Contains("\"type\":\"assistant\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary"))) return;
+            if (!(line.Contains("\"type\":\"assistant\"") || line.Contains("\"type\":\"user\"") || line.Contains("compact_boundary") || line.Contains("\"queued_command\""))) return;
             string Shown(string text, int length)
             {
                 if (!C.FeedShowText) return null;
@@ -2670,6 +2672,11 @@ namespace CcDash
                             part.Items.Add(new FeedItem { Ts = ts, Kind = "tool", Tool = tool, HasPath = path != null, PathKey = pathKey, Text = Shown(detail, 160) });
                         }
                     }
+                }
+                else if (type == "attachment")
+                {
+                    var t = Store.QueuedPrompt(r);
+                    if (t != null) part.Items.Add(new FeedItem { Ts = ts, Kind = "prompt", Text = Shown(t, 400) });
                 }
                 else if (type == "system" && J.Str(r, "subtype") == "compact_boundary")
                 {
@@ -2919,10 +2926,9 @@ namespace CcDash
             // The id comes from the transcript. One like "\\host\share" or "..\x" would lead out of the project folder.
             if (!PlainSid.IsMatch(t.Sid)) return list;
             // Not through a link, as the scans of the store.
-            var sub = Store.SubagentDir(t.File, t.Sid);
-            if (sub != null)
+            var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var sub in Store.SubagentDirs(t.File, t.Sid))
             {
-                var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
                 list.AddRange(Directory.EnumerateFiles(sub, "*.jsonl", opts).OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
             }
             return list;
@@ -2996,19 +3002,28 @@ namespace CcDash
             int kept = 0, chars = 0;
             foreach (var path in transcripts)
             {
+                // Null for the main transcript: its result lines have the change.
+                var calls = path == t.File ? null : new EditCalls(true);
                 foreach (var line in Store.ReadLinesShared(path))
                 {
-                    if (!line.Contains("\"toolUseResult\"") || !(line.Contains("\"structuredPatch\"") || line.Contains("\"notebook_path\"") || line.Contains("\"create\"") || line.Contains("\"newString\""))) continue;
+                    bool call = calls != null && line.Contains("\"tool_use\"") && line.Contains("\"file_path\"");
+                    bool plain = calls != null && calls.Count > 0 && line.Contains("\"tool_result\"");
+                    if (!call && !plain && !(line.Contains("\"toolUseResult\"") && (line.Contains("\"structuredPatch\"") || line.Contains("\"notebook_path\"") || line.Contains("\"create\"") || line.Contains("\"newString\"")))) continue;
                     FileEdit e;
                     try
                     {
                         using var doc = JsonDocument.Parse(line);
                         var r = doc.RootElement;
+                        if (call && J.Str(r, "type") == "assistant" && J.Obj(r, "message", out var am) && J.Arr(am, "content", out var blocks))
+                        {
+                            foreach (var b in blocks.EnumerateArray()) if (J.Str(b, "type") == "tool_use") calls.Remember(b);
+                            continue;
+                        }
                         // A fork's transcript starts with lines of the other session. Subagents have ids of their own.
                         if (J.Str(r, "type") != "user" || (path == t.File && J.Str(r, "sessionId") != t.Sid)) continue;
                         var uuid = J.Str(r, "uuid");
                         if (uuid == null || t.Others.Contains(uuid + ":e") || !seen.Add(uuid)) continue;
-                        e = FileEdit.Read(r);
+                        e = FileEdit.Read(r) ?? (calls != null && J.Obj(r, "message", out var um) ? calls.Finish(r, um) : null);
                     }
                     catch (Exception) { continue; } // torn or bad line, also half a surrogate pair: skipped, as the ingest does
                     if (e == null || e.Ts == 0) continue;
@@ -3199,10 +3214,65 @@ namespace CcDash
         /// </summary>
         static List<List<string>> ShowHunk(List<string> hunk, ref bool notChecked)
         {
+            var raw = hunk.Select(l => (l[0] == '-' ? '\v' : l[0] == '+' ? '\f' : l[0] == '\\' ? '\\' : ' ') + l.Substring(1).Replace('\n', ' ')).ToList();
+            var list = new List<List<string>>();
+            foreach (var (lines, done) in MaskSides(raw)) { AddParts(list, lines, done); notChecked |= !done; }
+            // The value took all changed lines of both texts: once is enough.
+            if (list.Count == 2 && list[0].Count == 1 && list[1].Count == 1 && list[0][0] == list[1][0]) list.RemoveAt(1);
+            return list;
+        }
+
+        /// <summary>
+        /// Masks the lines of a hunk, with a stand-in for each sign. The old text and the new one are checked apart, each as it is
+        /// in its file: mixed, the end of an old value would close a new one, and the rest of the new one would show. One list, or
+        /// two when a value over more lines became one line and the two texts no longer pair: the old text, then the new one.
+        /// </summary>
+        static List<(List<string> lines, bool done)> MaskSides(List<string> hunk)
+        {
+            // "\ No newline at end of file" is not text of the file. It goes back to its place when no line is gone.
+            var raw = hunk.Where(l => l[0] != '\\').ToList();
+            var parts = MaskTexts(raw);
+            if (raw.Count < hunk.Count && parts.Count == 1 && parts[0].lines.Count == raw.Count)
+                for (int i = 0; i < hunk.Count; i++) if (hunk[i][0] == '\\') parts[0].lines.Insert(i, hunk[i]);
+            return parts;
+        }
+
+        static List<(List<string> lines, bool done)> MaskTexts(List<string> raw)
+        {
+            if (!raw.Exists(l => l[0] == '\v') || !raw.Exists(l => l[0] == '\f'))
+            {
+                bool all = Mask(raw, out var one);
+                return new List<(List<string>, bool)> { (one, all) };
+            }
+            var before = raw.Where(l => l[0] != '\f').ToList();
+            var after = raw.Where(l => l[0] != '\v').ToList();
+            bool beforeDone = Mask(before, out var old), afterDone = Mask(after, out var now);
+            if (!beforeDone || !afterDone || old.Count != before.Count || now.Count != after.Count)
+            {
+                // A line that stays is in both texts. Masked in one of them, it must not show in the other.
+                var hidden = new HashSet<string>(raw.Where(l => l[0] != '\v' && l[0] != '\f' && l.Any(char.IsLetterOrDigit)));
+                var hiddenOld = new HashSet<string>(hidden.Except(old)); var hiddenNow = new HashSet<string>(hidden.Except(now));
+                return new List<(List<string>, bool)>
+                {
+                    (old.Select(l => hiddenNow.Contains(l) ? " " + Mark : l).ToList(), beforeDone),
+                    (now.Select(l => hiddenOld.Contains(l) ? " " + Mark : l).ToList(), afterDone)
+                };
+            }
             var masked = new List<string>();
-            bool done;
-            try { done = MaskLines(hunk.Select(l => (l[0] == '-' ? '\v' : l[0] == '+' ? '\f' : ' ') + l.Substring(1).Replace('\n', ' ')).ToList(), masked); }
-            catch (RegexMatchTimeoutException) { done = false; }
+            int o = 0, n = 0;
+            foreach (var l in raw)
+            {
+                if (l[0] == '\v') { masked.Add(old[o++]); continue; }
+                if (l[0] == '\f') { masked.Add(now[n++]); continue; }
+                string x = old[o++], y = now[n++];
+                masked.Add(x == y || y == l ? x : x == l ? y : " " + Mark);
+            }
+            return new List<(List<string>, bool)> { (masked, true) };
+        }
+
+        /// <summary>Adds the lines near the changes to the list, as one or more hunks. Not done: a part of the text could not be checked, and is missing.</summary>
+        static void AddParts(List<List<string>> all, List<string> masked, bool done)
+        {
             var lines = masked.Select(l =>
             {
                 var s = l.Length == 0 ? " " : l[0] == '\v' ? "-" + l.Substring(1) : l[0] == '\f' ? "+" + l.Substring(1) : l[0] == ' ' ? l : " " + l;
@@ -3217,14 +3287,20 @@ namespace CcDash
                 if (cur == null) list.Add(cur = new List<string>());
                 cur.Add(lines[i]);
             }
-            if (list.Count == 0 && lines.Count > 0) list.Add(lines.Take(1).ToList()); // the redaction took all changed lines
+            if (list.Count == 0 && lines.Count > 0) list.Add(new List<string> { lines.Find(l => l.Contains(Mark)) ?? lines[0] }); // the redaction took all changed lines
             if (!done)
             {
-                notChecked = true;
                 if (list.Count == 0) list.Add(new List<string>());
                 list[list.Count - 1].Add(" " + UncheckedText);
             }
-            return list;
+            all.AddRange(list);
+        }
+
+        static bool Mask(List<string> lines, out List<string> masked)
+        {
+            masked = new List<string>();
+            try { return MaskLines(lines, masked); }
+            catch (RegexMatchTimeoutException) { return false; }
         }
 
         /// <summary>Checks the text of the changes for secrets. The tests put another one here, to see what a check that fails does.</summary>
@@ -3265,7 +3341,7 @@ namespace CcDash
                 next = end;
                 var text = before + string.Join("\n", lines.GetRange(i, end - i));
                 string shown, goesOn = "";
-                if (end == lines.Count) shown = RedactChange(text);
+                if (end == lines.Count) shown = RedactChange(text + OpenQuote(text));
                 else
                 {
                     shown = RedactChange(text + MaskTail);
@@ -3309,6 +3385,25 @@ namespace CcDash
             return true;
         }
 
+        /// <summary>
+        /// The quote of a value that is still open at the end of a hunk, or nothing. The value goes on below the hunk, so its
+        /// lines are masked up to the end. In a whole text, a quote that never closes ends with its line.
+        /// </summary>
+        static string OpenQuote(string text)
+        {
+            if (RedactChange(text + MaskTail).EndsWith(MaskTail, StringComparison.Ordinal)) return "";
+            foreach (var quote in OpenQuotes)
+            {
+                var r = RedactChange(text + "\n" + MaskNext + quote);
+                if (r == UncheckedText) return "";
+                // Not when the value is only the next line: "password =" at the end.
+                if (!r.EndsWith(MaskNext + quote, StringComparison.Ordinal) && RedactChange(text + "\n" + MaskNext).EndsWith(MaskNext, StringComparison.Ordinal)) return quote;
+            }
+            return "";
+        }
+
+        static readonly string[] OpenQuotes = { "'", "\"", "\\\"", "`", "\"\"\"", "'''" };
+
         static bool Indented(string line) => line.Length > 1 && (line[1] == ' ' || line[1] == '\t');
 
         /// <summary>
@@ -3343,7 +3438,7 @@ namespace CcDash
                 }
                 return true;
             }
-            foreach (var quote in new[] { "'", "\"", "\\\"", "`", "\"\"\"", "'''" })
+            foreach (var quote in OpenQuotes)
             {
                 r = RedactChange(text + "\n" + MaskNext + quote);
                 if (r == UncheckedText) return false;
@@ -3509,8 +3604,8 @@ namespace CcDash
             bool cut = diff.code == GitTruncated;
             // The last line of a diff that was cut can be half a line, and the redaction does not know half a token.
             var text = cut ? diff.output.Substring(0, diff.output.LastIndexOf('\n') + 1) : diff.output;
-            // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
-            var redacted = Redact(HideSigns(text));
+            // Each hunk first, with its old and its new text apart. Then the whole text, so a value is also masked as a block here.
+            var redacted = Redact(MaskHunks(HideSigns(text)));
             var lines = redacted.Length == 0 ? new string[0] : redacted.TrimEnd('\n').Split('\n').Select(ShowSign).ToArray();
             int total = lines.Length;
             return new
@@ -3543,6 +3638,36 @@ namespace CcDash
                 else sb.Append(diff, i, e - i + 1);
                 i = e + 1;
             }
+            return sb.ToString();
+        }
+
+        /// <summary>Masks each hunk of a Git diff on its own. The signs are hidden already.</summary>
+        static string MaskHunks(string diff)
+        {
+            var sb = new StringBuilder(diff.Length);
+            var hunk = new List<string>();
+            bool inHunk = false;
+            void Flush()
+            {
+                foreach (var (lines, done) in MaskSides(hunk))
+                {
+                    foreach (var l in lines) sb.Append(l).Append('\n');
+                    if (!done) sb.Append(' ').Append(UncheckedText).Append('\n');
+                }
+                hunk.Clear();
+            }
+            bool end = diff.EndsWith('\n');
+            foreach (var l in (end ? diff.Substring(0, diff.Length - 1) : diff).Split('\n'))
+            {
+                // The same test as in HideSigns. An empty line can be context.
+                bool part = inHunk && (l.Length == 0 || l[0] == '\v' || l[0] == '\f' || l[0] == ' ' || l[0] == '\\' || l[0] == '\r');
+                if (part) { hunk.Add(l.Length == 0 ? " " : l); continue; }
+                Flush();
+                inHunk = l.Length > 0 && l[0] == '@';
+                sb.Append(l).Append('\n');
+            }
+            Flush();
+            if (!end && sb.Length > 0) sb.Length--;
             return sb.ToString();
         }
 
@@ -3765,6 +3890,7 @@ namespace CcDash
                 }
             }
 
+            var promptsByRoot = new Dictionary<string, int>();   // for the session rows, with the filters of the totals
             foreach (var e in S.EventList)
             {
                 if (e.Ts < from || e.Ts >= to || !ScopeOk(e.Agent)) continue;
@@ -3774,7 +3900,11 @@ namespace CcDash
                 if (p == null) continue;
                 switch (e.K)
                 {
-                    case 'p': p.Prompts++; break;
+                    case 'p':
+                        p.Prompts++;
+                        var pr = roots.TryGetValue(e.Sid, out var per) ? per : e.Sid;
+                        promptsByRoot.TryGetValue(pr, out var pn); promptsByRoot[pr] = pn + 1;
+                        break;
                     case 't':
                         p.ToolCalls++;
                         var tn = e.File ?? "tool";
@@ -3828,7 +3958,7 @@ namespace CcDash
                 pricingNote = "Value is an estimate at API list prices from pricing.json, not what a subscription costs.",
                 weightNote = "Weighted units use list-price ratios: uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.",
                 periods = periods.Select(Out).ToList(),
-                sessionsAll = SessionRollup(from, to, periods.Select(p => (p.From, p.To)).ToList(), s => ProjOk(S.ProjCwd(s.Sid, s.Cwd)) && ScopeOk(s.Agent))
+                sessionsAll = SessionRollup(from, to, periods.Select(p => (p.From, p.To)).ToList(), s => ProjOk(S.ProjCwd(s.Sid, s.Cwd)) && ScopeOk(s.Agent), promptsByRoot)
             };
         }
 
@@ -4022,7 +4152,7 @@ namespace CcDash
 
         // ---------- per-session rollup for the report ----------
 
-        object SessionRollup(long from, long to, List<(long from, long to)> periods, Func<Step, bool> keep)
+        object SessionRollup(long from, long to, List<(long from, long to)> periods, Func<Step, bool> keep, Dictionary<string, int> prompts)
         {
             // One row per chain: a fork or continued chat rolls up under its main session.
             var roots = S.RootMap();
@@ -4042,7 +4172,6 @@ namespace CcDash
                 for (int i = 0; i < periods.Count; i++) if (s.Ts >= periods[i].from && s.Ts < periods[i].to) { a.per[i] += v; break; }
                 bySid[root] = a;
             }
-            var prompts = S.EventList.Where(e => e.K == 'p' && e.Ts >= from && e.Ts < to).GroupBy(e => Root(e.Sid)).ToDictionary(g => g.Key, g => g.Count());
             // The same filter as the period totals, so the rows add up to them.
             var mainBySid = MainStepsBySid(s => s.Ts >= from && s.Ts < to && keep(s));
             long now = Now();

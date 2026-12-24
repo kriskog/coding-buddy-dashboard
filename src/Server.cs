@@ -13,6 +13,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace CcDash
 {
@@ -27,7 +28,7 @@ namespace CcDash
         long? _lastFullScan;   // Environment.TickCount64
         long? _lastScan;   // Environment.TickCount64: a change of the system clock does not move it
         volatile bool _stopping;
-
+        readonly TaskCompletionSource _stopSignal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         static readonly Dictionary<string, (string file, string type)> Static = new Dictionary<string, (string, string)>
         {
@@ -140,7 +141,14 @@ namespace CcDash
             while (!_stopping)
             {
                 HttpListenerContext ctx;
-                try { ctx = _listener.GetContext(); errors = 0; }
+                // Not GetContext(): with requests under way, it sometimes does not return when the listener stops. Then Ctrl+C
+                // did nothing, and the last write did not happen.
+                try
+                {
+                    var next = _listener.GetContextAsync();
+                    if (Task.WaitAny(next, _stopSignal.Task) == 1) break;
+                    ctx = next.GetAwaiter().GetResult(); errors = 0;
+                }
                 catch (Exception)
                 {
                     if (_stopping || !_listener.IsListening) break;
@@ -159,6 +167,7 @@ namespace CcDash
         public void Stop()
         {
             _stopping = true;
+            _stopSignal.TrySetResult();
             try { _bgTimer?.Dispose(); } catch { }
             try { _helperTimer?.Dispose(); } catch { }
             try { _saveTimer?.Dispose(); } catch { }

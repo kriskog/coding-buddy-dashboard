@@ -39,7 +39,7 @@ The dashboard reads the transcripts from `~/.claude`, or from `$env:CLAUDE_CONFI
 
 ## Changes panel
 
-The panel shows the files that Claude changed in the session with its edit tools (`Edit`, `MultiEdit`, `Write` and `NotebookEdit`), subagents included. The file with the latest change comes first. It reads them from the session's transcript, and starts no other program for it.
+The panel shows the files that Claude changed in the session with its edit tools (`Edit`, `MultiEdit`, `Write` and `NotebookEdit`), and what its subagents changed with `Edit` and `Write`. The file with the latest change comes first. It reads them from the session's transcript, and starts no other program for it.
 
 - It does not show other changes in the folder: your own edits, or files that a shell command wrote.
 - Each edit is shown as it was made. A later edit can have changed the same lines again.
@@ -65,12 +65,15 @@ The label in the panel says which one you see: "From the transcript" or "From Gi
 - **Steps** are API responses. Claude Code writes one transcript line per content block, so the lines are deduplicated on `message.id` + `requestId`.
 - **Value** = tokens × list price from `pricing.json`. Cache writes are split into 5-minute and 1-hour writes, and fast mode is priced as such. This is what the usage would cost on the API. It is not your subscription bill. Update `pricing.json` when prices change.
 - **Weighted units** use the price ratios uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.
+- **Prompts**: what you typed, also while Claude worked. Slash commands, messages from programs and the tasks that Claude gives to subagents do not count.
+- **Lines changed**: from the successful calls of the edit tools. For subagents, `Edit` and `Write` count, and the numbers are close, not exact: their transcripts have only the text of the call. So all lines of a file that `Write` replaced count as added, a `replace_all` counts one place, and a change inside a line can be off by a line.
+- **Forks**: a fork starts with a copy of the history, and it can get copies of the subagent transcripts too. The copied steps count once, for the session that made them.
 - **Active hours**: per session, the sum of the gaps between steps that are no longer than `activeGapMinutes`.
 - **5-hour window**: opens at the first step after the previous window ended, rounded down to the full hour.
 - **Weekly window**: repeats every 7 days from `weeklyResetAnchorUtc`.
 
 ## How the store is kept current
 
-The first start reads all transcripts. On a large history (hundreds of MB) that takes a few seconds. After that, only new lines are read: every 2.5 s while the page is open, and every `backgroundScanMinutes` (default 5) while no page is open. While the page is open, the 2.5 s check looks only at the transcripts that grew in the last 30 minutes, and every 10 s all of them are checked. So a session that starts, or one that wakes up after a long pause, can take up to 10 s to show its first new numbers.
+The first start reads all transcripts. On a large history (some GB) that can take a minute or more. After that, only new lines are read: every 2.5 s while the page is open, and every `backgroundScanMinutes` (default 5) while no page is open. While the page is open, the 2.5 s check looks only at the transcripts that grew in the last 30 minutes, and every 10 s all of them are checked. So a session that starts, or one that wakes up after a long pause, can take up to 10 s to show its first new numbers.
 
 The page asks for news every 3 s. When nothing changed, the server answers with a few bytes and the page keeps what it has, for at most 10 s: rates, windows and the list of ended sessions also move with the clock, so the server then makes the whole answer again. The cost of the live view follows the use of the last week, not the size of the history. A change of the Git branch of a folder can take a little over a minute to show. So the store keeps counting sessions whose transcripts Claude Code later deletes, as long as the dashboard runs.

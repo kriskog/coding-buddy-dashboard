@@ -16,7 +16,7 @@
 - **Activity feed.** Prompts, replies and tool calls of the last 2 hours, with common secret formats masked.
 - **Reports.** One period, or two side by side, by day, model, project and tool. Export as a single HTML file.
 - **Incognito and pins.** Hide a session or a whole project before you share your screen. Pin the sessions you want to keep in view.
-- **Local only.** No telemetry, no CDN, no packages. The page is served on `localhost` and nowhere else.
+- **Local only.** No telemetry, no CDN, no packages. The page is served on `localhost` only, and other computers are refused.
 
 ## Quick start
 
@@ -30,7 +30,7 @@ git clone https://github.com/kriskog/coding-buddy-dashboard "$HOME\coding-buddy-
 pwsh -File "$HOME\coding-buddy-dashboard\Setup.ps1"
 ```
 
-Setup asks for the port and about each optional part, and changes only what you say yes to. Then open the dashboard: double-click `tools\Sign-In.cmd` in the dashboard folder. If you said no to the start at logon, start it first with `pwsh -File .\Start-Dashboard.ps1`.
+Setup asks for the port and about each optional part, and changes only what you say yes to. Then open the dashboard: double-click `tools\Sign-In.cmd` in the dashboard folder. If you said no to the start at logon, run `pwsh -File "$HOME\coding-buddy-dashboard\Start-Dashboard.ps1"` instead: it opens the browser signed in, and runs until you close its window.
 
 - **No Git?** Download the zip of the latest release. [`SETUP.md`](SETUP.md) has the steps.
 - **Let Claude Code do it.** Paste this into a session:
@@ -61,10 +61,11 @@ Run these in the dashboard folder.
 | See the state of each part | `pwsh -File .\Setup.ps1 -Check` |
 | Restart (with the logon task) | `pwsh -File .\tools\Register-StartupTask.ps1 -Restart` |
 | Restart (started by hand) | Press Ctrl+C in its window, then `pwsh -File .\Start-Dashboard.ps1` |
-| Update | `git pull`, then restart |
-| Remove | `pwsh -File .\Setup.ps1 -Uninstall` |
+| Update | `git pull`, then restart. From a zip: see [Update](SETUP.md#update) |
+| Pause (with the logon task) | See [Pause](docs/manual-setup.md#manage-the-scheduled-task) |
+| Remove | `pwsh -File .\Setup.ps1 -Uninstall`, then the rest of [Uninstall](docs/manual-setup.md#uninstall) |
 
-The page says "Not signed in" in a new browser or after you clear site data. Click **Open that folder** in that note and double-click `Sign-In.cmd`.
+The page says "Not signed in" in a new browser or after you clear site data. Click **Open that folder** in that note and double-click `Sign-In.cmd`. It signs in your default browser. For another one: `pwsh -File .\tools\Open-Dashboard.ps1 -Browser firefox` (or `edge`, `chrome`, `waterfox`).
 
 ## Documentation
 

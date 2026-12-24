@@ -93,7 +93,7 @@ if ($Restart -and -not $existing) { throw "No task named '$TaskName'. Nothing wa
 if ($Restart -and $taskState -eq 'stale') { throw "The task '$TaskName' runs a dashboard in a folder that is gone. Nothing was stopped. Register the task again: pwsh -File .\tools\Register-StartupTask.ps1 -Start" }
 if ($Stop -or $Restart) {
     $n = Stop-Dashboard
-    Write-Host ($(if ($n) { "Stopped the dashboard ($n process(es))." } else { 'The dashboard was not running.' }))
+    Write-Host ($(if ($n) { "Stopped the dashboard ($n process(es))." } else { 'The dashboard was not running, or it was started by hand: then press Ctrl+C in its window.' }))
     if ($Restart) {
         Start-ScheduledTask -TaskName $TaskName
         Write-Host 'Started the task.'
