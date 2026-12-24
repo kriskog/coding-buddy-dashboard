@@ -45,7 +45,7 @@ namespace CcDash
                     var r = doc.RootElement;
                     var ls = new LiveSession
                     {
-                        Pid = (int)J.Num(r, "pid"), Sid = J.Str(r, "sessionId"), Name = J.Str(r, "name"), Cwd = J.Str(r, "cwd"),
+                        Pid = (int)J.Num(r, "pid"), Sid = J.Str(r, "sessionId"), Name = Redact(J.Str(r, "name")), Cwd = J.Str(r, "cwd"),
                         Status = J.Str(r, "status") ?? "unknown", Kind = J.Str(r, "kind"), Entry = J.Str(r, "entrypoint"),
                         StartedAt = J.Num(r, "startedAt"), UpdatedAt = J.Num(r, "updatedAt"), StatusUpdatedAt = J.Num(r, "statusUpdatedAt")
                     };
@@ -1668,7 +1668,19 @@ namespace CcDash
                 if (CodeLine.IsMatch(s, keyLine + keyIndent)) return j;
                 if (children && k - line > keyIndent) return Children(line, keyIndent);
                 if (KeyAhead.IsMatch(s, k)) return j;
-                return ValueAt(k, false, false, weak);
+                int end = ValueAt(k, false, false, weak);
+                // In a diff the value line can be there twice: removed, and added again with a new value and the same indentation.
+                int added = s[line] == '\v' ? s.IndexOf('\n', Math.Max(end, k)) + 1 : 0;
+                if (added > 0 && added < n && s[added] == '\f')
+                {
+                    int k2 = SkipIndent(s, added);
+                    if (k2 - added == k - line && !AtEol(k2) && !KeyAhead.IsMatch(s, k2))
+                    {
+                        RunTail(added);
+                        end = ValueAt(k2, false, false, weak);
+                    }
+                }
+                return end;
             }
 
             int Children(int p, int keyIndent)
@@ -1960,7 +1972,7 @@ namespace CcDash
         // when it looks like a secret.
         // The value is matched only after a secret flag: MaskFlags looks for more flags inside any other value (sh -c "tool --db_password x").
         static readonly Regex FlagName = Rx(
-            @"(?:(?<![A-Za-z0-9_\-])--|(?<=[ \t\v\f\n]|^)-)((?>[A-Za-z0-9][A-Za-z0-9_\-]*))[ \t]+(?=[^\s\-=|;&<>]|-(?=[^\s]{0,19}[0-9])[^\s\-][^\s]{7})");
+            @"(?:(?<![A-Za-z0-9_\-])--|(?<=[ \t\v\f\n]|^)-)((?>[A-Za-z0-9][A-Za-z0-9_\-]*))[ \t]+(?=[^\s\-=|;&<>]|-(?=[^\s]{0,19}[0-9]|[^\s]{20})[^\s\-][^\s]{7})");
         static readonly Regex FlagValue = Rx(@"\G(?:" + FlagArg + ")");
         // A YAML list of arguments: "- --password" and the value in the next item.
         static readonly Regex YamlArgument = Rx(@"(?m)^([ \t\v\f]*-[ \t]+[""']?--?([A-Za-z][A-Za-z0-9_\-]{0,63})[""']?[ \t]*\r?\n[ \t\v\f]*-[ \t]+)([^\r\n]+)");
@@ -2743,6 +2755,18 @@ namespace CcDash
             return result;
         }
 
+        /// <summary>
+        /// The start of a line that is too long to keep. The cut can go through a token, and the redaction does not know
+        /// half a token, so the last word goes too. Not when that word is very long: such a line has no words.
+        /// </summary>
+        static string CutLine(string l, int length)
+        {
+            int word = length;
+            while (word > 1 && length - word < KeepCutWord && !char.IsWhiteSpace(l[word - 1])) word--;
+            return l.Substring(0, length - word < KeepCutWord ? word : length);
+        }
+        const int KeepCutWord = 1000;
+
         static string Stamp(ChangedFile f) => f.Edits + "|" + f.Last + "|" + f.Add + "|" + f.Del;
 
         /// <summary>
@@ -2759,7 +2783,7 @@ namespace CcDash
                 {
                     int length = Math.Min(l.Length, KeepLineLength);
                     if (edit.Lines == maxLines || edit.Chars + length > maxChars) { edit.Cut = f.Shortened = true; break; }
-                    part.Add(length == l.Length ? l : l.Substring(0, length));
+                    part.Add(length == l.Length ? l : CutLine(l, length));
                     edit.Lines++; edit.Chars += length;
                 }
                 if (part.Count > 0) edit.Hunks.Add(part);
@@ -2886,7 +2910,8 @@ namespace CcDash
             {
                 int end = i, chars = 0, next;
                 while (end < lines.Count && end - i < MaskLinesMax && (end == i || chars + lines[end].Length <= MaskCharsMax)) chars += lines[end++].Length + 1;
-                for (int more = 0; more < MaskLinesMore && end < lines.Count && (MaskGoesOn.IsMatch(lines[end - 1]) || MaskBelongs.IsMatch(lines[end])); more++) end++;
+                // Indented lines too: they can be the children of a key, or the text of a block.
+                for (int more = 0; more < MaskLinesMore && end < lines.Count && (MaskGoesOn.IsMatch(lines[end - 1]) || MaskBelongs.IsMatch(lines[end]) || Indented(lines[end])); more++) end++;
                 next = end;
                 var text = before + string.Join("\n", lines.GetRange(i, end - i));
                 string shown, goesOn = "";
@@ -2919,6 +2944,8 @@ namespace CcDash
             }
             return true;
         }
+
+        static bool Indented(string line) => line.Length > 1 && (line[1] == ' ' || line[1] == '\t');
 
         /// <summary>
         /// The value that is still open at the end of a part. "next" becomes the line where it ends, "before" the start of a value
@@ -3092,11 +3119,13 @@ namespace CcDash
             if (diff.code > 0) return new { source = "git", repo = true, cwd, folder, repoFolder, branch, reason = "git diff failed (exit " + diff.code + ")", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             if (stat.code == -2 || diff.code == -2) return new { source = "git", repo = true, cwd, folder, repoFolder, branch, reason = "git diff timed out (large repository?)", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             var untrackedAll = Git(cwd, "ls-files", "--others", "--exclude-standard").output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
-            var redacted = Redact(diff.output);
-            var lines = redacted.Length == 0 ? new string[0] : redacted.TrimEnd('\n').Split('\n');
-            int total = lines.Length;
             bool cut = diff.code == GitTruncated;
+            // The last line of a diff that was cut can be half a line, and the redaction does not know half a token.
+            var text = cut ? diff.output.Substring(0, diff.output.LastIndexOf('\n') + 1) : diff.output;
+            // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
+            var redacted = Redact(HideSigns(text));
+            var lines = redacted.Length == 0 ? new string[0] : redacted.TrimEnd('\n').Split('\n').Select(ShowSign).ToArray();
+            int total = lines.Length;
             return new
             {
                 source = "git", repo = true, cwd, folder, repoFolder, branch,
@@ -3107,6 +3136,30 @@ namespace CcDash
                 untracked = untrackedAll.Take(50).Select(Redact).ToList(), untrackedTotal = untrackedAll.Length
             };
         }
+
+        /// <summary>
+        /// The text of a Git diff with a stand-in for the sign of each changed line, as in ShowHunk: with the sign, the
+        /// redaction reads "+NAME =" and the value in the next line as two lines that do not belong together.
+        /// </summary>
+        static string HideSigns(string diff)
+        {
+            var sb = new StringBuilder(diff.Length);
+            bool hunk = false;
+            for (int i = 0; i < diff.Length;)
+            {
+                int e = diff.IndexOf('\n', i);
+                if (e < 0) e = diff.Length - 1;
+                char c = diff[i];
+                if (c == '@') hunk = true;
+                else if (c != '+' && c != '-' && c != ' ' && c != '\\') hunk = false;
+                if (hunk && (c == '+' || c == '-')) sb.Append(c == '-' ? '\v' : '\f').Append(diff, i + 1, e - i);
+                else sb.Append(diff, i, e - i + 1);
+                i = e + 1;
+            }
+            return sb.ToString();
+        }
+
+        static string ShowSign(string line) => line.Length > 0 && (line[0] == '\v' || line[0] == '\f') ? (line[0] == '\v' ? "-" : "+") + line.Substring(1) : line;
 
         /// <summary>
         /// git diff against the worktree runs clean/process filters from repo config and .gitattributes, and the

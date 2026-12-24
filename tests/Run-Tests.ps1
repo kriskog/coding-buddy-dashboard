@@ -4054,6 +4054,68 @@ Test-Case 'redact: long lines of the new shapes stay fast' {
         Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$($part -replace "`n", '\n') took $($sw.ElapsedMilliseconds) ms"
     }
 }
+Test-Case 'changes: a flag at the start of a changed line is masked, and a token cut at the line limit is not shown' {
+    $e = New-TestEnv
+    $v = 'Qz7' * 4; $flag = '-Db' + 'Pass' + 'word'; $key = 'pass' + 'word'; $m = '[redacted]'
+    # The line is cut inside the token: what is left of it is too short for its pattern.
+    $tok = 'np' + 'm_' + ('B7' * 30)
+    $long = '+"' + $key + '":"' + ('a' * 3955) + '" x ' + $tok
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-EditResultLine -Uuid 'fl1' -Ts $T0 -Result @{ filePath = 'C:\work\alpha\run.ps1'; structuredPatch = @((New-Patch @("-$flag $v", "+$flag $v", ' context', $long))) })
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $lines = @((Get-ChangedFile (ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))) 'run.ps1').hunks[0].lines)
+    Assert-Equal ($lines[0..2] -join '|') "-$flag $m|+$flag $m| context" 'the flag at column 0'
+    Assert-Equal $lines[3] "+`"$key`":$m x " 'the cut token is gone'
+}
+Test-Case 'diff: a value in the line after its key is masked in the Git diff, and the signs stay' {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
+    $e = New-TestEnv
+    $v = 'Qz7' * 4; $w = 'Yk8' * 4; $K = 'DB_' + 'PASS' + 'WORD'; $flag = '-Db' + 'Pass' + 'word'
+    $repo = Join-Path (New-TempDir) 'repo'
+    [void][IO.Directory]::CreateDirectory($repo)
+    Invoke-Git $repo @('init', '-q')
+    Invoke-Git $repo @('config', 'user.email', 'test@example.invalid')
+    Invoke-Git $repo @('config', 'user.name', 'tester')
+    Invoke-Git $repo @('config', 'commit.gpgsign', 'false')
+    Invoke-Git $repo @('config', 'core.autocrlf', 'false')
+    [IO.File]::WriteAllText((Join-Path $repo 'a.py'), "first`n$K =`n    `"$w`"`nlast`n", $Utf8)
+    Invoke-Git $repo @('add', '-A')
+    Invoke-Git $repo @('commit', '-q', '-m', 'init')
+    [IO.File]::WriteAllText((Join-Path $repo 'a.py'), "first`n$K =`n    `"$v`"`n$flag $v`n-- a comment`nlast`n", $Utf8)
+    Add-Lines (Get-TranscriptPath $e 'S-D') @((New-AssistantLine -Sid S-D -Ts $T0 -MsgId 'd1' -Cwd $repo))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $e.Cfg.GitDiffFolders.Add($repo)
+    $lines = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S-D'))).lines)
+    $text = $lines -join "`n"
+    Assert-True (-not ($text.Contains($v) -or $text.Contains($w))) 'no value in the diff'
+    Assert-True ($lines -contains '-    [redacted]' -and $lines -contains '+    [redacted]') 'the value lines keep their signs'
+    Assert-True ($lines -contains "+$flag [redacted]") 'a flag at the start of an added line'
+    Assert-True ($lines -contains '+-- a comment') 'an added line that starts with dashes'
+    Assert-True ($lines -contains '--- a/a.py' -and $lines -contains '+++ b/a.py') 'the header lines stay'
+    Assert-True (-not ($text.Contains("`v") -or $text.Contains("`f"))) 'no stand-in is left'
+}
+Test-Case 'live: a secret in a session title is masked in every answer' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $v = 'Qz7' * 4; $w = 'Yk8' * 4; $key = 'pass' + 'word'
+    Add-Lines (Get-TranscriptPath $e 'TT') @((New-StdStepLine -Sid TT -Ts ($now - 2000) -MsgId tt1), (New-TitleLine 'TT' "deploy with $key=$v"))
+    Add-Lines (Get-TranscriptPath $e 'TL') @((New-StdStepLine -Sid TL -Ts ($now - 1000) -MsgId tl1), (New-TitleLine 'TL' 'plain title'))
+    Write-LiveSession $e "$PID.json" $PID 'TL' 'busy' "run with $key=$w"
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    Assert-Equal $s.Sessions['TT'].Name "deploy with $key=[redacted]" 'the name of the session'
+    Assert-Equal $s.Sessions['TT'].Title "deploy with $key=$v" 'the title itself stays as it is, for the match of a fork'
+    $answers = [ordered]@{
+        live = $an.Live(); feed = $an.Feed(80); session = $an.Session('TT'); liveSession = $an.Session('TL'); report = $an.Report($now - $MS_HOUR, $now + $MS_HOUR, 0, $null, 'all')
+    }
+    foreach ($k in $answers.Keys) {
+        $json = [CcDash.J]::ToJson($answers[$k])
+        Assert-True (-not ($json.Contains($v) -or $json.Contains($w))) "no secret in $k"
+    }
+    Assert-True ([CcDash.J]::ToJson($answers.live).Contains("run with $key=[redacted]")) 'the name from the live session file is shown, masked'
+    Assert-True ([CcDash.J]::ToJson($answers.report).Contains("deploy with $key=[redacted]")) 'the title is shown, masked'
+}
 Test-Case 'live: secrets in the names of edited files are masked' {
     $e = New-TestEnv
     $now = Get-NowMs
