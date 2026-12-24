@@ -231,7 +231,7 @@ function Test-Stoppable {
 # the port must never count, because the browser would take the access token there.
 function Test-Answering {
     if (-not (Test-InstanceRunning $dataDir $activePort)) { return $false }
-    try { $page = (Invoke-WebRequest $url -TimeoutSec 5).Content } catch { return $false }
+    try { $page = (Invoke-WebRequest $url -TimeoutSec 5 -NoProxy).Content } catch { return $false }
     $page -ceq [IO.File]::ReadAllText((Join-Path $root 'www\index.html'))
 }
 function Get-FreePort([int]$From) {

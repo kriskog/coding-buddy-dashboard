@@ -6808,6 +6808,13 @@ Test-Case 'setup: a dashboard started by hand with a relative path is seen, and 
         for ($n = 0; $n -lt 20; $n++) { $r = Invoke-Setup $app $dir @('-Check'); if ($r.text -like '*OK The dashboard runs: http*') { break } }
         Assert-Equal $r.code 0 'nothing missing'; Assert-True ($r.text -like '*OK The dashboard runs: http*') $r.text
         Assert-True ((Test-PrivateFolder $data) -and $r.text -like '*OK The data folder is private*') "the start closed the data folder: $($r.text)"
+        # The check asks the dashboard itself, also when a proxy is set (here one that does not answer).
+        $keep = @{}; foreach ($k in 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY') { $keep[$k] = [Environment]::GetEnvironmentVariable($k) }
+        try {
+            $env:HTTP_PROXY = $env:HTTPS_PROXY = "http://127.0.0.1:$(Get-FreePort)"; $env:NO_PROXY = $null
+            $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OK The dashboard runs: http*') "with a proxy: $($r.text)"
+        }
+        finally { foreach ($k in $keep.Keys) { Set-Item -LiteralPath "Env:$k" -Value $keep[$k] } }
         $r = Invoke-Setup $app $dir @('-StartAtLogon', '-NoBrowser'); Assert-Equal $r.code 1 'refused'; Assert-True ($r.text -like '*started by hand*') $r.text
         $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-True ($r.text -like '*started by hand still runs*') $r.text
     }
