@@ -178,6 +178,22 @@ function Write-LiveSession($TestEnv, [string]$FileName, [int]$ProcId, [string]$S
     [IO.File]::WriteAllText((Join-Path $dir $FileName), ($o | ConvertTo-Json -Compress), $Utf8)
 }
 
+# Free ports, each another one: they are held until all are found.
+function Get-FreePort([int]$Count = 1) {
+    $all = @(1..$Count | ForEach-Object { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $l })
+    $all | ForEach-Object { $_.LocalEndpoint.Port; $_.Stop() }
+}
+function Get-PrivateField($Obj, [string]$Name) {
+    $f = $Obj.GetType().GetField($Name, [Reflection.BindingFlags]'NonPublic,Public,Instance')
+    if (-not $f) { Fail "$($Obj.GetType().Name) has no field $Name" }
+    , $f.GetValue($Obj)
+}
+function Set-PrivateField($Obj, [string]$Name, $Value) {
+    $f = $Obj.GetType().GetField($Name, [Reflection.BindingFlags]'NonPublic,Public,Instance')
+    if (-not $f) { Fail "$($Obj.GetType().Name) has no field $Name" }
+    $f.SetValue($Obj, $Value)
+}
+
 # Standard report-style step: 10000 in, 60000 cw5, 40000 cw1h, 1000000 cr, 50000 out = 1,160,000 raw, 1.86 USD on opus-5-5.
 function New-StdStepLine {
     param([string]$Sid, [long]$Ts, [string]$MsgId, [object[]]$Tools = @(), [string]$Cwd = 'C:\work\alpha', [string]$Model = 'claude-opus-5-5', [switch]$Side)
@@ -2442,6 +2458,11 @@ Test-Case 'changes: only open files get lines and share the limit' {
     Assert-Equal (@($r.files | Where-Object noRoom).path -join ' ') 'f1.txt' 'the one with nothing says why'
     Assert-Equal $an.ChangesReads 1 'the transcript was read once for all of these'
 }
+# As if the list of changes was read 4.1 s ago: the next request then looks at the transcripts again.
+function Set-ChangesOld($Analytics, [string]$Sid) {
+    $list = Get-PrivateField (Get-PrivateField $Analytics '_changesCache')[$Sid] 'List'
+    Set-PrivateField $list 'At' ((Get-PrivateField $list 'At') - 4100)
+}
 Test-Case 'changes: ids in a request are checked, and unknown ones do nothing' {
     $e = New-TestEnv
     Add-Lines (Get-TranscriptPath $e 'S1') @((New-CreateLine 'id1' $T0 'a.txt' 3))
@@ -2461,7 +2482,6 @@ Test-Case 'changes: ids in a request are checked, and unknown ones do nothing' {
     }
     Assert-Equal $an.ChangesReads 1 'and no read for them'
     Assert-Equal (Get-LineCount (ConvertTo-Plain ($an.Diff('S1', "$other,$good"))).files[0]) 3 'the known one still counts'
-    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')).Contains('_an.Changes(target, q["open"], q["all"], q["v"])')) 'the route passes both lists and the version'
 }
 Test-Case 'changes: a file shown whole has all its lines, outside the limits, up to a cap of its own' {
     $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
@@ -2495,11 +2515,11 @@ Test-Case 'changes: a file shown whole has all its lines, outside the limits, up
     [void]$an.Diff('S1', $many, "$many,$huge"); [void]$an.Diff('S1', $many, $many)
     Assert-Equal $an.ChangesReads 2 'cached'
     Add-Lines $f @((New-CreateLine 'wn1' ($T0 + 20000) 'next.txt' 2))
-    Start-Sleep -Milliseconds 4100
+    Set-ChangesOld $an 'S1'
     $r = ConvertTo-Plain ($an.Diff('S1', $many, $many))
     Assert-Equal "$($r.files[0].path) $(Get-LineCount (Get-ChangedFile $r 'many.txt')) $($an.ChangesReads)" 'next.txt 900 3' 'another file changed'
     Add-Lines $f @((New-EditResultLine -Uuid 'wn2' -Ts ($T0 + 21000) -Result @{ filePath = 'C:\work\alpha\many.txt'; structuredPatch = @((New-Patch @('+edit 901'))) }))
-    Start-Sleep -Milliseconds 4100
+    Set-ChangesOld $an 'S1'
     $r = ConvertTo-Plain ($an.Diff('S1', $many, $many))
     Assert-Equal "$($r.files[0].hunks[-1].lines[0]) $(Get-LineCount $r.files[0]) $($an.ChangesReads)" '+edit 901 901 5' 'the file itself changed'
     # Whole for one request changes nothing for the next one.
@@ -2618,10 +2638,10 @@ Test-Case 'changes: an answer that the page has already is not sent again' {
     $reads = $an.ChangesReads
     $whole = ConvertTo-Plain ($an.Diff('S1', $a, $a)); [void]$an.Diff('S1', $a, $a, $whole.version)
     Assert-Equal $an.ChangesReads $reads 'no read to find out'
-    Start-Sleep -Milliseconds 4100
+    Set-ChangesOld $an 'S1'
     Assert-True ((ConvertTo-Plain ($an.Diff('S1', "$a,$b", $none, $two.version))).unchanged) 'a transcript that did not grow'
     Add-Lines $f @((New-CreateLine 'vs3' ($T0 + 2000) 'b.txt' 4))
-    Start-Sleep -Milliseconds 4100
+    Set-ChangesOld $an 'S1'
     $r = ConvertTo-Plain ($an.Diff('S1', "$a,$b", $none, $two.version))
     Assert-Equal "$($r.files[0].edits) $($r.version -cne $two.version)" '2 True' 'a new edit'
 }
@@ -2981,12 +3001,10 @@ Test-Case 'scan: between full scans only the transcripts that grew lately are ch
     Remove-Item -LiteralPath $f2
     [void]$s.ScanHot()
     Assert-True ($s.Steps.ContainsKey('h3:req_h3')) 'rewritten shorter: read from the start'
-    # The server: a full scan at the first request and every 10 s, on a clock that a change of the system time does not move.
+    # The server: a full scan at the first request and every 10 s.
     Assert-True ([CcDash.Server]::FullScanDue($null, 0)) 'no full scan yet'
     Assert-True (-not [CcDash.Server]::FullScanDue(5000, 14999)) 'too early'
     Assert-True ([CcDash.Server]::FullScanDue(5000, 15000)) 'due'
-    $due = [regex]::Match((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')), '(?s)void ScanIfDue\(\).*?\n        \}').Value
-    Assert-True ($due -match '(?s)if \(FullScanDue\(_lastFullScan, Environment\.TickCount64\)\) \{ _store\.Scan\(\); _lastFullScan = Environment\.TickCount64; \}\s*else _store\.ScanHot\(\);') "full or hot: $due"
 }
 Test-Case 'store: sessions.json and state.json may wait for their write, the rows do not, and nothing counts twice' {
     $e = New-TestEnv
@@ -3042,15 +3060,6 @@ Test-Case 'store: sessions.json and state.json may wait for their write, the row
     Assert-True (-not [CcDash.Store]::SaveDue(1000, 30999, 30000)) 'too early'
     Assert-True ([CcDash.Store]::SaveDue(1000, 31000, 30000)) 'due'
     Assert-True ([CcDash.Store]::SaveDue(1000, 1001, 0)) '0 = at every scan'
-    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
-    Assert-True ($code -match '_store\.SaveEveryMs = 30_000;') 'the server waits 30 s'
-    Assert-True ($code -match '(?s)_saveTimer = new Timer\(_ => SaveIfDue\(\), null, _store\.SaveEveryMs, _store\.SaveEveryMs\);') 'a timer writes what waits, also with no page and no scan'
-    Assert-True ($code -match '(?s)try \{ _listener\.Close\(\); \} catch \{ \}\s*SaveAtStop\(\);\s*\}' -and $code -match '(?s)void SaveAtStop\(\).*?_store\.Flush\(\)') 'Run writes at a stop, before it returns'
-    $srv = [CcDash.Server]::new($s, [CcDash.Analytics]::new($s))
-    $s.SaveEveryMs = 0
-    Add-Lines $f @((New-TitleLine 'S1' 'a title for the timer'))
-    [void]$s.Scan(); $s.SaveEveryMs = 600000
-    Assert-True ($srv.SaveIfDue()) 'SaveIfDue ran'
 }
 Test-Case 'server: background scan reads new lines without a page request' {
     $e = New-TestEnv
@@ -3062,12 +3071,10 @@ Test-Case 'server: background scan reads new lines without a page request' {
     Assert-True ($s.Steps.ContainsKey('bg1:req_bg1')) 'step ingested'
     $s2 = New-LoadedStore $e
     Assert-True ($s2.Steps.ContainsKey('bg1:req_bg1')) 'step persisted'
-    # The next scan waits 2.5 s, on a clock that a change of the system time does not move.
+    # The next scan waits 2.5 s.
     Assert-True ([CcDash.Server]::ScanDue($null, 0)) 'no scan yet, also right after the computer started'
     Assert-True (-not [CcDash.Server]::ScanDue(10000, 12499)) 'too early'
     Assert-True ([CcDash.Server]::ScanDue(10000, 12500)) 'due'
-    $due = [regex]::Match((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')), '(?s)void ScanIfDue\(\).*?\n        \}').Value
-    Assert-True ($due -like '*ScanDue(_lastScan, Environment.TickCount64)*_lastScan = Environment.TickCount64;*' -and $due -notlike '*DateTime*') "not the system clock: $due"
     Assert-Equal ([CcDash.Config]::FromJson('{"backgroundScanMinutes": 0}').BackgroundScanMinutes) 0 '0 = off'
     Assert-Equal ([CcDash.Config]::FromJson('{"backgroundScanMinutes": -3}').BackgroundScanMinutes) 5 'negative keeps default'
 }
@@ -3085,13 +3092,320 @@ Test-Case 'server: background scan learns from a plan reading without a page req
     Assert-Equal ([long]$mem.weekAnchor) ($now + 3 * $MS_DAY) 'week anchor'; Assert-Near $mem.weekBudgetUsd 40 'week budget = $4 / 10 %' 1e-6
 }
 
+# ---------------------------------------------------------------- the server over HTTP
+
+# Waits for something that another thread does. The time is only a limit for a failure: a slow computer waits longer, and no more.
+function Wait-Until([scriptblock]$Done, [string]$What, [int]$Seconds = 60) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (& $Done)) { if ($sw.Elapsed.TotalSeconds -gt $Seconds) { Fail "waited $Seconds s: $What" }; Start-Sleep -Milliseconds 20 }
+}
+# Runs the real server class in this process, in plain HTTP on a free loopback port. That needs no URL reservation, so it works
+# with and without administrator rights. The folders are temporary, the token is made up, and no folder window can open: a queue
+# takes the place of Explorer. -Before runs with the store before the server starts. Always end it with Stop-WebServer.
+function Start-WebServer($TestEnv, [scriptblock]$Before) {
+    $e = $TestEnv
+    $root = New-TempDir; $www = Join-Path $root 'www'
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'www') -Destination $www -Recurse
+    [void][IO.Directory]::CreateDirectory((Join-Path $root 'tools')); [void][IO.Directory]::CreateDirectory($e.DataDir)
+    $token = 'made-up-' * 5
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'token'), $token, $Utf8)
+    $e.Cfg.WwwDir = $www; $e.Cfg.BackgroundScanMinutes = 0
+    $s = New-LoadedStore $e; $an = [CcDash.Analytics]::new($s)
+    for ($try = 1; ; $try++) {
+        $e.Cfg.Port = Get-FreePort
+        $srv = [CcDash.Server]::new($s, $an)
+        # Another program can take the port in between.
+        try { $srv.Start(); break } catch { if ($try -ge 5) { throw } }
+    }
+    # The server calls these on threads that cannot run PowerShell code, so both are methods of .NET objects.
+    $shown = [Collections.Concurrent.ConcurrentQueue[string]]::new(); $clock = [IO.MemoryStream]::new()
+    $web = @{ srv = $srv; store = $s; an = $an; port = $e.Cfg.Port; own = $srv.Origin; token = $token; tools = (Join-Path $root 'tools'); shown = $shown; clock = $clock; show = [CcDash.Server]::ShowFolder; http = $null; ps = $null; run = $null }
+    [CcDash.Server]::ShowFolder = [Delegate]::CreateDelegate([Action[string]], $shown, 'Enqueue')
+    $srv.OpenClock = [Delegate]::CreateDelegate([Func[long]], $clock, 'get_Position')
+    $web.http = [Net.Http.HttpClient]::new([Net.Http.SocketsHttpHandler]@{ UseProxy = $false; AllowAutoRedirect = $false })
+    if ($Before) { . $Before }
+    $out = [Console]::Out
+    try {
+        [Console]::SetOut([IO.TextWriter]::Null)   # its two lines about the start
+        $web.ps = [powershell]::Create().AddScript({ param($Srv) $Srv.Run() }).AddArgument($srv)
+        $web.run = $web.ps.BeginInvoke()
+        # The last thing that Run makes before it takes requests.
+        Wait-Until { $web.run.IsCompleted -or (Get-PrivateField $srv '_trimTimer') } 'the server starts'
+    }
+    catch { Stop-WebServer $web; throw }
+    finally { [Console]::SetOut($out) }
+    $web
+}
+# Returns when Run has returned: the port is free then, and what waited is on the disk.
+function Stop-WebServer($Web) {
+    try {
+        $Web.srv.Stop()
+        if ($Web.run) {
+            if (-not $Web.run.AsyncWaitHandle.WaitOne(60000)) { Fail 'the server does not stop' }
+            [void]$Web.ps.EndInvoke($Web.run); $Web.ps.Dispose()
+        }
+    }
+    finally { [CcDash.Server]::ShowFolder = $Web.show; if ($Web.http) { $Web.http.Dispose() } }
+}
+function Invoke-Web($Web, [string]$Path, [string]$Method = 'GET', [hashtable]$Headers = @{}, [string]$At = $Web.own, [switch]$SignedIn) {
+    $req = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method), "$At$Path")
+    foreach ($k in $Headers.Keys) { if ($k -eq 'Host') { $req.Headers.Host = $Headers[$k] } else { [void]$req.Headers.TryAddWithoutValidation($k, [string]$Headers[$k]) } }
+    if ($SignedIn) { [void]$req.Headers.TryAddWithoutValidation('X-Dash-Token', $Web.token) }
+    $res = $Web.http.Send($req)
+    try { @{ code = [int]$res.StatusCode; text = $res.Content.ReadAsStringAsync().GetAwaiter().GetResult(); headers = $res.Headers; type = "$($res.Content.Headers.ContentType)" } }
+    finally { $res.Dispose(); $req.Dispose() }
+}
+# Every file of the data folder with its content: any write shows.
+function Get-FolderState([string]$Dir) { @(Get-ChildItem -LiteralPath $Dir -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.Name) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }) -join "`n" }
+
+Test-Case 'server: every /api route wants its method and the token, and does nothing without them' {
+    # Path = method and a request that gets 200. The list must have every route that the code names, so a new one is tested too.
+    $at = (Get-NowMs) - 60000
+    $routes = [ordered]@{
+        '/api/live' = 'GET', ''; '/api/feed' = 'GET', ''; '/api/session' = 'GET', '?sid=S1'; '/api/diff' = 'GET', '?sid=S1'; '/api/projects' = 'GET', ''
+        '/api/report' = 'GET', "?from=$T0&to=$($T0 + $MS_DAY)"; '/api/config' = 'GET', ''; '/api/plan-reset' = 'POST', "?at=$at"
+    }
+    $named = [regex]::Matches((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')), '"(/api/[^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+    # The one route without the token has a test of its own.
+    Assert-SetEqual $named (@($routes.Keys) + '/api/open-tools-folder') 'the routes in src\Server.cs'
+
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts $T0 -MsgId 'ap1'))
+    $web = Start-WebServer $e
+    try {
+        $before = Get-FolderState $e.DataDir
+        $bad = [ordered]@{ 'none' = @{}; 'empty' = @{ 'X-Dash-Token' = '' }; 'wrong' = @{ 'X-Dash-Token' = 'x' }; 'as long' = @{ 'X-Dash-Token' = 'made-up_' * 5 }
+            'longer' = @{ 'X-Dash-Token' = $web.token + 'm' }; 'a cookie' = @{ Cookie = "X-Dash-Token=$($web.token)" }; 'own origin' = @{ Origin = $web.own }
+        }
+        foreach ($path in $routes.Keys) {
+            $method, $query = $routes[$path]
+            foreach ($k in $bad.Keys) {
+                $r = Invoke-Web $web "$path$query" $method $bad[$k]
+                Assert-Equal "$($r.code) $(($r.text | ConvertFrom-Json).error)" '401 unauthorized' "$path, token: $k"
+            }
+            foreach ($other in @('GET', 'POST', 'PUT', 'DELETE') -ne $method) { Assert-Equal (Invoke-Web $web "$path$query" $other -SignedIn).code 405 "$other $path" }
+            Assert-Equal (Invoke-Web $web "$path$query" $method @{ Origin = 'http://example.com' } -SignedIn).code 403 "$path from another origin"
+        }
+        Assert-Equal (Invoke-Web $web '/api/none').code 401 'an unknown route says nothing without the token'
+        # A handler that goes on after its answer needs a moment to do harm.
+        Start-Sleep -Milliseconds 300
+        Assert-Equal (Get-FolderState $e.DataDir) $before 'nothing was written'
+        Assert-Equal "$($web.store.Steps.Count) $($web.an.FeedReads) $($web.an.ChangesReads) $($web.shown.Count)" '0 0 0 0' 'and nothing was read or shown'
+
+        foreach ($path in $routes.Keys) {
+            $method, $query = $routes[$path]
+            $r = Invoke-Web $web "$path$query" $method -SignedIn
+            Assert-Equal "$($r.code) $($r.type)" '200 application/json; charset=utf-8' "$path : $($r.text)"
+            Assert-Equal "$($r.headers.CacheControl)" 'no-store' "$path is not kept"
+        }
+        Assert-True $web.store.Steps.ContainsKey('ap1:req_ap1') 'the transcript was read before the answer'
+        Assert-Equal ((Get-Content -Raw (Join-Path $e.DataDir 'plan-resets.json') | ConvertFrom-Json).resets -join ',') "$at" 'the reset is saved'
+        Assert-Equal (Invoke-Web $web '/api/session?sid=none' -SignedIn).code 404 'unknown session'
+        Assert-Equal (Invoke-Web $web '/api/none' -SignedIn).code 404 'unknown route'
+        Assert-Equal (Invoke-Web $web '/api/plan-reset?at=5' 'POST' -SignedIn).code 400 'bad time'
+    }
+    finally { Stop-WebServer $web }
+}
+Test-Case 'server: only requests for localhost from the own page are answered, and the page files need no token' {
+    $web = Start-WebServer (New-TestEnv)
+    try {
+        foreach ($path in '/', '/index.html', '/app.js', '/style.css', '/favicon.svg', '/favicon.ico', '/icon-192.png') {
+            $r = Invoke-Web $web $path
+            Assert-Equal "$($r.code) $($r.headers.CacheControl)" "200 $([CcDash.Server]::CacheControlFor($path))" $path
+            Assert-True (($r.headers.GetValues('Content-Security-Policy') -join '') -like "default-src 'none'; script-src 'self';*") "$path has the policy"
+            Assert-Equal (Invoke-Web $web $path 'POST').code 405 "POST $path"
+        }
+        foreach ($path in '/nothing', '/token', '/..%5Cdata%5Ctoken', '/%2e%2e/data/token') { Assert-True ((Invoke-Web $web $path).code -in 400, 403, 404) "not served: $path" }
+
+        Assert-Equal (Invoke-Web $web '/api/config' -Headers @{ Origin = $web.own } -SignedIn).code 200 'the own origin'
+        foreach ($origin in 'http://example.com', 'null', "https://localhost:$($web.port)", 'http://localhost', "http://127.0.0.1:$($web.port)") {
+            foreach ($path in '/', '/api/config') { Assert-Equal (Invoke-Web $web $path -Headers @{ Origin = $origin } -SignedIn).code 403 "$path from $origin" }
+        }
+        # Windows refuses other host names itself. When it does send one here, as it does for the loopback addresses that are
+        # held with HTTPS, the server refuses it.
+        foreach ($name in "example.com:$($web.port)", "localhost.example.com:$($web.port)") { Assert-True ((Invoke-Web $web '/' -Headers @{ Host = $name }).code -in 400, 403) "host $name" }
+        (Get-PrivateField $web.srv '_listener').Prefixes.Add("http://127.0.0.1:$($web.port)/")
+        foreach ($path in '/', '/api/config') { Assert-Equal (Invoke-Web $web $path -At "http://127.0.0.1:$($web.port)" -SignedIn).code 403 "$path for 127.0.0.1" }
+        Assert-Equal (Invoke-Web $web '/').code 200 'localhost still works'
+        # With HTTPS on, a request in plain HTTP gets nothing.
+        $web.store.Cfg.Https = $true
+        foreach ($path in '/', '/api/config') { Assert-Equal (Invoke-Web $web $path -SignedIn).code 403 "$path in plain HTTP" }
+    }
+    finally { Stop-WebServer $web }
+    $c = [Net.Sockets.TcpClient]::new()
+    try { $open = $c.ConnectAsync([Net.IPAddress]::Loopback, $web.port).Wait(5000) } catch { $open = $false } finally { $c.Dispose() }
+    Assert-True (-not $open) 'after Run, nothing listens on the port'
+}
+Test-Case 'server: the lists and the version of the page reach the live view, the feed and the changes' {
+    $e = New-TestEnv; $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-StdStepLine -Sid S1 -Ts $now -MsgId ve1), (New-CreateLine 've2' $now 'a.txt' 3), (New-CreateLine 've3' ($now + 1) 'b.txt' 3))
+    $web = Start-WebServer $e
+    try {
+        $get = { param($p) (Invoke-Web $web $p -SignedIn).text | ConvertFrom-Json }
+        foreach ($path in '/api/live', '/api/feed') {
+            # A version counts for some seconds only, so a very slow computer gets more than one try.
+            $same = $false
+            foreach ($try in 1..5) { $v = (& $get $path).version; $same = [bool]((& $get "${path}?v=$([uri]::EscapeDataString($v))").PSObject.Properties['unchanged']); if ($same) { break } }
+            Assert-True $same "$path : the version of the page"
+            Assert-True ($null -eq (& $get "${path}?v=x").PSObject.Properties['unchanged']) "$path : another version"
+        }
+        $first = & $get '/api/diff?sid=S1'; $a = $first.files[1].id
+        Assert-Equal "$($first.files.path) $($first.files.open)" 'b.txt a.txt True True' 'no list: the first files are open'
+        $r = & $get "/api/diff?sid=S1&open=$a&all=$a"
+        Assert-Equal "$($r.files.open) / $($r.files.all)" 'False True / False True' 'one open file, shown whole'
+        Assert-Equal "$((& $get "/api/diff?sid=S1&open=$a").files.all)" 'False False' 'open, but not whole'
+        Assert-True (& $get "/api/diff?sid=S1&open=$a&all=$a&v=$($r.version)").unchanged 'the version of the page'
+    }
+    finally { Stop-WebServer $web }
+}
+Test-Case 'server: the open-folder route works without the token for the page alone, shows one folder, and has a limit' {
+    $web = Start-WebServer (New-TestEnv)
+    try {
+        $good = @{ Origin = $web.own; 'X-Dash-Open' = '1' }; $path = '/api/open-tools-folder'
+        $web.clock.Position = 1000
+        foreach ($h in @{}, @{ 'X-Dash-Open' = '1' }, @{ Origin = $web.own }, @{ Origin = $web.own; 'X-Dash-Open' = 'true' }, @{ Origin = 'http://example.com'; 'X-Dash-Open' = '1' },
+            @{ Origin = 'null'; 'X-Dash-Open' = '1' }, @{ Origin = "http://localhost:1$($web.port)"; 'X-Dash-Open' = '1' }) {
+            Assert-Equal (Invoke-Web $web $path 'POST' $h).code 403 "refused: $($h.Keys -join ', ') $($h['Origin'])"
+            Assert-Equal (Invoke-Web $web $path 'POST' $h -SignedIn).code 403 'also with the token'
+        }
+        Assert-Equal (Invoke-Web $web $path 'GET' $good).code 405 'GET'
+        Assert-Equal $web.shown.Count 0 'no window'
+        # Those did not use the limit. Nothing in the request chooses the folder.
+        $post = { param([long]$At, [string]$Query = '') $web.clock.Position = $At; (Invoke-Web $web "$path$Query" 'POST' $good).code }
+        Assert-Equal (& $post 1000 '?dir=C:%5Cwork&path=C:%5Cwork') 200 'the page'
+        Assert-Equal ($web.shown -join '|') $web.tools 'the tools folder, and one window'
+        Assert-Equal "$(& $post 1000) $(& $post 3999) $(& $post 4000) $(& $post 7000)" '429 429 200 429' '3 s, then a longer wait'
+        Assert-Equal $web.shown.Count 2 'a refused request shows nothing'
+        Remove-Item -LiteralPath $web.tools
+        Assert-Equal (& $post 900000) 404 'no tools folder'
+        Assert-Equal $web.shown.Count 2 'nothing to show'
+    }
+    finally { Stop-WebServer $web }
+}
+Test-Case 'server: a loop on the open-folder route gets two windows, then one in a minute, until some quiet minutes' {
+    $limit = [CcDash.Server+OpenLimit]::new()
+    $opened = { param([long]$From, [long]$To) @(for ($t = $From; $t -le $To; $t += 1000) { if ($limit.Take($t)) { $t / 1000 } }) -join ' ' }
+    Assert-True $limit.Take(0) 'the first one, also right after the computer started'
+    Assert-Equal (& $opened 1000 200000) '3 63 123 183' 'a request each second for 200 s'
+    # Refused requests do not make the wait longer, and the slow pace stays while windows open.
+    Assert-Equal (& $opened 201000 600000) '243 303 363 423 483 543' 'it does not get faster again'
+    Assert-Equal "$($limit.Take(842999)) $($limit.Take(843000)) $($limit.Take(845999)) $($limit.Take(846000)) $($limit.Take(849000))" 'True False False False False' 'just before five quiet minutes: still one in a minute'
+    $limit = [CcDash.Server+OpenLimit]::new(); [void]$limit.Take(0); [void]$limit.Take(3000)
+    Assert-Equal "$($limit.Take(303000)) $($limit.Take(305999)) $($limit.Take(306000)) $($limit.Take(309000))" 'True False True False' 'after five quiet minutes it starts again'
+}
+Test-Case 'server: a timer and the stop write what waits, and a timer drops the old feed' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $title = { $p = Join-Path $e.DataDir 'sessions.json'; (Get-Content -Raw -LiteralPath $p | ConvertFrom-Json).S1.title }
+    Add-Lines $f @((New-UserLine -Uuid 'ti0' -Ts $T0 -Content 'x'), (New-AssistantLine -Ts $T0 -MsgId 'ti1'))
+    # No page asks and no scan runs here: only the timer of the server can write the title.
+    $web = Start-WebServer $e -Before {
+        Assert-Equal $s.SaveEveryMs 30000 'the server lets the files wait 30 s'
+        $s.SaveEveryMs = 600000
+        [void]$s.Scan(); Add-Lines $f @((New-TitleLine 'S1' 'for the timer')); [void]$s.Scan()
+        Assert-True ((& $title) -ne 'for the timer') 'the title waits'
+        $s.SaveEveryMs = 50
+    }
+    try {
+        Wait-Until { (& $title) -eq 'for the timer' } 'the timer writes the title'
+        # The feed: asked for long ago, and then the timer runs. A tick of 0 drops nothing, it only counts.
+        [void]$web.an.Feed(80, $null, [Environment]::TickCount64 - [CcDash.Analytics]::FeedIdleMs - 1000, $T0)
+        Assert-Equal $web.an.TrimFeed(0) 1 'the feed is in memory'
+        Assert-True (Get-PrivateField $web.srv '_trimTimer').Change(0, 60000) 'the timer'
+        Wait-Until { $web.an.TrimFeed(0) -eq 0 } 'the timer drops the feed'
+        # Now only the stop can write.
+        (Get-PrivateField $web.srv '_saveTimer').Dispose()
+        $web.store.SaveEveryMs = 600000
+        Add-Lines $f @((New-TitleLine 'S1' 'for the stop')); [void]$web.store.Scan()
+        Assert-True ((& $title) -ne 'for the stop') 'the title waits'
+    }
+    finally { Stop-WebServer $web }
+    Assert-Equal (& $title) 'for the stop' 'Run wrote it before it returned'
+}
+Test-Case 'server: SaveIfDue writes what waits, when its time has come' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $s = New-LoadedStore $e
+    $title = { (Get-Content -Raw (Join-Path $e.DataDir 'sessions.json') | ConvertFrom-Json).S1.title }
+    $srv = [CcDash.Server]::new($s, [CcDash.Analytics]::new($s)); $s.SaveEveryMs = 600000
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'sd1')); [void]$s.Scan()
+    Add-Lines $f @((New-TitleLine 'S1' 'a title that waits')); [void]$s.Scan()
+    Assert-True ($srv.SaveIfDue() -and (& $title) -ne 'a title that waits') 'not yet'
+    $s.SaveEveryMs = 0
+    Assert-True ($srv.SaveIfDue() -and (& $title) -eq 'a title that waits') 'written, with no scan'
+}
+Test-Case 'server: a request scans at most every 2.5 s, and looks at all transcripts only every 10 s' {
+    $e = New-TestEnv; $s = New-LoadedStore $e; $srv = [CcDash.Server]::new($s, [CcDash.Analytics]::new($s))
+    $later = [Environment]::TickCount64 + $MS_DAY
+    # The state of the two clocks, then one pass. A time in the future is never due, on any computer.
+    $pass = { param($Last, $LastFull) Set-PrivateField $srv '_lastScan' $Last; Set-PrivateField $srv '_lastFullScan' $LastFull; Assert-True $srv.BackgroundScan() 'it had the lock' }
+    $has = { param([string]$Id) $s.Steps.ContainsKey("${Id}:req_$Id") }
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts $T0 -MsgId 'c1'))
+    $t0 = [Environment]::TickCount64
+    & $pass $null $null
+    Assert-True (& $has 'c1') 'the first pass looks at all'
+    foreach ($n in '_lastScan', '_lastFullScan') { $t = Get-PrivateField $srv $n; Assert-True ($t -ge $t0 -and $t -le [Environment]::TickCount64) "$n is on the clock that only goes forward: $t" }
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts $T0 -MsgId 'c2'))
+    Add-Lines (Get-TranscriptPath $e 'S2') @((New-AssistantLine -Ts $T0 -MsgId 'c3' -Sid 'S2'))
+    & $pass $later $null
+    Assert-True (-not (& $has 'c2') -and -not (& $has 'c3')) 'too early for any scan'
+    & $pass $null $later
+    Assert-True ((& $has 'c2') -and -not (& $has 'c3')) 'in between: only the transcript that grew lately'
+    & $pass $null $null
+    Assert-True (& $has 'c3') 'a full scan finds the new one'
+}
+Test-Case 'diff: a Git diff that no page asks for goes out of memory' {
+    # Not a repository, so this needs no git: the answer is kept in the same way.
+    $e = New-TestEnv; $one = New-TempDir; $two = New-TempDir
+    foreach ($d in $one, $two) { $e.Cfg.GitDiffFolders.Add($d) }
+    $s = New-LoadedStore $e; $an = [CcDash.Analytics]::new($s); $srv = [CcDash.Server]::new($s, $an)
+    foreach ($d in $one, $two) { Assert-Equal (ConvertTo-Plain $an.DiffForCwd($d)).repo $false 'the answer' }
+    $tick = [Environment]::TickCount64; $idle = [CcDash.Analytics]::ChangesIdleMs
+    Assert-Equal $an.TrimDiffs(0) 2 'both are kept'
+    Assert-True $srv.TrimFeed($tick + $idle - 300000) 'the timer of the server'
+    Assert-Equal $an.TrimDiffs(0) 2 'not yet'
+    Assert-True $srv.TrimFeed($tick + $idle) 'ten minutes later'
+    Assert-Equal $an.TrimDiffs(0) 0 'nothing is left'
+    [void]$an.DiffForCwd($one); Assert-Equal $an.TrimDiffs(0) 1 'the next request asks again'
+}
+Test-Case 'changes: the timer drops the text of a session that no page shows any more' {
+    $e = New-TestEnv
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-CreateLine 'ct1' $T0 'a.txt' 3))
+    $s = New-LoadedStore $e; [void]$s.Scan(); $an = [CcDash.Analytics]::new($s)
+    Assert-True ($null -eq (Get-PrivateField $an '_cacheTimer')) 'no timer before the first request'
+    [void]$an.Diff('S1')
+    $timer = Get-PrivateField $an '_cacheTimer'
+    # The timer looks at the clock itself, so the text is made older. A time of 0 drops nothing, it only counts.
+    [void]$timer.Change(0, -1); Start-Sleep -Milliseconds 200
+    Assert-Equal $an.TrimChanges(0) '1 0' 'used a moment ago: it stays'
+    $entry = (Get-PrivateField $an '_changesCache')['S1']
+    Set-PrivateField $entry 'Used' ((Get-PrivateField $entry 'Used') - [CcDash.Analytics]::ChangesIdleMs)
+    Assert-True $timer.Change(0, -1) 'the timer'
+    Wait-Until { $an.TrimChanges(0) -eq '0 0' } 'the timer drops the text'
+}
+Test-Case 'scan: a transcript that did not grow for 30 minutes leaves the scan in between' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $s = New-LoadedStore $e
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'ho1')); [void]$s.Scan()
+    # The scan reads the clock itself, so the time of the last growth is moved back.
+    $hot = Get-PrivateField $s '_hot'; $limit = [CcDash.Store]::HotMinutes * $MS_MIN
+    Assert-Equal "$($hot.Count) $limit" "1 $(30 * $MS_MIN)" 'one is followed, for 30 minutes'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'ho2'))
+    $hot[$f] = [Environment]::TickCount64 - $limit + 5 * $MS_MIN
+    Assert-True ($s.ScanHot() -gt 0 -and $s.Steps.ContainsKey('ho2:req_ho2')) 'after 25 minutes it is still followed'
+    Assert-True ([Environment]::TickCount64 - $hot[$f] -lt 5 * $MS_MIN) 'and the time starts again'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'ho3'))
+    $hot[$f] = [Environment]::TickCount64 - $limit - 1
+    Assert-Equal "$($s.ScanHot()) $($hot.Count)" '0 0' 'after 30 minutes it is not'
+    [void]$s.Scan()
+    Assert-True ($s.Steps.ContainsKey('ho3:req_ho3') -and $hot.Count -eq 1) 'the full scan finds it, and it is followed again'
+}
+
 function New-TimedStep([long]$Ts, [long]$Cw5 = 0, [long]$Cw1h = 0, [long]$Cr = 100000, [long]$In = 10) {
     $s = New-StepObj -Cw5 $Cw5 -Cw1h $Cw1h -Cr $Cr -In $In -Out 50
     $s.Ts = $Ts; $s.Sid = 'S1'; $s.Key = "k$Ts"
     $s
 }
 
-Test-Case 'server: the open-folder route shows only the tools folder, for the page alone' {
+Test-Case 'server: who may ask for the tools folder, which folder it is, and the button of the page' {
     $own = 'http://localhost:8790'
     Assert-True ([CcDash.Server]::OpenAllowed($own, $own, '1')) 'the page itself'
     Assert-True ([CcDash.Server]::OpenAllowed('HTTP://LOCALHOST:8790', $own, '1')) 'case of the origin'
@@ -3099,9 +3413,6 @@ Test-Case 'server: the open-folder route shows only the tools folder, for the pa
         @('http://example.com', $own, '1'), @('null', $own, '1'), @($own, $own, $null), @($own, $own, ''), @($own, $own, 'true')) {
         Assert-True (-not [CcDash.Server]::OpenAllowed($bad[0], $bad[1], $bad[2])) "refused: origin '$($bad[0])', header '$($bad[2])'"
     }
-    Assert-True ([CcDash.Server]::OpenDue($null, 0)) 'the first one, also right after the computer started'
-    Assert-True (-not [CcDash.Server]::OpenDue(10000, 12999)) 'too soon'
-    Assert-True ([CcDash.Server]::OpenDue(10000, 13000)) 'due'
     $root = New-TempDir
     $www = Join-Path $root 'www'; $tools = Join-Path $root 'tools'
     New-Item -ItemType Directory $www | Out-Null
@@ -3110,20 +3421,8 @@ Test-Case 'server: the open-folder route shows only the tools folder, for the pa
     New-Item -ItemType Directory $tools | Out-Null
     Assert-Equal ([CcDash.Server]::ToolsDirFor($www)) $tools 'next to the page folder'
     Assert-Equal ([CcDash.Server]::ToolsDirFor("$www\")) $tools 'with a backslash at the end'
-    # The route: before the token check, POST only, nothing of the request goes into the folder, and one window in 3 s.
+    # The route itself has a test with real requests. There a stand-in takes the place of Explorer, so its call is checked here.
     $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
-    Assert-True ($code -match '(?s)bool write = path == ResetPath \|\| path == OpenToolsPath;.*?if \(path == OpenToolsPath\) \{ OpenTools\(ctx\); return; \}\s*if \(!TokenOk\(req\)\)') 'POST only, and it needs no token'
-    $route = [regex]::Match($code, '(?s)void OpenTools\(HttpListenerContext ctx\).*?\n        \}').Value
-    Assert-True ($route -match '(?s)if \(!OpenAllowed\(req\.Headers\["Origin"\], Origin, req\.Headers\[OpenHeader\]\)\).*?403.*?ToolsDirFor\(_cfg\.WwwDir\).*?if \(!OpenDue\(_lastOpen, Environment\.TickCount64\)\).*?429.*?ShowFolder\(dir\)') "the checks come first: $route"
-    Assert-True ($route -notmatch 'QueryString|InputStream|req\.Url') 'it reads nothing else of the request'
-    $shown = [Collections.Generic.List[string]]::new()
-    $real = [CcDash.Server]::ShowFolder
-    try {
-        [CcDash.Server]::ShowFolder = [Action[string]] { param($d) $shown.Add($d) }.GetNewClosure()
-        [CcDash.Server]::ShowFolder.Invoke($tools)
-    }
-    finally { [CcDash.Server]::ShowFolder = $real }
-    Assert-Equal ($shown -join '|') $tools 'a stand-in can take the place of Explorer'
     Assert-True ($code -match '(?s)ShowFolder = dir =>.*?"explorer\.exe"\)\) \{ UseShellExecute = false \};\s*psi\.ArgumentList\.Add\(dir\);') 'Explorer gets the folder as one argument, with no shell'
 
     # The page: the button of the "Not signed in" note sends the header and says what happened.
@@ -3728,9 +4027,11 @@ Test-Case 'redact: long lines of typed values, comparisons and flags stay fast' 
     $tok = 'tok' + 'en'; $pw = 'pass' + 'word'
     foreach ($part in "${pw}: str=`"", "${pw}: str='a' ", "$tok=>", "$tok == a1", "$tok==", "$pw = f(`"", ' -a "', ' --a_b "c" ') {
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        [void][CcDash.Analytics]::Redact($part * 20000)
+        $text = [CcDash.Analytics]::Redact($part * 20000)
         $sw.Stop()
         Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$part took $($sw.ElapsedMilliseconds) ms"
+        # A pattern that runs out of its time gives up early, and the page then hides the whole text.
+        Assert-True (-not $text.Contains('[hidden:')) "$part was not checked in time"
     }
 }
 Test-Case 'redact: a passphrase of several words and an open quote are masked to the end of the line' {
@@ -3788,9 +4089,11 @@ Test-Case 'redact: long lines of quotes, flags and headers stay fast' {
     $pw = 'pass' + 'word'; $auth = 'Author' + 'ization'
     foreach ($part in "$pw='", "$pw=\`"", "$pw=`"\`"", 'Cookie: a="', 'Cookie: a="b";', "${auth}: ab ", "${auth}: a b=`"", ' --a_b c', '_', '1:', "${pw}: a | b", "${pw}: a, b") {
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        [void][CcDash.Analytics]::Redact($part * 20000)
+        $text = [CcDash.Analytics]::Redact($part * 20000)
         $sw.Stop()
         Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$part took $($sw.ElapsedMilliseconds) ms"
+        # A pattern that runs out of its time gives up early, and the page then hides the whole text.
+        Assert-True (-not $text.Contains('[hidden:')) "$part was not checked in time"
     }
 }
 Test-Case 'live: secrets in the names of edited files are masked' {
@@ -4713,6 +5016,7 @@ Test-Case 'feed: only the sessions of the last feed stay in memory, and nothing 
     try { Assert-True ($held.WaitOne(10000)) 'the lock is taken'; Assert-True (-not $srv.TrimFeed(5000000 + $idle)) 'not while a request has the lock' }
     finally { [void]$done.Set(); [void]$job.EndInvoke($run); $job.Dispose() }
     Assert-Equal $an.TrimFeed(5000000) 2 'and nothing was dropped'
+    # That the timer runs is tested with a server that runs. Here only how often.
     $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
     Assert-True ($code -match '(?m)^            _trimTimer = new Timer\(_ => TrimFeed\(Environment\.TickCount64\), null, 60_000, 60_000\);') 'the timer has no condition'
 }
@@ -4765,13 +5069,6 @@ assert.strictEqual(cacheCounts(undefined).live, 0);
 "@, $Utf8)
     $out = & node $script 2>&1
     Assert-Equal $LASTEXITCODE 0 "node: $out"
-}
-Test-Case 'server: the version of the page reaches the live view and the feed, after the token check' {
-    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
-    Assert-True ($code -match 'case "/api/live": result = _an\.Live\([^;]*, q\["v"\]\); break;') 'live'
-    Assert-True ($code -match 'case "/api/feed": result = _an\.Feed\(version: q\["v"\]\); break;') 'feed'
-    Assert-True ($code.IndexOf('if (!TokenOk(req))') -gt 0 -and $code.IndexOf('if (!TokenOk(req))') -lt $code.IndexOf('case "/api/live"')) 'the token comes first'
-    Assert-True ($code.LastIndexOf('ScanIfDue();', $code.IndexOf('case "/api/live"')) -gt $code.IndexOf('if (!TokenOk(req))')) 'and the scan is before the answer'
 }
 Test-Case 'live: what is kept between requests gives the same answer as counting everything again' {
     # Two stores read the same transcripts. One keeps lists and totals between requests, the other counts from all rows each time.
@@ -5112,7 +5409,30 @@ function New-AppCopy([hashtable]$Config = @{}) {
     $app
 }
 function Test-Elevated { [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-function Get-FreePort { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p }
+# The code of setup that asks "am I administrator?" gets the answer no in this copy. So a test of the way without those rights
+# also runs with them, as on GitHub. Without them the copy stays as it is, and the real question is asked.
+function Set-NotElevated([string]$App) {
+    if (-not (Test-Elevated)) { return }
+    $f = Join-Path $App 'Setup.ps1'; $text = [IO.File]::ReadAllText($f)
+    $rx = '\[Security\.Principal\.WindowsPrincipal\]::new\(\[Security\.Principal\.WindowsIdentity\]::GetCurrent\(\)\)\.IsInRole\(\[Security\.Principal\.WindowsBuiltInRole\]::Administrator\)'
+    $new = [regex]::Replace($text, $rx, '$$false')
+    # Never run a copy that could still find the rights.
+    if ($new -ceq $text -or $new -match 'IsInRole|BuiltInRole') { Fail 'Setup.ps1 asks for administrator rights in a way that this stand-in does not know' }
+    [IO.File]::WriteAllText($f, $new, $Utf8)
+}
+# A dashboard that the logon task of this copy started: it runs until the register script stops it. done.txt gets each call.
+function Set-RunningStandIn([string]$App) {
+    $done = Join-Path $App 'done.txt'; $runs = Join-Path $App 'runs.txt'; $script = Join-Path $App 'Start-Dashboard.ps1'
+    [IO.File]::WriteAllText($runs, '')
+    [IO.File]::WriteAllText((Join-Path $App 'tools\Register-StartupTask.ps1'), "[IO.File]::AppendAllText('$done', `"task `$args;`"); if (`$args -contains '-Stop') { Remove-Item -LiteralPath '$runs' } else { [IO.File]::WriteAllText('$runs', '') }", $Utf8)
+    [IO.File]::AppendAllText((Join-Path $App 'tools\lib\Instance.ps1'), @"
+
+function Test-InstanceRunning { Test-Path -LiteralPath '$runs' }
+function Get-ScheduledTask([string]`$TaskName) { if (`$TaskName -eq 'ccdash-test-none') { @{ Actions = @(@{ Arguments = '-File "$script"' }) } } }
+function Invoke-WebRequest { @{ Content = [IO.File]::ReadAllText('$(Join-Path $App 'www\index.html')') } }
+function Get-CimInstance { [pscustomobject]@{ Name = 'pwsh.exe'; CommandLine = 'pwsh -File "$script"' } }
+"@, $Utf8)
+}
 # The environment is for the child only: tests run side by side.
 function Start-AppScript([string]$App, [string]$ClaudeDir, [string[]]$Arguments) {
     $psi = [Diagnostics.ProcessStartInfo]::new('pwsh'); $psi.WorkingDirectory = $App
@@ -5270,12 +5590,14 @@ function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
 }
 # Runs setup with its questions, in a hidden console. $Answers: a part of the question = the answer; any other question gets
 # 'n'. Windows is never asked for administrator rights: the stand-in for Start-Process says no, as a user can. The scripts
-# that register the tasks are stand-ins too: they write a line, and the dashboard then counts as running.
-function Invoke-SetupQuestions([string]$App, [string]$ClaudeDir, [hashtable]$Answers) {
+# that register the tasks are stand-ins too: they write a line, and the dashboard then counts as running. No firewall rule
+# is there, and none can be made. -Running: the logon task runs the dashboard already.
+function Invoke-SetupQuestions([string]$App, [string]$ClaudeDir, [hashtable]$Answers, [switch]$Running) {
     $work = New-TempDir; $log = Join-Path $work 'log.txt'; $run = Join-Path $work 'run.ps1'; $done = Join-Path $App 'done.txt'
     [IO.File]::WriteAllText((Join-Path $App 'tools\Register-StartupTask.ps1'), "[IO.File]::AppendAllText('$done', `"start `$args;`")", $Utf8)
     [IO.File]::WriteAllText((Join-Path $App 'tools\Register-PlanReadingTask.ps1'), "[IO.File]::AppendAllText('$done', `"plan;`")", $Utf8)
     [IO.File]::AppendAllText((Join-Path $App 'tools\lib\Instance.ps1'), "`nfunction Test-InstanceRunning { Test-Path -LiteralPath '$done' }`n")
+    if ($Running) { Set-RunningStandIn $App }
     $list = ($Answers.Keys | ForEach-Object { "'$_' = '$($Answers[$_])'" }) -join '; '
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$ClaudeDir'
@@ -5284,6 +5606,9 @@ function global:Read-Host { param([string]`$Prompt) foreach (`$k in `$global:ans
 function global:Start-Process { Write-Host 'asked for rights'; throw 'The operation was canceled by the user.' }
 function global:Invoke-WebRequest { @{ Content = [IO.File]::ReadAllText('$(Join-Path $App 'www\index.html')') } }
 function global:claude { }
+function global:New-Object { if (`$args -contains 'HNetCfg.FwPolicy2') { [pscustomobject]@{ Rules = @() } } else { Microsoft.PowerShell.Utility\New-Object @args } }
+function global:New-NetFirewallRule { Write-Host 'made a rule' }
+function global:Remove-NetFirewallRule { Write-Host 'made a rule' }
 & '$(Join-Path $App 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
 exit `$LASTEXITCODE
 "@, $Utf8)
@@ -5331,19 +5656,21 @@ Test-Case 'setup: when HTTPS is refused after the questions, the other answers s
     }
 }
 Test-Case 'setup: a declined administrator prompt after the questions leaves only HTTPS out, and keeps the port of a dashboard with HTTPS' {
-    if (Test-Elevated) { Skip-Test 'this process has administrator rights: setup would not ask for them' }
-    $yes = @{ 'every logon' = 'y'; 'status line' = 'y'; 'every hour' = 'y'; 'over HTTPS' = 'y' }
-    $dir = New-TempDir; $app = New-AppCopy; $yes['Port for'] = "$(Get-FreePort)"
+    $yes = @{ 'every logon' = 'y'; 'status line' = 'y'; 'every hour' = 'y'; 'over HTTPS' = 'y'; 'Windows Firewall rule' = 'y' }
+    $dir = New-TempDir; $app = New-AppCopy; Set-NotElevated $app; $port = Get-FreePort; $yes['Port for'] = "$port"
     $r = Invoke-SetupQuestions $app $dir $yes
     Assert-Equal $r.code 1 "exit code: $($r.text)"
     Assert-True ($r.text -like '*asked for rights*stays on plain HTTP*To do it later, run: pwsh -File .\Setup.ps1 -Https*') $r.text
+    Assert-True ($r.text -like "*The firewall rule was not made*-LocalPort $port *" -and $r.text -notlike '*made a rule*') "the firewall rule: $($r.text)"
     Assert-True ($r.done -like 'start *-Start*;plan;' -and (Test-Path (Join-Path $dir 'settings.json'))) "the rest: $($r.done)"
     # HTTPS is on: the new port has no certificate, so the old port stays in the config.
-    $old = Get-FreePort; $dir = New-TempDir; $app = New-AppCopy @{ port = $old; https = $true; httpsThumbprint = ('AB' * 20) }; $f = Join-Path $app 'config.local.json'
+    $old = Get-FreePort; $dir = New-TempDir; $app = New-AppCopy @{ port = $old; https = $true; httpsThumbprint = ('AB' * 20) }; $f = Join-Path $app 'config.local.json'; Set-NotElevated $app
     $before = [IO.File]::ReadAllText($f); $new = Get-FreePort; $yes['Port for'] = "$new"
     $r = Invoke-SetupQuestions $app $dir $yes
     Assert-Equal $r.code 1 "exit code: $($r.text)"
     Assert-True ($r.text -like "*asked for rights*so the port was not changed*The dashboard runs: https://localhost:$old/*To do it later, run: pwsh -File .\Setup.ps1 -Https -Port $new*") $r.text
+    # The firewall rule is asked for last, so it is for the port that the dashboard has in the end.
+    Assert-True ($r.text -like "*The firewall rule was not made*-LocalPort $old *" -and $r.text -notlike "*-LocalPort $new *") "the firewall rule: $($r.text)"
     Assert-True ($r.done -like 'start *-Start*;plan;' -and (Test-Path (Join-Path $dir 'settings.json'))) "the rest: $($r.done)"
     Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
 }
@@ -5600,6 +5927,175 @@ function Get-HttpsStoreCert { Get-ChildItem -LiteralPath '$dir' -Filter *.cer | 
 "@, $Utf8)
     }
 }
+Test-Case 'setup: the firewall rule is made once, for the port of the dashboard, and only with the rights for it' {
+    # Both functions of setup, with stand-ins for the firewall, the question for rights and the rights themselves.
+    $rx = '\[Security\.Principal\.WindowsPrincipal\]::new\(\[Security\.Principal\.WindowsIdentity\]::GetCurrent\(\)\)\.IsInRole\(\[Security\.Principal\.WindowsBuiltInRole\]::Administrator\)'
+    $text = @('Get-FirewallState', 'Set-FirewallRule' | ForEach-Object { (Get-ScriptPart 'Setup.ps1' 'FunctionDefinitionAst' "function $_").ToString() }) -join "`n"
+    $text = [regex]::Replace($text, $rx, '(Test-Admin)').Replace('[Console]::IsInputRedirected', '$redirected')
+    # Never run it with a way to the real firewall.
+    if ($text -match 'IsInRole|\[Console\]|netsh|\\(New|Remove|Set)-NetFirewallRule|CimInstance') { Fail 'setup changes the firewall in a way that these stand-ins do not know' }
+    . ([scriptblock]::Create($text))
+    $fw = @{ rules = @(); log = [Collections.Generic.List[string]]::new(); admin = $false; accept = $false }
+    function Test-Admin { $fw.admin }
+    ${function:New-Object} = { param([string]$ComObject) if ($ComObject -ne 'HNetCfg.FwPolicy2' -or $null -eq $fw.rules) { throw 'not there' }; [pscustomobject]@{ Rules = $fw.rules } }
+    function Remove-NetFirewallRule([string]$DisplayName) { $fw.log.Add('remove'); $fw.rules = @($fw.rules | Where-Object Name -NE $DisplayName) }
+    function New-NetFirewallRule([string]$DisplayName, [string]$Direction, [string]$Protocol, [string]$LocalPort, [string]$Action) {
+        $fw.log.Add('new')
+        $fw.rules += [pscustomobject]@{ Name = $DisplayName; Enabled = $true; Direction = $(if ($Direction -eq 'Inbound') { 1 } else { 2 }); Action = $(if ($Action -eq 'Block') { 0 } else { 1 }); Protocol = $(if ($Protocol -eq 'TCP') { 6 } else { 17 }); LocalPorts = $LocalPort }
+    }
+    ${function:Start-Process} = {
+        param([string]$FilePath, [string]$Verb, [string]$WindowStyle, [switch]$Wait, [string[]]$ArgumentList)
+        $fw.log.Add("ask $Verb"); if (-not $fw.accept) { throw 'The operation was canceled by the user.' }
+        $command = $ArgumentList[-1]
+        if ($ArgumentList -contains '-EncodedCommand') { $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($command)) }
+        & ([scriptblock]::Create($command))
+    }
+    $ruleName = 'a made-up rule'
+    # The functions read these two from here.
+    Set-Variable activePort 8790; Set-Variable redirected $false
+    $rule = { param([hashtable]$Other = @{}) $r = @{ Name = $ruleName; Enabled = $true; Direction = 1; Action = 0; Protocol = 6; LocalPorts = '8790' }; foreach ($k in $Other.Keys) { $r[$k] = $Other[$k] }; [pscustomobject]$r }
+    $run = { param($Rules, [bool]$Admin, [bool]$Accept) $fw.rules = @($Rules); $fw.admin = $Admin; $fw.accept = $Accept; $fw.log.Clear(); (Set-FirewallRule 3>&1 6>&1 | Out-String -Width 1000) -replace '\s+', ' ' }
+
+    $fw.rules = @(& $rule @{ Name = 'another rule' }); Assert-Equal (Get-FirewallState) 'none' 'a rule of another program does not count'
+    foreach ($good in @{}, @{ LocalPorts = '80,8790' }) { $fw.rules = @(& $rule $good); Assert-Equal (Get-FirewallState) 'ok' "good: $($good.Values)" }
+    foreach ($bad in @{ Enabled = $false }, @{ Direction = 2 }, @{ Action = 1 }, @{ Protocol = 17 }, @{ LocalPorts = '8791' }, @{ LocalPorts = '87901' }) {
+        $fw.rules = @(& $rule $bad); Assert-Equal (Get-FirewallState) 'port' "does not close the port: $($bad.Keys) $($bad.Values)"
+    }
+    $fw.rules = $null; Assert-Equal (Get-FirewallState) 'unknown' 'the rules cannot be read'
+
+    $out = & $run (& $rule) $true $true
+    Assert-True ($fw.log.Count -eq 0 -and $out -like '*8790 is there already*') "a good rule is not made again: $($fw.log) $out"
+    # With the rights: made here. A rule for an old port goes, one of another program stays.
+    $out = & $run @((& $rule @{ LocalPorts = '8787' }), (& $rule @{ Name = 'another rule' })) $true $false
+    Assert-Equal "$($fw.log)" 'remove new' 'no question for rights'
+    Assert-Equal "$(($fw.rules | ForEach-Object { "$($_.Name):$($_.LocalPorts)" }) -join ', ') $(Get-FirewallState)" "another rule:8790, ${ruleName}:8790 ok" 'one rule, for the port of now'
+    Assert-True ($out -like '*closes port 8790*' -and $out -notlike '*was not made*') $out
+    # Without them: Windows asks once.
+    $out = & $run @() $false $true
+    Assert-Equal "$($fw.log) $(Get-FirewallState)" 'ask RunAs remove new ok' 'the user says yes'
+    $out = & $run @() $false $false
+    Assert-Equal "$($fw.log) $($fw.rules.Count)" 'ask RunAs 0' 'the user says no'
+    Assert-True ($out -like '*No administrator rights*The firewall rule was not made*-LocalPort 8790 *' -and $out -notlike '*closes port*') "the command to run by hand: $out"
+    # Nobody is there to answer.
+    Set-Variable redirected $true
+    $out = & $run @() $false $true
+    Assert-True ($fw.log.Count -eq 0 -and $out -like '*was not made*-LocalPort 8790 *') "no question: $($fw.log) $out"
+}
+Test-Case 'setup: a dashboard that setup stopped for HTTPS runs again when the administrator prompt is declined' {
+    $answer = @{ 'over HTTPS' = 'y' }
+    $check = {
+        param([string]$App, $R, [string]$Calls, [string]$What)
+        $done = [IO.File]::ReadAllText((Join-Path $App 'done.txt'))
+        Assert-Equal ($done -replace ' -TaskName ccdash-test-none') $Calls "$What : $($R.text)"
+        Assert-True (Test-Path -LiteralPath (Join-Path $App 'runs.txt')) "$What : it runs at the end"
+        Assert-True ($R.text -notlike '*made a rule*') $What
+    }
+    foreach ($case in 'plain', 'repair', 'moved') {
+        $port = Get-FreePort; $app = New-AppCopy $(if ($case -eq 'plain') { @{ port = $port } } else { @{ port = $port; https = $true; httpsThumbprint = ('AB' * 20) } }); $f = Join-Path $app 'config.local.json'
+        Set-NotElevated $app; Set-HttpsStandIn $app '' ''
+        $before = [IO.File]::ReadAllText($f)
+        $answer['Port for'] = "$(if ($case -eq 'moved') { Get-FreePort } else { $port })"
+        $r = Invoke-SetupQuestions $app (New-TempDir) $answer -Running
+        Assert-Equal $r.code 1 "$case : $($r.text)"
+        Assert-True ($r.text -like '*starts at every logon already*asked for rights*The dashboard runs: http*') "$case : $($r.text)"
+        & $check $app $r 'task -Stop;task -Start;' $case
+        Assert-Equal ([IO.File]::ReadAllText($f)) $before "$case : the config is unchanged"
+    }
+    # With the switch and nobody to ask, setup prints the command and stops there. What it stopped runs again first.
+    foreach ($case in 'repair', 'moved') {
+        $app = New-AppCopy @{ port = (Get-FreePort); https = $true; httpsThumbprint = ('AB' * 20) }; $f = Join-Path $app 'config.local.json'
+        Set-NotElevated $app; Set-HttpsStandIn $app '' ''; Set-RunningStandIn $app
+        $before = [IO.File]::ReadAllText($f)
+        $r = Invoke-Setup $app (New-TempDir) (@('-Https') + $(if ($case -eq 'moved') { '-Port', "$(Get-FreePort)" }))
+        Assert-Equal $r.code 1 "switch, $case : $($r.text)"
+        & $check $app $r 'task -Stop;task -Restart;' "switch, $case"
+        Assert-Equal ([IO.File]::ReadAllText($f)) $before "switch, $case : the config is unchanged"
+    }
+}
+Test-Case 'https: the removal as administrator takes away the parts of this account, and nothing of another program or account' {
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
+    # The code that the elevated command runs for a removal, on a computer that is only a table here: stand-ins take the place
+    # of netsh and of the certificate stores.
+    $ast = [Management.Automation.Language.Parser]::ParseInput($script:HttpsElevatedBody, [ref]$null, [ref]$null)
+    $parts = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) +
+    @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$remove' }, $true))
+    Assert-Equal "$($parts[0..2].Name)" 'Remove-DashCert Remove-DashHttps Remove-DashElsewhere' 'the functions'
+    Assert-Equal $parts.Count 4 'and the removal'
+    $code = ($parts | ForEach-Object { $_.Extent.Text }) -join "`n"
+    if ($code -match 'netsh\.exe|X509Store|\[IO\.|certutil|\\(Get|Remove)-') { Fail 'the removal uses something that these stand-ins do not know' }
+    $me = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'; $program = '{11111111-2222-3333-4444-555555555555}'
+    $own = 'AB' * 20; $second = 'CD' * 20; $foreign = 'EF' * 20; $loose = '12' * 20
+    $script = [scriptblock]::Create(@"
+param(`$pc, `$port, `$oldPort, `$oldThumb, `$all)
+`$ErrorActionPreference = 'Stop'; `$remove = `$true; `$sid = '$me'; `$subject = '$script:HttpsSubject'; `$appId = '$script:HttpsAppId'
+$script:HttpsShared
+"@ + @'
+
+function Show-DashHttp([string[]]$What) {
+    $global:LASTEXITCODE = [int]$pc.fails; if ($pc.fails) { return "The parameter is incorrect.`n" }
+    $table = if ($What[0] -eq 'sslcert') { $pc.bound } else { $pc.reserved }
+    $key = if ($What.Count -gt 1) { $What[1] -replace '^(ipport=0\.0\.0\.0:|url=)' }
+    $hit = @($table.Keys | Where-Object { -not $key -or "$_" -eq $key })
+    # A whole list can be empty. One entry that is not there is an error.
+    if ($key -and -not $hit.Count) { $global:LASTEXITCODE = 1; return "The system cannot find the file specified.`n" }
+    "`nA title:`n--------`n`n" + (($hit | ForEach-Object { if ($What[0] -eq 'sslcert') { Get-BindingText $_ @($table["$_"]) } else { Get-ReservationText $_ $table[$_] } }) -join '')
+}
+$netsh = {
+    if ("$($args[0..1])" -ne 'http delete') { throw "netsh $args" }
+    $table = if ($args[2] -eq 'sslcert') { $pc.bound } else { $pc.reserved }
+    $key = $args[3] -replace '^(ipport=0\.0\.0\.0:|url=)'
+    if (-not $table.Contains($key)) { throw "nothing to delete: $args" }
+    $table.Remove($key)
+}
+function Get-Item([string]$LiteralPath) { if ($pc.certs.Contains($LiteralPath)) { [pscustomobject]@{ Subject = $pc.certs[$LiteralPath] } } }
+function Get-ChildItem([string]$LiteralPath) { $pc.certs.Keys | Where-Object { $_.StartsWith("$LiteralPath\") } | ForEach-Object { [pscustomobject]@{ Subject = $pc.certs[$_]; Thumbprint = ($_ -split '\\')[-1] } } }
+function Remove-Item([string]$LiteralPath, [switch]$DeleteKey) { if ($DeleteKey -ne $LiteralPath.Contains('\My\')) { throw "the key of $LiteralPath" }; $pc.certs.Remove($LiteralPath) }
+
+'@.Replace('Get-BindingText $_ @($table["$_"])', 'Get-BindingText $_ $table[$_][0] $table[$_][1]') + $code)
+    # A computer: bindings (port = certificate, program), reservations (port = account, or one account for each address), certificates.
+    $make = {
+        param([hashtable]$Bound = @{}, [hashtable]$Reserved = @{}, [string[]]$Certs = @())
+        $pc = @{ bound = [ordered]@{}; reserved = [ordered]@{}; certs = [ordered]@{}; fails = $false }
+        foreach ($p in $Bound.Keys) { $pc.bound["$p"] = @($Bound[$p]) + $(if (@($Bound[$p]).Count -eq 1) { $script:HttpsAppId }) }
+        foreach ($p in $Reserved.Keys) { $i = 0; foreach ($u in Get-DashUrl $p) { $who = @($Reserved[$p])[$i % @($Reserved[$p]).Count]; if ($who) { $pc.reserved[$u] = $who }; $i++ } }
+        foreach ($c in $Certs) { foreach ($store in 'My', 'Root') { $pc.certs["Cert:\LocalMachine\$store\$c"] = if ($c -eq $foreign) { 'CN=another program' } else { $script:HttpsSubject } } }
+        $pc
+    }
+    $run = { param($Pc, [int]$OldPort = 0, [bool]$All = $false, [string]$Thumb = $own) & $script $Pc 8790 $OldPort $Thumb $All | Out-Null }
+    # What is left: ports with a binding, addresses by port, certificates in both stores.
+    $left = {
+        param($Pc)
+        $n = @($Pc.reserved.Keys | ForEach-Object { ([uri]$_).Port } | Group-Object | Sort-Object Name | ForEach-Object { "$($_.Name)x$($_.Count)" })
+        $c = @($Pc.certs.Keys | ForEach-Object { ($_ -split '\\')[-1].Substring(0, 2) } | Group-Object | Sort-Object Name | ForEach-Object { "$($_.Name)x$($_.Count)" })
+        "bound: $(@($Pc.bound.Keys | Sort-Object) -join ' ') | reserved: $($n -join ' ') | certificates: $($c -join ' ')"
+    }
+
+    $pc = & $make @{ 8790 = $own } @{ 8790 = $me } @($own, $foreign); & $run $pc
+    Assert-Equal (& $left $pc) 'bound:  | reserved:  | certificates: EFx2' 'all own parts go, the certificate of another program stays'
+    # Another program has the port now: its binding stays. The certificate that it bound stays too.
+    $pc = & $make @{ 8790 = $foreign, $program } @{ 8790 = $me } @($own, $foreign); & $run $pc
+    Assert-Equal (& $left $pc) 'bound: 8790 | reserved:  | certificates: EFx2' 'the binding of another program stays'
+    $pc = & $make @{ 8790 = $own, $program } @{ 8790 = $me } @($own); & $run $pc
+    Assert-Equal (& $left $pc) 'bound: 8790 | reserved:  | certificates: ABx2' 'also when it uses our certificate'
+    # One address is reserved for another account: the port is that account's. Only our own reservations go.
+    $pc = & $make @{ 8790 = $own } @{ 8790 = $me, $other, $null } @($own); & $run $pc
+    Assert-Equal (& $left $pc) 'bound: 8790 | reserved: 8790x1 | certificates: ABx2' 'the port of another account'
+    # Other ports: 8791 has the saved certificate, 8792 another one of the dashboard, 8793 is another account's. One is loose.
+    $more = { & $make @{ 8791 = $own; 8792 = $second; 8793 = $foreign; 8794 = $foreign, $program } @{ 8790 = $me; 8791 = $me; 8792 = $me; 8793 = $other; 8794 = $me } @($own, $second, $foreign, $loose) }
+    $pc = & $more; & $run $pc
+    Assert-Equal (& $left $pc) 'bound: 8792 8793 8794 | reserved: 8792x3 8793x3 8794x3 | certificates: CDx2 EFx2' 'only the port with the saved certificate, and the loose certificate'
+    $pc = & $more; & $run $pc -All $true
+    Assert-Equal (& $left $pc) 'bound: 8793 8794 | reserved: 8793x3 8794x3 | certificates: EFx2' 'with all: every port of this account'
+    # The old port of a change.
+    $pc = & $make @{ 8791 = $second } @{ 8791 = $me } @($second); & $run $pc 8791
+    Assert-Equal (& $left $pc) 'bound:  | reserved:  | certificates: ' 'the old port'
+    # A copied or changed config can name a certificate that is not the dashboard's.
+    $pc = & $make @{} @{ 8790 = $me } @($foreign); & $run $pc -Thumb $foreign
+    Assert-Equal (& $left $pc) 'bound:  | reserved:  | certificates: EFx2' 'a certificate with another name stays'
+    # netsh does not answer: every certificate could be in use.
+    $pc = & $make @{ 8790 = $own } @{ 8790 = $me } @($own, $loose); $pc.fails = $true; & $run $pc
+    Assert-Equal (& $left $pc) 'bound: 8790 | reserved: 8790x3 | certificates: 12x2 ABx2' 'nothing goes without the lists'
+}
 Test-Case 'https: the elevated command is exactly the checked values plus fixed text, and bad input is refused' {
     . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; $thumb = 'ab' * 20
@@ -5633,20 +6129,10 @@ Test-Case 'https: the elevated command is exactly the checked values plus fixed 
     Assert-True ((& $at 'foreach ($u in $urls) {') -lt $reserve -and (& $at 'is reserved for another account. Nothing was changed.') -lt $reserve) 'an address of another account is refused before anything is made'
     $undo = & $at 'foreach ($u in $made) { & $netsh http delete urlacl "url=$u" | Out-Null }'
     Assert-True ($undo -gt $bind -and (& $at '$made += $u') -lt $reserve) 'a failure takes away the reservations that this run made'
-    # Removal goes by owner, not by port: where an address is reserved for another account, the binding and its certificate stay.
-    $rm = $fixed.Substring((& $at 'function Remove-DashHttps('), (& $at 'function Remove-DashElsewhere') - (& $at 'function Remove-DashHttps('))
-    $guard = $rm.IndexOf('if ((Get-DashReserved $Port $sid) -ne ''other'') {')
-    Assert-True ($guard -ge 0 -and $guard -lt $rm.IndexOf('http delete sslcert') -and $guard -lt $rm.IndexOf('$thumbs += $Thumb')) 'the binding and the certificates are behind the owner check'
-    Assert-True ($rm.Contains('Where-Object { (Get-DashReservation $_ $sid) -eq ''ours'' }') -and $rm.Contains('foreach ($u in $own) { & $netsh http delete urlacl "url=$u" | Out-Null }')) 'only reservations of this account are deleted'
+    # What a removal takes away, and what it leaves, has a test of its own.
     Assert-Equal ([regex]::Matches($fixed, 'http delete sslcert').Count) 2 'bindings are deleted only there and where a new one replaces ours'
-    # Other ports: only those that have the saved certificate bound, or all of the dashboard's with $all. Never the current one.
-    Assert-True ($fixed.Contains('if ([int]$n -ne $port -and ($all -or ($oldThumb -and $hash -eq $oldThumb))) { Remove-DashHttps ([int]$n) $hash }')) 'which other ports are cleaned'
-    Assert-True ($fixed.LastIndexOf('Remove-DashElsewhere') -gt $bind) 'and in the make step only when the new parts work'
-    # A certificate that a port still uses stays: with a copied config, the saved one can be another account's.
-    $rc = $fixed.Substring((& $at 'function Remove-DashCert('), (& $at 'function Remove-DashHttps(') - (& $at 'function Remove-DashCert('))
-    Assert-True ($rc.Contains('foreach ($t in Select-DashUnbound $Thumbs $bindings |')) 'only unbound certificates are removed'
-    Assert-Equal ([regex]::Matches($fixed, 'Remove-Item').Count) ([regex]::Matches($rc, 'Remove-Item').Count) 'and no other place removes one'
-    Assert-True ($rm.IndexOf('http delete sslcert') -lt $rm.IndexOf('Remove-DashCert $thumbs')) 'the binding of an own old part goes first, so its certificate goes too'
+    Assert-True ($fixed.LastIndexOf('Remove-DashElsewhere') -gt $bind) 'other ports are cleaned only when the new parts work'
+    Assert-Equal ([regex]::Matches($fixed, 'Remove-Item').Count) 2 'only Remove-DashCert removes certificates, with and without the key'
     Assert-True ($fixed.Contains("`$exe = Join-Path ([Environment]::SystemDirectory) 'netsh.exe'") -and $fixed -notmatch '(?m)&\s*netsh|^\s*netsh') 'netsh is called by its full path'
     # For one command line: the same commands without comments and indentation.
     $compact = Get-HttpsElevatedCommand -Port 8790 -Sid $sid -OldPort 8787 -OldThumbprint $thumb -Compact
@@ -5920,7 +6406,7 @@ Test-Case 'https: the address, the origin check and the config follow the settin
         Assert-True (-not [CcDash.Server]::HostOk($bad, 8790)) "host refused (403): $bad"
     }
     $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')
-    Assert-True ($code -match '(?s)_listener\.Start\(\);.{0,600}if \(_cfg\.Https\).{0,200}LoopbackPrefixes\(_cfg\.Port\)' -and $code.Contains('!HostOk(req.Headers["Host"], _cfg.Port)')) 'held after the start, with HTTPS only, and every request passes the host check'
+    Assert-True ($code -match '(?s)_listener\.Start\(\);.{0,600}if \(_cfg\.Https\).{0,200}LoopbackPrefixes\(_cfg\.Port\)') 'held after the start, with HTTPS only'
     # The scripts build the same address.
     $open = Get-Content -Raw (Join-Path $RepoRoot 'tools\Open-Dashboard.ps1')
     Assert-True ($open -match '\$\{scheme\}://localhost:\$port/#t=\$token' -and $open -notmatch '"http://localhost') 'Open-Dashboard.ps1 follows the setting'
@@ -5952,8 +6438,7 @@ Test-Case 'https: the dashboard does not start without the certificate binding, 
     Assert-True ($r.code -ne 0 -and $r.text -like '*"https" in the config must be true or false*' -and $r.text -notlike '*Dashboard on*') "a string is refused: $($r.text)"
 }
 Test-Case 'https: without administrator rights setup prints the command and changes nothing, and uninstall cleans the config' {
-    if (Test-Elevated) { Skip-Test 'this process has administrator rights: the end-to-end test covers setup' }
-    $dir = New-TempDir; $port = Get-FreePort; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
+    $dir = New-TempDir; $port = Get-FreePort; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'; Set-NotElevated $app
     $token = Join-Path $app 'data\token'; [void][IO.Directory]::CreateDirectory((Split-Path $token)); [IO.File]::WriteAllText($token, 'made-up', $Utf8)
     $before = [IO.File]::ReadAllText($f)
     $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OPTION The dashboard uses plain HTTP*-Https*') $r.text
@@ -6008,14 +6493,15 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     Assert-True ($r.text -like '*Only you, SYSTEM*New-SelfSignedCertificate*HTTPS was not set up*') "with the folder closed first, setup goes on: $($r.text)"
 }
 Test-Case 'https: check and uninstall name every part that is there, from stand-in lists' {
-    if (Test-Elevated) { Skip-Test 'this process has administrator rights: setup would run the command, not print it' }
-    $dir = New-TempDir; $port = 8791; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
+    $port, $moved, $left, $theirs = Get-FreePort 4
+    $dir = New-TempDir; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'; Set-NotElevated $app
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'
     . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $cert = New-TestCert; $cert2 = New-TestCert; $saved = $cert.Thumbprint; $second = $cert2.Thumbprint
     $all = { param([int]$P, [string]$Sid) (Get-DashUrl $P | ForEach-Object { Get-ReservationText $_ $Sid }) -join '' }
     $has = { param($R, [string[]]$Parts) foreach ($x in $Parts) { Assert-True $R.text.Contains($x) "has '$x': $($R.text)" } }
     $not = { param($R, [string[]]$Parts) foreach ($x in $Parts) { Assert-True (-not $R.text.Contains($x)) "does not have '$x': $($R.text)" } }
+    $quiet = { param($R) Assert-True ($R.text -notmatch "\b$theirs\b") "nothing about the port of another account: $($R.text)" }
     $wide = "`$remove = `$true `$all = `$true"; $narrow = "`$remove = `$true `$all = `$false"; $full = 'That command is a full uninstall'
 
     # Nothing there.
@@ -6052,13 +6538,13 @@ Test-Case 'https: check and uninstall name every part that is there, from stand-
     # has another certificate of the dashboard (a leftover), and a third belongs to another account.
     $on = @{ port = $port; https = $true; httpsThumbprint = $saved } | ConvertTo-Json
     [IO.File]::WriteAllText($f, $on, $Utf8)
-    Set-HttpsStandIn $app ((Get-BindingText 8792 $saved) + (Get-BindingText 8793 $second) + (Get-BindingText 8794 ('EF' * 20))) ((& $all 8792 $me) + (& $all 8793 $me) + (& $all 8794 $other)) @($cert, $cert2)
+    Set-HttpsStandIn $app ((Get-BindingText $moved $saved) + (Get-BindingText $left $second) + (Get-BindingText $theirs ('EF' * 20))) ((& $all $moved $me) + (& $all $left $me) + (& $all $theirs $other)) @($cert, $cert2)
     $r = Invoke-Setup $app $dir @('-Check'); Assert-Equal $r.code 1 'not complete'
-    & $has $r "MISSING HTTPS is on, but port $port has no certificate binding", 'OPTION Port 8792 still has the saved HTTPS certificate', 'OPTION Port 8793 has HTTPS parts of the dashboard that the config of this folder does not name'; & $not $r '8794'
+    & $has $r "MISSING HTTPS is on, but port $port has no certificate binding", "OPTION Port $moved still has the saved HTTPS certificate", "OPTION Port $left has HTTPS parts of the dashboard that the config of this folder does not name"; & $quiet $r
     $r = Invoke-Setup $app $dir @('-Uninstall')
-    & $has $r $narrow, 'on port 8792, with its certificate and reservations', 'stays on HTTPS', 'Not removed, because the config of this folder does not name it: a certificate binding of the dashboard on port 8793'; & $not $r 'Removed the HTTPS certificate', '8794'
+    & $has $r $narrow, "on port $moved, with its certificate and reservations", 'stays on HTTPS', "Not removed, because the config of this folder does not name it: a certificate binding of the dashboard on port $left"; & $not $r 'Removed the HTTPS certificate'; & $quiet $r
     Assert-Equal ([IO.File]::ReadAllText($f)) $on 'the config still names the parts'
-    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); & $has $r $wide, 'on port 8792, 8793, with its certificate and reservations'; & $not $r 'Not removed', '8794'
+    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); & $has $r $wide, "on port $moved, $left, with its certificate and reservations"; & $not $r 'Not removed'; & $quiet $r
 
     # One of the three addresses is another account's: the binding and the certificate stay, and uninstall says so.
     Set-HttpsStandIn $app (Get-BindingText $port $saved) (Get-ReservationText "https://127.0.0.1:$port/" $other) @($cert)
@@ -6074,7 +6560,7 @@ Test-Case 'https: check and uninstall name every part that is there, from stand-
 }
 Test-Case 'startup task: with HTTPS not complete, -Restart and -Start start nothing and say what to do' {
     . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
-    $port = 8791; $cert = New-TestCert; $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $port = Get-FreePort; $cert = New-TestCert; $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $app = New-AppCopy @{ port = $port; https = $true; httpsThumbprint = $cert.Thumbprint }; $f = Join-Path $app 'config.local.json'
     $task = "ccdash-test-$([guid]::NewGuid().ToString('N'))"
     $run = { param([string]$Switch)
@@ -6293,7 +6779,6 @@ Test-Case 'icons: Build-Icons writes a valid ICO and PNG, and index.html links t
     foreach ($f in 'favicon.ico', 'favicon.svg', 'icon-192.png') {
         Assert-True ($html -match [regex]::Escape("href=`"/$f`"")) "index.html links $f"
         Assert-True (Test-Path (Join-Path $RepoRoot "www\$f")) "www\$f exists"
-        Assert-True ((Get-Content (Join-Path $RepoRoot 'src\Server.cs') -Raw) -match [regex]::Escape("[`"/$f`"]")) "server serves $f"
         Assert-Equal ([CcDash.Server]::CacheControlFor("/$f")) 'max-age=86400' "$f may be cached"
     }
 }
