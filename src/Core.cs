@@ -447,7 +447,12 @@ namespace CcDash
             {
                 var title = Title;
                 if (string.IsNullOrEmpty(title)) return AutoName;
-                if (!ReferenceEquals(_shownTitleOf, title)) { _shownTitle = Analytics.Redact(title); _shownTitleOf = title; }
+                if (!ReferenceEquals(_shownTitleOf, title))
+                {
+                    var shown = Analytics.Redact(title);
+                    if (shown == Analytics.UncheckedText) return shown;   // a busy moment: try again next time
+                    _shownTitle = shown; _shownTitleOf = title;
+                }
                 return _shownTitle;
             }
         }

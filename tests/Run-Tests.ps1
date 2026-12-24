@@ -2725,6 +2725,19 @@ Test-Case 'changes: a secret over the border of two checked parts stays masked' 
             Assert-Equal ($lines[$at..($at + 1)] + $lines[-3..-1] -join '|') "+after|+end 1|+end 700|+$name=[redacted]|+last" "${c} after ${rows}: the lines after"
         }
     }
+    # A list that is open at the border: every line stays, and no value shows.
+    foreach ($rows in 560, 580, 599) {
+        $e = New-TestEnv
+        $text = @(1..$rows | ForEach-Object { "row $_" }) + "$name = [" + @(1..100 | ForEach-Object { '  "made-up-value",' }) + ']' + @(1..300 | ForEach-Object { "it's $_" })
+        Add-Lines (Get-TranscriptPath $e 'S1') @((New-EditResultLine -Uuid 'bl1' -Ts $T0 -Result @{ type = 'create'; filePath = 'C:\work\alpha\k.txt'; content = $text -join "`n" }))
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        $an = [CcDash.Analytics]::new($s)
+        $id = (ConvertTo-Plain ($an.Diff('S1'))).files[0].id
+        $row = (ConvertTo-Plain ($an.Diff('S1', $id, $id))).files[0]
+        $lines = @($row.hunks[0].lines)
+        Assert-True (($lines -join "`n") -notmatch 'made-up') "list after ${rows}: no value"
+        Assert-Equal "$($row.notChecked) $($lines.Count) $($lines[$rows + 101]) $($lines[-1])" "False $($text.Count) +] +it's 300" "list after ${rows}: every line is there"
+    }
     # The same as one check of the whole text, also for a key with no end and a quote that never closes.
     foreach ($open in @(@($begin) + (& $body 900)), @("$name = `"never closed") + (& $body 900)) {
         $e = New-TestEnv
@@ -4585,16 +4598,55 @@ Test-Case 'redact: words after a secret word in a sentence or in code stay' {
     ) @("var sig = a + 'b' + c", "fetch(url, { credentials: 'omit', cache: 'no-store' })", "open http://localhost/#t=<$tok>``. Then go on", "var x_$tok = (function () {`n  var a = f('');`n})","the change-$pw form is broken", "function f(${pw}: string) {", "$tok = getToken()", "$tok = self.get_$tok()", "git commit -m `"add refresh-$tok handling`"",
         "this is non-$sec data only", "${pw}: str", "${tok}: Optional[str] = None", "$pw = null", "interface A { ${pw}: string; name: string }")
 }
+Test-Case 'redact: a value after a cast, an index, a comparison or in brackets is masked' {
+    $v = 'Qz7' * 4; $pw = 'pass' + 'word'; $tok = 'tok' + 'en'; $K = 'DB_' + 'PASS' + 'WORD'
+    Assert-Gone @(
+        "jwt$('Sec' + 'ret') := []byte(`"$v`")", "`$$pw = [string]`"$v`"", "$pw = (string) `"$v`"",
+        "$K=($v", "$K=(ab)$v", "$K=[ab]$v", "$K=$v(", "$K=$v()x", "$pw={$('x' * 600)$v}", "--$pw (ab)$v",
+        "var $pw = config[`"Password`"] ?? `"$v`";", "$tok = cfg[`"$tok`"] or `"$v`"", "$pw = os.environ.get(KEY, `"$v`")",
+        "const $tok = env.MODE === `"production`" ? `"$v`" : `"x`";", "const $tok = env.X`n  ?? `"$v`";",
+        "  ${pw}: env.$K ||`n    '$v',", "  ${pw}: env.X || 'ab, $v'", "--$tok = `"$v`""
+    ) $v
+    # A long list: up to the last line that a diff or a part of the changes panel can have.
+    $r = [CcDash.Analytics]::Redact("API_$($tok.ToUpper()) = [`n" + ("    `"$v`",`n" * 600) + "]`nlast")
+    Assert-True (-not $r.Contains($v) -and $r.EndsWith("]`nlast") -and $r.Split("`n").Count -eq 603) 'a long list'
+}
+Test-Case 'redact: a value in the line below its key is masked, also after words like private and try' {
+    $v = 'Qz7' * 4; $pw = 'pass' + 'word'; $tok = 'tok' + 'en'; $K = 'DB_' + 'PASS' + 'WORD'
+    Assert-Gone @(
+        "private static final String $K =`n    `"$v`";", "try this ${pw}:`n$v", "if you need the ${pw}:`n$v",
+        "const $tok =`n  `"$v==`";", "const $tok =`n  `"ab:$v`";", "$pw =`n$v==`n"
+    ) $v
+    # A changed statement over more lines: the removed line, and the added one.
+    Assert-Gone @(" const $tok = env.X ||`n`v  `"old`"`n`f  `"$v`"", " const $tok = a +`n`v  `"o1`" +`n`v  `"o2`"`n`f  `"n1`" +`n`f  `"$v`"") $v
+    Assert-Masked @() @("if ${pw}:`n    return x", "for x in ${tok}:`n    print(x)", "$K=`nOTHER=`nLAST=1", "{`"$pw`":`n`"name`": 1}")
+}
+Test-Case 'redact: key lines in quotes or comments, and more commands with a password, are masked' {
+    $v = 'Qz7' * 4; $pw = 'pass' + 'word'; $m = '[redacted]'; $b1 = 'Ab1+' * 16
+    $begin = '-----BEGIN ' + 'PRIVATE KEY-----'; $end = '-----END ' + 'PRIVATE KEY-----'
+    foreach ($t in "# $begin`n# $b1`n# $b1`nthe text after", "x =`n  `"$begin\n`" +`n  `"$b1\n`" +`n  `"Ab1=\n`"`nthe text after", "a`n# $b1`n# $end`nafter", "a`n  `"$b1\n`" +`n  `"$end`"`nafter") {
+        $r = [CcDash.Analytics]::Redact($t)
+        Assert-True (-not $r.Contains('Ab1') -and $r.EndsWith('after')) ($r -replace "`n", '\n')
+    }
+    Assert-Gone @(
+        "bash -c `"curl -u \`"admin:$v\`" https://example.com`"", "curl --proxy-user admin:$v https://example.com", "postgres://admin:12#$v@db.example.com/x",
+        "variable `"db_$pw`" {`n  type = string`n  default = `"$v`"`n}", "aws configure set aws_$('sec' + 'ret')_access_key $v", "dotnet user-secrets set `"Db:$pw`" `"$v`"",
+        "echo `"$v`" | docker login -u me --password-stdin", "echo $v | docker login -u me --password-stdin", "redis-cli -a $v ping", "REDISCLI_AUTH=$v"
+    ) $v
+    Assert-Masked @(, @("`v`$s = ConvertTo-$('Secure' + 'String') ```n`f    -String `"$v`" -AsPlainText", "`v`$s = ConvertTo-$('Secure' + 'String') ```n`f    -String $m -AsPlainText")) @(
+        'echo $CI_KEY | docker login -u me --password-stdin', 'aws configure set region eu-north-1', "variable `"region`" {`n  default = `"eu`"`n}")
+}
 Test-Case 'redact: long lines of the new shapes stay fast' {
     $pw = 'pass' + 'word'; $cts = 'ConvertTo-' + 'SecureString'; $b = 'Ab1+' * 16
     $parts = @("$pw = f(`"a`", ", "$pw = a or ", "$pw = [", "${pw}:`n  a: b`n", "${pw}: |`n", "**$pw**: ", "| $pw | a ", "x[`"$pw`"] = ", "'a', ", '"a","b",', "<$pw>", '<a>', "name: $pw value: ",
-        "$pw = '\'", "$pw = `"\`"", "$pw = `"`"`"", "$pw=a,b;c\d", "$cts -a ", ' -u a:b', ' -u "a:', 'mysql -p', 'curl -b a ', "$pw 'a' ", "set_$pw(", '://a:b/c', '://:', "$b`n", "$b ", 'a.b.c_d-', "$pw !=", "if ${pw}:`n  ",
+        "$pw = '\'", "$pw = `"\`"", "$pw = `"`"`"", "$pw=a,b;c\d", "$cts -a ", ' -u a:b', ' -u "a:', 'mysql -p', 'curl -b a ', "$pw 'a' ", "set_$pw(", '://a:b/c', '://:', ' -u a -p b', "env[`"$pw`"] ?? ", "$pw = (x", "$pw === ", "# $b`n", "variable `"$pw`" { ", "config set $pw ", '"a" | docker login ', "$b`n", "$b ", 'a.b.c_d-', "$pw !=", "if ${pw}:`n  ",
         '-----BEGIN ' + 'PRIVATE KEY-----', '-----END ' + 'PRIVATE KEY-----', '(', '[', '{', '"', "'", '`', '\', '=', ':', ', ', "`n")
     foreach ($part in $parts) {
         $text = $part * [int][Math]::Ceiling(200000 / $part.Length)
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        [void][CcDash.Analytics]::Redact($text)
+        $r = [CcDash.Analytics]::Redact($text)
         $sw.Stop()
+        Assert-True (-not $r.StartsWith('[hidden:')) "$($part -replace "`n", '\n') was not checked"
         Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$($part -replace "`n", '\n') took $($sw.ElapsedMilliseconds) ms"
     }
 }
