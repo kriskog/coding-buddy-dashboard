@@ -3672,7 +3672,7 @@ run({ ok: true, status: 200 }).then(function () { return run({ ok: false, status
     Assert-Equal $LASTEXITCODE 0 'node ran'
     $sent = 'POST /api/open-tools-folder {"X-Dash-Open":"1"} true -> '
     Assert-Equal $out[0] ($sent + 'Opened in Explorer. false') 'opened'
-    Assert-Equal $out[1] ($sent + 'It is open already. false') 'too soon'
+    Assert-Equal $out[1] ($sent + 'It was opened a moment ago. Try again in a minute. false') 'too soon'
     Assert-Equal $out[2] ($sent + 'Could not open the folder. false') 'refused'
     Assert-Equal $out[3] ($sent + 'Could not open the folder: the dashboard does not answer. false') 'no answer'
 }

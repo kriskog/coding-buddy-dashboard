@@ -440,7 +440,7 @@
     btn.disabled = true;
     note.textContent = '';
     return send('/api/open-tools-folder', { method: 'POST', headers: { 'X-Dash-Open': '1' }, cache: 'no-store' })
-      .then(function (r) { note.textContent = r.ok ? 'Opened in Explorer.' : r.status === 429 ? 'It is open already.' : 'Could not open the folder.'; })
+      .then(function (r) { note.textContent = r.ok ? 'Opened in Explorer.' : r.status === 429 ? 'It was opened a moment ago. Try again in a minute.' : 'Could not open the folder.'; })
       .catch(function () { note.textContent = 'Could not open the folder: the dashboard does not answer.'; })
       .then(function () { btn.disabled = false; });
   }

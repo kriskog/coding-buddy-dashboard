@@ -81,7 +81,7 @@ These steps do the same without `Setup.ps1`, and explain each part.
 
    After the first reply, check that `data\ratelimits.json` exists. `data\` is git-ignored, so the readings stay on this computer.
 
-6. Optional: put personal settings (port, budgets, weekly reset time) in `config.local.json`. It uses the same keys as `config.json` and git ignores it. Budgets and the reset time here are only used until the first plan reading. Restart the dashboard after a change.
+6. Optional: put personal settings (port, budgets, weekly reset time) in `config.local.json`. It uses the same keys as `config.json` and git ignores it. In `claudeDir`, `~` is your home folder, and a relative path is relative to the dashboard folder. Budgets and the reset time here are only used until the first plan reading. Restart the dashboard after a change.
 
 7. Optional, recommended: block the port in Windows Firewall, with `pwsh -File .\Setup.ps1 -Firewall` or by hand. See [Close the port to the network](privacy-and-security.md#close-the-port-to-the-network).
 
@@ -103,7 +103,7 @@ After that, open the dashboard signed in. The scheduled task starts it without a
 pwsh -File .\tools\Open-Dashboard.ps1
 ```
 
-It opens `http://localhost:8787/` with the token in the link, without printing the token. The page keeps the token, so after that a bookmark to `http://localhost:8787/` is enough in that browser. Run it again for each new browser or profile, and after a token rotation. With HTTPS on, the address is `https://localhost:8787/`.
+It opens `http://localhost:8787/` with the token in the link, without printing the token. The page keeps the token, so after that a bookmark to `http://localhost:8787/` is enough in that browser. Run it again for each new browser or profile, and after a token rotation. It finds the dashboard also when it was started with `-Port`. With HTTPS on, the address is `https://localhost:8787/`.
 
 To pick the browser, add `-Browser edge`, `chrome`, `firefox`, `waterfox`, or the full path to a browser's `.exe` (for any other browser). To make a browser the default for this script and for `Start-Dashboard.ps1`, set `"browser"` in `config.local.json`, for example `"browser": "waterfox"`. Empty or `default` uses the system default browser.
 
@@ -130,6 +130,8 @@ Only one instance can run per data directory. Stop the scheduled one first (`pws
 | Start again | `Start-ScheduledTask "Coding Buddy Dashboard ($env:USERNAME)"` |
 | Show status | `Get-ScheduledTask "Coding Buddy Dashboard ($env:USERNAME)" \| Get-ScheduledTaskInfo` |
 | Remove | `pwsh -File .\tools\Register-StartupTask.ps1 -Unregister` |
+
+`-Restart` needs the logon task: without it, nothing is stopped. The register scripts do not change a task that runs the dashboard of another folder.
 
 A task from version 1.0.1 or older has the name without the user name: `Coding Buddy Dashboard`. The scripts find either name.
 

@@ -17,7 +17,7 @@ Run all commands in PowerShell 7 (`pwsh`), in the dashboard folder.
 The scheduled tasks and the status line point to this folder, so do not use a temporary one. Use one in your user profile, for example `$HOME\coding-buddy-dashboard`: other accounts on the computer can change files in a new folder on `C:\`, and the scripts run as you. If you use another place, add `-ProtectFolder` in step 4.
 
 - **With Git:** `git clone https://github.com/kriskog/coding-buddy-dashboard "$HOME\coding-buddy-dashboard"`
-- **With a zip:** download "Source code (zip)" from the latest release. Unblock it **before** you extract it, or Windows refuses to run the scripts: `Unblock-File <path to the zip>`. The zip has one top folder. Move that folder's contents to the permanent folder
+- **With a zip:** download "Source code (zip)" from the latest release. Unblock it **before** you extract it, or Windows refuses to run the scripts: `Unblock-File <path to the zip>`. The zip has one top folder. Move that folder's contents to the permanent folder. If you extracted it before you unblocked it: `Get-ChildItem <folder> -Recurse -File | Unblock-File`
 
 ## 3. Check
 
@@ -35,7 +35,7 @@ This changes nothing. `MISSING` lines must be fixed first; each one says how. `O
 | `-StatusLine` | Records your plan percentages for the gauges | Adds `statusLine` to Claude Code's `settings.json` and changes no other entry. It makes no copy of the file. It never replaces a status line you already have |
 | `-PlanReading` | Gets a new plan reading every hour | One scheduled task that runs Claude Code's `/usage` command for some seconds. It talks to Anthropic with the user's Claude Code login, but sends no prompt to a model and uses no plan quota. It works with or without `-StatusLine` |
 | `-ProtectFolder` | Lets only the user, SYSTEM and Administrators use this folder | Needed only when `-Check` says that other accounts can change the files. No admin rights, unless the folder was made as administrator: then the message has one command to run first. To undo it: `icacls <folder> /reset` |
-| `-Firewall` | Closes the dashboard's port to other computers | One Windows Firewall rule. Needs administrator rights: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run |
+| `-Firewall` | Closes the dashboard's port to other computers | One Windows Firewall rule for this port, with the port in its name. Rules for other ports stay. Needs administrator rights: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run |
 | `-Https` | Serves the dashboard on `https://localhost:<port>/` only, so no other account on the computer can pose as it | For computers with more than one user; safe on every computer. It makes one certificate for the name `localhost` in the computer's certificate store and trusted roots, binds it to the port, and reserves three addresses for the user (`localhost`, `127.0.0.1` and `[::1]` with the port). Needs administrator rights once: Windows asks the user for them. When it cannot ask, setup prints the command for the user to run; then run `Setup.ps1 -Https` again. Bookmarks to `http://` stop working, and the user signs in once with `tools\Open-Dashboard.ps1`. Firefox accepts the certificate only with its setting `security.enterprise_roots.enabled` on. The "HTTPS" section in [`docs/privacy-and-security.md`](docs/privacy-and-security.md#https) has the details |
 
 For example, the first two:
@@ -46,7 +46,9 @@ pwsh -File .\Setup.ps1 -StartAtLogon -StatusLine
 
 The dashboard uses port 8787. If that is taken, or the user wants another one, add `-Port <number>`. It is saved, so later runs keep it. To change the port later, run `Setup.ps1 -Port <number>` on its own. With HTTPS on, that needs administrator rights again.
 
-Without switches, `Setup.ps1` asks for the port and about each part. It asks about the folder only when other accounts can change it. The dashboard opens in the browser at the end (`-NoBrowser` turns that off). When HTTPS was chosen and cannot be set up, it does the other steps, says how to do HTTPS later, and ends with exit code 1.
+Without switches, `Setup.ps1` asks for the port and about each part. It asks about the folder only when other accounts can change it. When the dashboard starts at logon, it opens in the browser at the end (`-NoBrowser` turns that off).
+
+Setup does not ask about a part that cannot be done, and says why. When a step fails, setup still does the steps that do not need it, names what was not done, and ends with exit code 1. The same goes for `-Https` or `-Firewall` when Windows did not give administrator rights.
 
 With none of the parts, start the dashboard by hand when you want it: `pwsh -File .\Start-Dashboard.ps1`. It runs until Ctrl+C. To sign in another browser: `pwsh -File .\tools\Open-Dashboard.ps1`
 
@@ -79,4 +81,4 @@ With HTTPS on, an update from version 1.1.0 needs one more step, with administra
 pwsh -File .\Setup.ps1 -Uninstall
 ```
 
-This stops the dashboard and removes the tasks and the status line entry. With HTTPS on, it also removes the certificate, its binding to the port and the reservations. That needs administrator rights: Windows asks for them, or setup prints the command and says what is left. HTTPS parts of the dashboard that the config of this folder does not name (a second copy, or a setup that was not finished) are not removed: uninstall names them and prints the command with `-RemoveHttpsLeftovers`. Ask the user before you run that one. The "Uninstall" section in [`docs/manual-setup.md`](docs/manual-setup.md#uninstall) lists what is left.
+This stops the dashboard and removes the tasks and the status line entry. Uninstall does every step it can. When something is left, it names it and ends with exit code 1. With HTTPS on, it also removes the certificate, its binding to the port and the reservations. That needs administrator rights: Windows asks for them, or setup prints the command and says what is left. HTTPS parts of the dashboard that the config of this folder does not name (a second copy, or a setup that was not finished) are not removed: uninstall names them and prints the command with `-RemoveHttpsLeftovers`. Ask the user before you run that one. The "Uninstall" section in [`docs/manual-setup.md`](docs/manual-setup.md#uninstall) lists what is left.

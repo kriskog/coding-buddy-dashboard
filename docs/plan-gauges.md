@@ -50,6 +50,8 @@ Some sessions on this computer may not count towards this account's plan, for ex
 
 The option is off by default. The dashboard only reads the file, and reads it again when it changes. Listed sessions are left out of the 5-hour, weekly and per-model gauges. All other totals and the reports still include them. Ended ones are in a closed list of their own under the ended sessions, with the label as its heading. Untitled ones are named from the first line of their first prompt, unless `feedShowText` is off. These names are not stored, and known secret formats are masked in them as in the feed.
 
+When you change the list, the dashboard drops the 5-hour budgets of the windows in which a session that you added or removed was used, and the weekly budget. The next reading learns them again.
+
 A listed ID stays left out as long as it is in the file, also when you resume that session later.
 
 ## Plan rates (promotions)
