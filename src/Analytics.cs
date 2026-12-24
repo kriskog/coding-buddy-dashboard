@@ -2336,11 +2336,18 @@ namespace CcDash
             if (!Directory.Exists(cwd)) return NoGitDiff(cwd, "No working directory");
             var refusal = GitRefusal(cwd);
             if (refusal != null) return NoGitDiff(cwd, refusal);
-            long now = Now();
+            long now = Environment.TickCount64;
             if (_diffCache.TryGetValue(cwd, out var c) && now - c.at < 4000) return c.result;
             var r = DiffUncached(cwd);
             _diffCache[cwd] = (now, r);
             return r;
+        }
+
+        /// <summary>Drops the Git diffs that no page asked for in ChangesIdleMs. tick: Environment.TickCount64. Returns how many are left.</summary>
+        public int TrimDiffs(long tick)
+        {
+            foreach (var x in _diffCache) if (tick - x.Value.at >= ChangesIdleMs) _diffCache.TryRemove(x);
+            return _diffCache.Count;
         }
 
         /// <summary>

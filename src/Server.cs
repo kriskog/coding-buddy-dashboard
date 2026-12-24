@@ -48,8 +48,9 @@ namespace CcDash
         const string OpenToolsPath = "/api/open-tools-folder";
         /// <summary>The header the page sends with OpenToolsPath. A page on another origin cannot add it without a CORS preflight, which gets no answer here.</summary>
         public const string OpenHeader = "X-Dash-Open";
-        long? _lastOpen;   // Environment.TickCount64
-        readonly object _openGate = new object();
+        readonly OpenLimit _openLimit = new OpenLimit();
+        /// <summary>The clock of the open-folder limit, in ms. It only goes forward. The tests put a stand-in here.</summary>
+        public Func<long> OpenClock = () => Environment.TickCount64;
 
         /// <summary>Shows a folder in Explorer. The tests put a stand-in here.</summary>
         public static Action<string> ShowFolder = dir =>
@@ -117,7 +118,8 @@ namespace CcDash
         public void Run()
         {
             Start();
-            Console.CancelKeyPress += (s, e) => { e.Cancel = true; Stop(); };
+            ConsoleCancelEventHandler onCancel = (s, e) => { e.Cancel = true; Stop(); };
+            Console.CancelKeyPress += onCancel;
             Console.WriteLine($"Dashboard on {BaseUrl}  (Ctrl+C to stop)");
             // Not the sign-in link: the output can end up in a log or an agent's transcript, and the link holds the token.
             Console.WriteLine("To sign in a browser, run tools\\Open-Dashboard.ps1.");
@@ -148,6 +150,8 @@ namespace CcDash
             }
             try { _listener.Close(); } catch { }
             SaveAtStop();
+            // Else Ctrl+C would do nothing in a process that goes on after Run, such as the tests.
+            Console.CancelKeyPress -= onCancel;
         }
 
         public void Stop()
@@ -180,11 +184,11 @@ namespace CcDash
             finally { Monitor.Exit(_gate); }
         }
 
-        /// <summary>Drops the feed items that no page asks for any more. Skips when a request holds the store lock. Returns true when it had the lock.</summary>
+        /// <summary>Drops the feed items and the Git diffs that no page asks for any more. Skips when a request holds the store lock. Returns true when it had the lock.</summary>
         public bool TrimFeed(long tick)
         {
             if (_stopping || !Monitor.TryEnter(_gate)) return false;
-            try { _an.TrimFeed(tick); return true; }
+            try { _an.TrimFeed(tick); _an.TrimDiffs(tick); return true; }
             finally { Monitor.Exit(_gate); }
         }
 
@@ -236,8 +240,28 @@ namespace CcDash
         public static bool OpenAllowed(string origin, string own, string header) =>
             !string.IsNullOrEmpty(origin) && OriginOk(origin, own) && header == "1";
 
-        /// <summary>At most one folder window in 3 s. Both times are in ms, from a clock that only goes forward.</summary>
-        public static bool OpenDue(long? lastMs, long nowMs) => lastMs == null || nowMs - lastMs.Value >= 3000;
+        /// <summary>
+        /// How often the folder window may open: 3 s between the first ones, then one in a minute. Any local program can send
+        /// that request, so a loop must not fill the desktop with windows. After some minutes with no window, it starts again.
+        /// </summary>
+        public sealed class OpenLimit
+        {
+            public const int FastMs = 3000, SlowMs = 60_000, QuietMs = 5 * 60_000, FastCount = 2;
+            long? _last;
+            int _count;
+
+            /// <summary>True when a window may open now; it then counts as opened. nowMs comes from a clock that only goes forward.</summary>
+            public bool Take(long nowMs)
+            {
+                lock (this)
+                {
+                    if (_last != null && nowMs - _last.Value >= QuietMs) { _last = null; _count = 0; }
+                    if (_last != null && nowMs - _last.Value < (_count < FastCount ? FastMs : SlowMs)) return false;
+                    _last = nowMs; _count++;
+                    return true;
+                }
+            }
+        }
 
         /// <summary>The tools folder next to the page's folder, or null when it is not there.</summary>
         public static string ToolsDirFor(string wwwDir)
@@ -259,11 +283,7 @@ namespace CcDash
             if (!OpenAllowed(req.Headers["Origin"], Origin, req.Headers[OpenHeader])) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
             var dir = ToolsDirFor(_cfg.WwwDir);
             if (dir == null) { Send(ctx, 404, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"no tools folder\"}")); return; }
-            lock (_openGate)
-            {
-                if (!OpenDue(_lastOpen, Environment.TickCount64)) { Send(ctx, 429, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"too soon\"}")); return; }
-                _lastOpen = Environment.TickCount64;
-            }
+            if (!_openLimit.Take(OpenClock())) { Send(ctx, 429, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"too soon\"}")); return; }
             try { ShowFolder(dir); }
             catch (Exception) { Send(ctx, 500, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"could not open the folder\"}")); return; }
             Send(ctx, 200, "application/json", Encoding.UTF8.GetBytes("{\"ok\":true}"));
