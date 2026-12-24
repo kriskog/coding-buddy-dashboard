@@ -462,6 +462,26 @@ Test-Case 'ingest: malformed lines and blank lines are skipped' {
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     Assert-Equal $s.Steps.Count 1 'valid line after garbage is ingested'
 }
+Test-Case 'ingest: a line with half a character pair is counted, and costs only that character' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    # A text that was cut in the middle of an emoji: the escape of the first half, with no second half.
+    $half = '\ud83d'; $mark = [char]0xFFFD
+    $prompt = (New-UserLine -Uuid 'hp2' -Ts ($T0 + 2000) -Content 'cut HALF here').Replace('HALF', $half)
+    $title = (New-TitleLine 'S1' 'name HALF').Replace('HALF', $half)
+    $edit = (New-EditResultLine -Uuid 'hp4' -Ts ($T0 + 4000) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('-old', '+new HALF', '+new2'))) }).Replace('HALF', $half)
+    Add-Lines $f @((New-UserLine -Uuid 'hp1' -Ts $T0 -Content 'whole'), (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'hm1'), $prompt, (New-AssistantLine -Ts ($T0 + 3000) -MsgId 'hm2'), $title, $edit)
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    Assert-SetEqual (Get-Ev $s 'p').Key @('hp1', 'hp2') 'both prompts are counted'
+    Assert-Equal $s.Sessions['S1'].Title "name $mark" 'the title, with a mark for the half'
+    Assert-True ($s.Events.ContainsKey('hp4:e')) 'the edit is counted'
+    Assert-Equal "$($s.Events['hp4:e'].Add)/$($s.Events['hp4:e'].Del)" '2/1' 'with its lines'
+    $text = { param($json) $d = [Text.Json.JsonDocument]::Parse($json); try { [CcDash.J]::Str($d.RootElement, 'x') } finally { $d.Dispose() } }
+    Assert-Equal (& $text '{"x":"a\ud83db"}') "a${mark}b" 'the first half alone'
+    Assert-Equal (& $text '{"x":"a\ude00b"}') "a${mark}b" 'the second half alone'
+    Assert-Equal (& $text '{"x":"\ud83d\ude00 \ud83d"}') "$([char]::ConvertFromUtf32(0x1F600)) $mark" 'a whole pair stays'
+    Assert-Equal (& $text '{"x":"\\ud83d \ud83d \n\"q\""}') "\ud83d $mark `n`"q`"" 'a backslash before the same letters is text'
+    Assert-Equal (& $text '{"x":"plain \u00e5 \\ \/"}') "plain $([char]0xE5) \ /" 'other text is as before'
+}
 
 # ---------------------------------------------------------------- 2. incremental scan and persistence
 
@@ -595,6 +615,28 @@ Test-Case 'scan: file truncated to a partial line, then regrown past the old off
     Assert-True ((Get-Item $f).Length -gt $old) 'fixture: regrown past the old offset'
     [void]$s.Scan($null)
     Assert-Equal $s.Steps.Count 7 'all four new lines are ingested (3 old + 4 new)'
+}
+Test-Case 'scan: the offset of a file rewritten shorter does not wait, so a crash before the next save skips no lines' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $pad = 'x' * 300
+    $mk = { param($n, $i) New-AssistantLine -Ts ($T0 + $i * 1000) -MsgId $n -Content @((New-TextBlock $pad)) }
+    Add-Lines $f @(1..6 | ForEach-Object { & $mk "o$_" $_ })
+    $s = New-LoadedStore $e; $s.SaveEveryMs = 600000; [void]$s.Scan()
+    $old = (Get-Item $f).Length
+    Assert-Equal (Get-StateOffset $e $f) $old 'the first save'
+    [IO.File]::WriteAllText($f, ((& $mk 'n1' 11) + "`n"), $Utf8)
+    [void]$s.Scan()
+    Assert-Equal (Get-StateOffset $e $f) ([IO.FileInfo]::new($f).Length) 'the new offset is saved at once'
+    # The dashboard is killed here. The session writes on, past the old offset, before the next start.
+    Add-Lines $f @(2..12 | ForEach-Object { & $mk "n$_" (10 + $_) })
+    Assert-True ((Get-Item $f).Length -gt $old) 'fixture: longer than the old offset'
+    $s2 = New-LoadedStore $e; [void]$s2.Scan()
+    Assert-Equal @($s2.Steps.Keys | Where-Object { $_ -like 'n*' }).Count 12 'no new line is skipped'
+    Assert-Equal $s2.Steps.Count 18 'and the old steps stay'
+    # The same for a file that has no complete line yet.
+    [IO.File]::WriteAllText($f, '{"type":"assistant","partial":', $Utf8)
+    $s2.SaveEveryMs = 600000; [void]$s2.Scan()
+    Assert-Equal (Get-StateOffset $e $f) 0 'no complete line: the offset on the disk is 0'
 }
 Test-Case 'scan: several files are tracked independently' {
     $e = New-TestEnv
@@ -1994,6 +2036,52 @@ Test-Case 'plan memory: an old memory file without samples still gives its budge
     $an = [CcDash.Analytics]::new((New-LoadedStore $e))
     Assert-Near $an.Memory().FiveBudgetUsd 12.5 'old value kept'
 }
+Test-Case 'plan memory: a changed list of excluded sessions drops the budgets learned over their steps' {
+    $e = New-TestEnv
+    $ex = Join-Path $e.Root 'excluded.txt'; $e.Cfg.ExcludedSessionsPath = $ex
+    $now = Get-NowMs
+    $mk = { param($Sid, $Ts, $Id) New-AssistantLine -Sid $Sid -Ts $Ts -MsgId $Id -Usage (New-Usage -In 1000000 -Cw5 0 -Cw1h 0 -Cr 0 -Out 0) }
+    # Three windows with $4 of S1 in each. S-KEY (paid with an API key) adds $4 to the second one. Each reading says 20 %.
+    $resets = @(($now - 30 * $MS_HOUR), ($now - 20 * $MS_HOUR), ($now - 10 * $MS_HOUR))
+    Add-Lines (Get-TranscriptPath $e 'S1') @(for ($i = 0; $i -lt 3; $i++) { & $mk 'S1' ($resets[$i] - 2 * $MS_HOUR) "xm$i" })
+    Add-Lines (Get-TranscriptPath $e 'S-KEY') @((& $mk 'S-KEY' ($resets[1] - 2 * $MS_HOUR + $MS_MIN) 'xk1'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $week = @{ usedPct = 10; resetsAt = $now + 2 * $MS_DAY }
+    for ($i = 0; $i -lt 3; $i++) {
+        Write-PlanLimits $e ($resets[$i] - $MS_HOUR) @{ usedPct = 20; resetsAt = $resets[$i] } $week
+        $an.LearnFromReading()
+    }
+    $m = $an.Memory()
+    Assert-Equal (@($m.FiveSamples | ForEach-Object { $_.Item2 }) -join ' ') '20 40 20' 'fixture: the second window has the use of both sessions'
+    Assert-Near $m.WeekBudgetUsd 160 'fixture: the week has all four steps'
+    # A session with no steps changes no budget.
+    [IO.File]::WriteAllText($ex, "S-NONE`n", $Utf8)
+    Assert-Equal "$($an.Memory().FiveSamples.Count) $($an.Memory().WeekBudgetUsd)" '3 160' 'nothing was learned over it'
+    # S-KEY is excluded from now on: the window with its step was learned on another scale.
+    [IO.File]::WriteAllText($ex, "S-NONE`nS-KEY`n", $Utf8)
+    $m = $an.Memory()
+    Assert-Equal (@($m.FiveSamples | ForEach-Object { $_.Item2 }) -join ' ') '20 20' 'the sample of that window is gone, the others stay'
+    Assert-Near $m.FiveBudgetUsd 20 'the median of the rest'
+    Assert-Equal $m.WeekBudgetUsd 0 'the weekly budget waits for the next reading'
+    $an.LearnFromReading()
+    Assert-Near $an.Memory().WeekBudgetUsd 120 'and that one counts without the excluded session'
+    # Kept with the list, so a restart does not drop it again, and sees a change made while the dashboard was down.
+    $an2 = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Equal "$($an2.Memory().FiveSamples.Count) $($an2.Memory().WeekBudgetUsd)" '2 120' 'the same list: nothing is dropped'
+    [IO.File]::WriteAllText($ex, "S-NONE`n", $Utf8)
+    $an3 = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Equal "$($an3.Memory().FiveSamples.Count) $($an3.Memory().WeekBudgetUsd)" '2 0' 'S-KEY counts again: its windows have no sample now, and the week is learned again'
+    # A memory file from before the list was kept counts as learned with no excluded session.
+    $file = Join-Path $e.DataDir 'plan-memory.json'
+    $old = Get-Content -Raw $file | ConvertFrom-Json; $old.PSObject.Properties.Remove('excluded')
+    $old.fiveSamples = @($resets | ForEach-Object { @{ resetsAt = $_; budgetUsd = 30 } }); $old.fiveBudgetUsd = 30
+    [IO.File]::WriteAllText($file, ($old | ConvertTo-Json -Compress -Depth 5), $Utf8)
+    [IO.File]::WriteAllText($ex, "S-KEY`n", $Utf8)
+    $an4 = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-Equal $an4.Memory().FiveSamples.Count 2 'the window with a step of a listed session is dropped once'
+    Assert-True ((Get-Content -Raw $file).Contains('"excluded":["S-KEY"]')) 'and the file names the list'
+}
 Test-Case 'live: the projection past a reading stops at 100 % until the plan says so' {
     $e = New-TestEnv
     $now = Get-NowMs
@@ -2143,6 +2231,51 @@ Test-Case 'ingest: compaction summary user lines are not prompts' {
     $p = @(Get-Ev $s 'p')
     Assert-Equal $p.Count 1 'one prompt'
     Assert-Equal $p[0].Key 'p2' 'the real prompt'
+}
+Test-Case 'ingest: a line that two transcripts hold belongs to the older transcript, whatever is read first' {
+    # A continued chat repeats the last messages of the old transcript under its own id, here from another folder and with
+    # a later, more complete copy of the step.
+    $write = { param($e, $Sid, [switch]$New)
+        $f = Get-TranscriptPath $e $Sid
+        $cwd = if ($New) { 'C:\work\beta' } else { 'C:\work\alpha' }
+        $lines = @((New-UserLine -Sid $Sid -Uuid 'rp-p' -Ts $T0 -Cwd $cwd),
+            (New-AssistantLine -Sid $Sid -Ts ($T0 + 1000) -MsgId 'rp-m' -Cwd $cwd -Content @((New-ToolUse 'rp-t')) -Usage (New-Usage -Out $(if ($New) { 60 } else { 40 }))))
+        if ($New) { $lines += @((New-UserLine -Sid $Sid -Uuid 'rp-own' -Ts ($T0 + 5000) -Cwd $cwd), (New-AssistantLine -Sid $Sid -Ts ($T0 + 6000) -MsgId 'rp-own-m' -Cwd $cwd)) }
+        Add-Lines $f $lines
+        # The file of the old session is the older one.
+        [IO.File]::SetCreationTimeUtc($f, [DateTime]::UtcNow.AddHours($(if ($New) { -1 } else { -2 })))
+    }
+    $sum = { param($s, $Old, $New)
+        $step = $s.Steps['rp-m:req_rp-m']
+        $counts = foreach ($sid in $Old, $New) { $own = $s.StepsOf($sid); "$(@(Get-Ev $s 'p' | Where-Object Sid -eq $sid).Count)/$(if ($own) { $own.Steps.Count } else { 0 })/$($s.LastPrompt($sid) - $T0)" }
+        "$($s.Events['rp-p'].Sid -eq $Old) $($s.Events['rp-t'].Sid -eq $Old) $($step.Sid -eq $Old) $($step.Cwd) $($step.Out) | $($counts -join ' ') | $(@($s.StepList | ForEach-Object { $_.Key }) -join ',')"
+    }
+    $want = 'True True True C:\work\alpha 60 | 1/1/0 1/1/5000 | rp-m:req_rp-m,rp-own-m:req_rp-own-m'
+    # In name order, Windows gives the new file first in one pair and the old file first in the other.
+    foreach ($pair in @('zzOLD', 'aaNEW'), @('aaOLD', 'zzNEW')) {
+        $old, $new = $pair
+        # As it happens: the old transcript is read before the new one exists.
+        $e = New-TestEnv
+        & $write $e $old; $s = New-LoadedStore $e; [void]$s.Scan(); & $write $e $new -New; [void]$s.Scan()
+        Assert-Equal (& $sum $s $old $new) $want "read as written ($old)"
+        # A cold scan reads both in name order.
+        $e = New-TestEnv
+        & $write $e $old; & $write $e $new -New
+        $s = New-LoadedStore $e; [void]$s.Scan()
+        Assert-Equal (& $sum $s $old $new) $want "cold scan ($old)"
+        Assert-Equal (& $sum (New-LoadedStore $e) $old $new) $want "and after a restart ($old)"
+        # The new transcript is read first, and its rows are in use. Then the old one is found: what is kept follows.
+        $e = New-TestEnv
+        & $write $e $new -New; $s = New-LoadedStore $e; [void]$s.Scan()
+        Assert-Equal "$($s.StepsOf($new).Steps.Count) $($s.LastPrompt($new) - $T0) $($s.StepList.Count) $($s.EventList.Count)" '2 5000 2 3' 'fixture: all rows belong to the new session'
+        $changes = $s.Changes
+        & $write $e $old; [void]$s.Scan()
+        Assert-Equal (& $sum $s $old $new) $want "the old transcript found later ($old)"
+        Assert-True ($s.Changes -gt $changes) 'and the page is told'
+        $all = New-LoadedStore $e; $all.Shortcuts = $false
+        Assert-Equal (& $sum $all $old $new) $want "the same when everything is counted again ($old)"
+        Assert-Equal (@([IO.File]::ReadAllLines($s.EventsPath) | Where-Object { $_.Contains("`trp-p`t") })[-1].Split("`t")[1]) $old 'the last row of the event names the owner'
+    }
 }
 
 Test-Case 'projects: a cd mid-session keeps the session in its first project' {
@@ -2305,8 +2438,10 @@ Test-Case 'changes: a line that cannot be read is skipped, and the rest is shown
         (New-EditResultLine -Uuid 'su3' -Ts ($T0 + 1000) -Result @{ filePath = 'C:\work\alpha\good.txt'; structuredPatch = @((New-Patch @('+x'))) }))
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
-    Assert-Equal (@($r.files).path -join '|') 'good.txt' 'the good line'
-    Assert-Equal @(Get-Ev $s 'e').Count 1 'the store counts the same'
+    # Half a character pair costs only that character. A torn line cannot be read at all.
+    Assert-Equal (@($r.files).path -join '|') 'good.txt|bad.txt' 'the good line, and the one with half a character pair'
+    Assert-Equal (@($r.files)[1].hunks[0].lines -join '|') "+$([char]0xFFFD)" 'with a mark for the half'
+    Assert-Equal @(Get-Ev $s 'e').Count 2 'the store counts the same'
 }
 Test-Case 'changes: each file names its folder as a project key, and secrets in paths are masked' {
     $e = New-TestEnv
@@ -2625,6 +2760,27 @@ Test-Case 'changes: an answer that the page has already is not sent again' {
     $r = ConvertTo-Plain ($an.Diff('S1', "$a,$b", $none, $two.version))
     Assert-Equal "$($r.files[0].edits) $($r.version -cne $two.version)" '2 True' 'a new edit'
 }
+Test-Case 'changes: the age of what is kept is counted on a clock that only goes forward' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-CreateLine 'mc1' $T0 'a.txt' 3))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $none = [NullString]::Value
+    # The time is given, as for the feed: nothing here reads the system clock, so setting that back keeps no old list.
+    $tick = 5000000L
+    $first = ConvertTo-Plain ($an.Diff('S1', $none, $none, $none, $tick))
+    Add-Lines $f @((New-CreateLine 'mc2' ($T0 + 1000) 'b.txt' 3))
+    Assert-True ((ConvertTo-Plain ($an.Diff('S1', $none, $none, $first.version, $tick + 3999))).unchanged) 'just before 4 s: the list is kept'
+    $r = ConvertTo-Plain ($an.Diff('S1', $none, $none, $first.version, $tick + 4000))
+    Assert-Equal @($r.files).Count 2 'after 4 s the transcript is looked at again'
+    $idle = [CcDash.Analytics]::ChangesIdleMs
+    Assert-Equal $an.TrimChanges($tick + 4000 + $idle - 1) '1 0' 'kept for ten minutes after the last request'
+    Assert-Equal $an.TrimChanges($tick + 4000 + $idle) '0 0' 'then dropped'
+    $code = Get-Content -Raw (Join-Path $RepoRoot 'src\Analytics.cs')
+    $from = $code.IndexOf('// ---------- /api/diff ----------'); $to = $code.IndexOf('static readonly Regex PlainSid')
+    Assert-True ($from -gt 0 -and $to -gt $from) 'fixture: the code of the caches'
+    Assert-True ($code.Substring($from, $to - $from) -notmatch '\bNow\(\)') 'the caches do not read the system clock'
+}
 Test-Case 'changes: long lines count too: a whole file and an answer have a limit of characters' {
     $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
     $text = { param($n) (1..$n | ForEach-Object { "$_ " + 'x' * 990 }) -join "`n" }
@@ -2663,7 +2819,7 @@ Test-Case 'changes: the caches drop what is not used, and requests at the same t
     Assert-Equal (& $reads { [void]$an.Diff('C2', '') }) 1 'the oldest one went'
     # Not used for ten minutes: gone, with no request.
     [void]$an.Diff('C1', '', $sets[0])
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $now = [Environment]::TickCount64   # the clock of the caches
     Assert-Equal $an.TrimChanges($now + [CcDash.Analytics]::ChangesIdleMs - 60000) '6 5' 'not yet'
     Assert-Equal $an.TrimChanges($now + [CcDash.Analytics]::ChangesIdleMs + 60000) '0 0' 'all text is gone'
 
@@ -2988,6 +3144,31 @@ Test-Case 'scan: between full scans only the transcripts that grew lately are ch
     $due = [regex]::Match((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')), '(?s)void ScanIfDue\(\).*?\n        \}').Value
     Assert-True ($due -match '(?s)if \(FullScanDue\(_lastFullScan, Environment\.TickCount64\)\) \{ _store\.Scan\(\); _lastFullScan = Environment\.TickCount64; \}\s*else _store\.ScanHot\(\);') "full or hot: $due"
 }
+Test-Case 'scan: no scan and no changes panel reads through a link to another folder' {
+    foreach ($where in 'subagents', 'session') {
+        $e = New-TestEnv
+        # A folder outside the projects folder, with what looks like a subagent transcript.
+        $far = Join-Path $e.Root 'elsewhere'
+        Add-Lines (Join-Path $far 'subagents\agent-far.jsonl') @((New-AssistantLine -Ts ($T0 + 500) -MsgId 'far1' -Side),
+            (New-EditResultLine -Uuid 'far-e' -Ts ($T0 + 600) -Side -Result @{ type = 'create'; filePath = 'C:\work\alpha\far.txt'; content = 'x' }))
+        $f = Get-TranscriptPath $e 'S1'
+        Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'lk1'), (New-EditResultLine -Uuid 'lk-e' -Ts ($T0 + 100) -Result @{ type = 'create'; filePath = 'C:\work\alpha\near.txt'; content = 'x' }))
+        $s = New-LoadedStore $e; [void]$s.Scan()   # the transcript grew just now, so the scan in between follows it
+        $own = Join-Path $e.ProjDir 'S1'
+        if ($where -eq 'subagents') {
+            [void][IO.Directory]::CreateDirectory($own)
+            [void](New-Item -ItemType Junction -Path (Join-Path $own 'subagents') -Target (Join-Path $far 'subagents'))
+        }
+        else { [void](New-Item -ItemType Junction -Path $own -Target $far) }
+        Assert-True (Test-Path -LiteralPath (Join-Path $own 'subagents\agent-far.jsonl')) "fixture: the link leads to the file ($where)"
+        [void]$s.ScanHot()
+        Assert-True (-not $s.Steps.ContainsKey('far1:req_far1')) "the scan in between ($where)"
+        [void]$s.Scan()
+        Assert-True (-not $s.Steps.ContainsKey('far1:req_far1')) "the full scan ($where)"
+        $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))
+        Assert-Equal (@($r.files).path -join ',') 'near.txt' "the changes panel ($where)"
+    }
+}
 Test-Case 'store: sessions.json and state.json may wait for their write, the rows do not, and nothing counts twice' {
     $e = New-TestEnv
     $f = Get-TranscriptPath $e 'S1'
@@ -3051,6 +3232,48 @@ Test-Case 'store: sessions.json and state.json may wait for their write, the row
     Add-Lines $f @((New-TitleLine 'S1' 'a title for the timer'))
     [void]$s.Scan(); $s.SaveEveryMs = 600000
     Assert-True ($srv.SaveIfDue()) 'SaveIfDue ran'
+}
+Test-Case 'store: the rows are flushed to the disk before the offsets that count on them are written' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    $s = New-LoadedStore $e; $s.SaveEveryMs = 600000
+    $s.DiskLog = [Collections.Generic.List[string]]::new()
+    Add-Lines $f @((New-UserLine -Uuid 'fl-p' -Ts $T0), (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'fl1'))
+    [void]$s.Scan()
+    Assert-Equal ($s.DiskLog -join ', ') 'sync steps.tsv, sync events.tsv, sessions.json, state.json' 'the first save: rows, then sessions, then offsets'
+    $s.DiskLog.Clear()
+    Add-Lines $f @((New-AssistantLine -Ts ($T0 + 2000) -MsgId 'fl2'))
+    [void]$s.Scan()
+    Assert-True ([IO.File]::ReadAllText($s.StepsPath).Contains('fl2:req_fl2')) 'the row is in the file at once'
+    Assert-Equal $s.DiskLog.Count 0 'no flush while the offsets wait: a row that is lost is read again from the old offset'
+    $s.Flush()
+    Assert-Equal ($s.DiskLog -join ', ') 'sync steps.tsv, sessions.json, state.json' 'only the row file that grew is flushed'
+    $s.DiskLog.Clear(); $s.Flush()
+    Assert-Equal $s.DiskLog.Count 0 'nothing waits'
+    # The offsets say how long the row files were, so the next start can tell when rows are missing.
+    $st = Get-Content -Raw $s.StatePath | ConvertFrom-Json
+    Assert-Equal "$($st.rows.steps) $($st.rows.events)" "$([IO.FileInfo]::new($s.StepsPath).Length) $([IO.FileInfo]::new($s.EventsPath).Length)" 'the lengths'
+    # Rows that another run left may not be on the disk: the first save of a start flushes both files.
+    $s2 = New-LoadedStore $e; $s2.DiskLog = [Collections.Generic.List[string]]::new()
+    Add-Lines $f @((New-TitleLine 'S1' 'a title'))
+    [void]$s2.Scan()
+    Assert-Equal ($s2.DiskLog -join ', ') 'sync steps.tsv, sync events.tsv, sessions.json, state.json' 'after a start'
+}
+Test-Case 'store: rows that could not be written are tried again when the save is due, with no scan' {
+    $e = New-TestEnv; $f = Get-TranscriptPath $e 'S1'
+    Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'rt1' -Usage (New-Usage -Out 10)))
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $updated = { @([IO.File]::ReadAllLines($s.StepsPath) | Where-Object { $_.EndsWith("`t99") }).Count }
+    # Locked, as by a backup or a virus scan. The line is a later copy of the same step, so the session does not change
+    # and nothing else waits for a save.
+    $lock = [IO.File]::Open($s.StepsPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try { Add-Lines $f @((New-AssistantLine -Ts $T0 -MsgId 'rt1' -Usage (New-Usage -Out 99))); [void]$s.Scan() } finally { $lock.Dispose() }
+    Assert-Equal "$(& $updated) $($s.Steps['rt1:req_rt1'].Out)" '0 99' 'fixture: the step is counted, and the append failed'
+    Assert-True ((Get-StateOffset $e $f) -lt [IO.FileInfo]::new($f).Length) 'the offset was not written before the row'
+    $s.SaveEveryMs = 600000; $s.FlushIfDue()
+    Assert-Equal (& $updated) 0 'not before the save is due'
+    $s.SaveEveryMs = 0; $s.FlushIfDue()
+    Assert-Equal (& $updated) 1 'the row is written, once'
+    Assert-Equal (Get-StateOffset $e $f) ([IO.FileInfo]::new($f).Length) 'and then the offset'
 }
 Test-Case 'server: background scan reads new lines without a page request' {
     $e = New-TestEnv
@@ -3958,6 +4181,81 @@ Test-Case 'store: a damaged sessions.json or state.json does not stop start-up' 
     $s3 = New-Store $e; $s3.Load(); [void]$s3.Scan($null)
     Assert-Equal $s3.Steps.Count $steps 'state.json damaged: no double count'
 }
+Test-Case 'store: offsets that do not belong to the files next to them are dropped, and all transcripts are read again' {
+    $new = {
+        $e = New-TestEnv
+        Add-Lines (Get-TranscriptPath $e 'S1') @((New-TitleLine 'S1' 'a title'), (New-UserLine -Uuid 'ob-p' -Ts $T0), (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'ob1'), (New-AssistantLine -Ts ($T0 + 2000) -MsgId 'ob2'))
+        $s = New-LoadedStore $e; [void]$s.Scan()
+        $e
+    }
+    $sum = { param($s) "$($s.Sessions.Count) '$(if ($s.Sessions.ContainsKey('S1')) { $s.Sessions['S1'].Title })' $($s.Steps.Count) $($s.Events.Count)" }
+    $rows = { param($e, $name) @([IO.File]::ReadAllLines((Join-Path $e.DataDir $name))).Count }
+    $whole = "1 'a title' 2 1"
+    $e = & $new
+    Assert-Equal (& $sum (New-LoadedStore $e)) $whole 'fixture'
+
+    # sessions.json is damaged, and the dashboard is killed before the scan of that start ends.
+    [IO.File]::WriteAllText((Join-Path $e.DataDir 'sessions.json'), '{"S1": {bad', $Utf8)
+    [void](New-LoadedStore $e)
+    Assert-True (-not (Test-Path (Join-Path $e.DataDir 'sessions.json')) -and (Test-Path (Join-Path $e.DataDir 'state.json'))) 'fixture: the bad file is set aside, the offsets are still there'
+    $s = New-LoadedStore $e; $s.SaveEveryMs = 600000
+    $changes = $s.Changes
+    [void]$s.Scan()
+    Assert-Equal (& $sum $s) $whole 'the next start reads the session again'
+    Assert-True ($s.Changes -gt $changes) 'and the page is told'
+    Assert-Equal (& $sum (New-LoadedStore $e)) $whole 'saved at once, with no wait'
+    Assert-Equal "$(& $rows $e 'steps.tsv') $(& $rows $e 'events.tsv')" '2 1' 'no row twice'
+
+    # A row file is gone, and the offsets stay. What was kept in memory follows the new read.
+    foreach ($name in 'steps.tsv', 'events.tsv') {
+        $e = & $new
+        Remove-Item -LiteralPath (Join-Path $e.DataDir $name)
+        $s = New-LoadedStore $e
+        Assert-Equal "$($null -eq $s.StepsOf('S1')) $($s.LastPrompt('S1') -gt 0)" "$($name -eq 'steps.tsv') $($name -ne 'events.tsv')" "fixture: the rows of $name are missing"
+        $changes = $s.Changes
+        [void]$s.Scan()
+        Assert-Equal (& $sum $s) $whole "$name is made again"
+        Assert-Equal "$($s.StepsOf('S1').Steps.Count) $($s.LastPrompt('S1')) $($s.Changes -gt $changes)" "2 $T0 True" "what is kept is right ($name)"
+        Assert-Equal "$(& $rows $e 'steps.tsv') $(& $rows $e 'events.tsv')" '2 1' "no row twice ($name)"
+    }
+
+    # The last rows did not reach the disk before a power cut: the file is shorter than the offsets count on.
+    $e = & $new
+    $steps = Join-Path $e.DataDir 'steps.tsv'
+    [IO.File]::WriteAllText($steps, ([IO.File]::ReadAllLines($steps)[0] + "`n"), $Utf8)
+    Assert-Equal (New-LoadedStore $e).Steps.Count 1 'fixture: one row is lost'
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    Assert-Equal (& $sum $s) $whole 'the lost row is read again'
+
+    # A rebuild that could not delete every file.
+    $e = & $new
+    foreach ($name in 'steps.tsv', 'events.tsv', 'sessions.json') { Remove-Item -LiteralPath (Join-Path $e.DataDir $name) }
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    Assert-Equal (& $sum $s) $whole 'half a rebuild reads everything again'
+    $list = [regex]::Match((Get-Content -Raw (Join-Path $RepoRoot 'Start-Dashboard.ps1')), "foreach \(\`$f in ('[^)]*)\)").Groups[1].Value
+    Assert-True ($list.StartsWith("'state.json', ")) "and -Rebuild deletes the offsets first: $list"
+
+    # Files that belong together are not read again. A row that only a new read could bring back shows it.
+    $forget = { param($e) $p = Join-Path $e.DataDir 'steps.tsv'; [IO.File]::WriteAllLines($p, [string[]]@([IO.File]::ReadAllLines($p) | ForEach-Object { if ($_.Contains('ob2:req_ob2')) { '#' * $_.Length } else { $_ } }), $Utf8) }
+    $e = & $new
+    & $forget $e
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    Assert-Equal $s.Steps.Count 1 'a usual start reads nothing again'
+    # Load makes steps.tsv shorter when it holds many rows twice. The offsets must not take that for lost rows.
+    $e = & $new
+    $steps = Join-Path $e.DataDir 'steps.tsv'
+    $s = New-LoadedStore $e
+    [IO.File]::AppendAllText($steps, ([IO.File]::ReadAllText($steps) * 60), $Utf8)
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-AssistantLine -Ts ($T0 + 3000) -MsgId 'ob3'))
+    [void]$s.Scan()
+    $long = [IO.FileInfo]::new($steps).Length
+    Assert-Equal (Get-Content -Raw (Join-Path $e.DataDir 'state.json') | ConvertFrom-Json).rows.steps $long 'fixture: the offsets count on the long file'
+    [void](New-LoadedStore $e)
+    Assert-True ([IO.FileInfo]::new($steps).Length -lt $long) 'fixture: the start made the file shorter'
+    & $forget $e
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    Assert-Equal "$($s.Steps.Count) $($s.Steps.ContainsKey('ob2:req_ob2'))" '2 False' 'and the start after it reads nothing again'
+}
 Test-Case 'store: the first start after an update reads all transcripts once, and deleted ones keep their counts' {
     $e = New-TestEnv
     $gone = Get-TranscriptPath $e 'GONE'
@@ -3968,7 +4266,8 @@ Test-Case 'store: the first start after an update reads all transcripts once, an
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     $steps = $s.Steps.Count; $events = $s.Events.Count
     $ev = Join-Path $e.DataDir 'events.tsv'; $st = Join-Path $e.DataDir 'state.json'
-    $forget = { [IO.File]::WriteAllLines($ev, [string[]]@([IO.File]::ReadAllLines($ev) | Where-Object { $_ -notlike '*up-n:e*' }), $Utf8) }
+    # The file keeps its length: a row file shorter than the offsets count on is read as lost rows.
+    $forget = { [IO.File]::WriteAllLines($ev, [string[]]@([IO.File]::ReadAllLines($ev) | ForEach-Object { if ($_ -like '*up-n:e*') { '#' * $_.Length } else { $_ } }), $Utf8) }
     # The store as the older version left it: no notebook edit, but its line counts as read.
     & $forget
     $state = [IO.File]::ReadAllText($st); Assert-True $state.Contains('"version":2') 'version now'
@@ -4476,6 +4775,22 @@ Test-Case 'feed: feedShowText=false hides all text' {
     Assert-Equal $items.Count 4 'items'
     foreach ($i in $items | Where-Object kind -ne 'compact') { Assert-Equal $i.text $null "text hidden for $($i.kind)" }
 }
+Test-Case 'feed: a line with half a character pair costs only that character, not the feed' {
+    $e = New-TestEnv; $now = Get-NowMs
+    $half = '\ud83d'; $mark = [char]0xFFFD
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-UserLine -Sid S1 -Uuid hf1 -Ts ($now - 9000) -Content 'before'),
+        (New-UserLine -Sid S1 -Uuid hf2 -Ts ($now - 8000) -Content 'cut HALF here').Replace('HALF', $half),
+        (New-AssistantLine -Sid S1 -Ts ($now - 7000) -MsgId hfm -Content @((New-TextBlock 'answer HALF'), (New-ToolUse 'hft' 'Bash' @{ command = 'echo HALF' }))).Replace('HALF', $half),
+        (New-UserLine -Sid S1 -Uuid hf3 -Ts ($now - 6000) -Content 'after'))
+    Add-Lines (Get-TranscriptPath $e 'S2') @((New-UserLine -Sid S2 -Uuid hf4 -Ts ($now - 5000) -Content 'another session'))
+    $s = New-LoadedStore $e; [void]$s.Scan()
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain ($an.Feed(80, $null))
+    Assert-Equal (@($r.items.text) -join '|') "before|cut $mark here|answer $mark|echo $mark|after|another session" 'every line is there, with a mark for the half'
+    Assert-True ((ConvertTo-Plain ($an.Feed(80, $r.version))).unchanged) 'and the next request works too'
+    Assert-Equal (Get-Ev $s 'p').Count 4 'every prompt is counted'
+}
 
 Test-Case 'live: nothing new gives a short answer, and each input gives the whole one' {
     $e = New-TestEnv
@@ -4873,6 +5188,13 @@ Test-Case 'live: what is kept between requests gives the same answer as counting
     [void](& $check 'a chat')
     Add-Lines (& $path 'N') @((New-UserLine -Sid N -Uuid ou1 -Ts ($real - 3 * $MS_HOUR)), (New-UserLine -Sid N -Uuid nn1 -Ts ($real - 700)), (& $step 'N' ($real - 600)))
     $r = & $check 'goes on in another transcript'; Assert-Equal (& $card $r 'N').parts 2 'one card'
+    # The other way round: lines of a transcript in use are found later in an older transcript. The rows go to that one.
+    Add-Lines (& $path 'N') @((New-UserLine -Sid N -Uuid mv1 -Ts ($real - 550)), (New-StdStepLine -Sid N -Ts ($real - 540) -MsgId mv2 -Cwd 'C:\work\p1\app'))
+    [void](& $check 'a prompt and a step'); $had = $fast.StepsOf('N').Steps.Count
+    Add-Lines (& $path 'M') @((New-UserLine -Sid M -Uuid mv1 -Ts ($real - 550)), (New-StdStepLine -Sid M -Ts ($real - 540) -MsgId mv2 -Cwd 'C:\work\moved\app'))
+    [IO.File]::SetCreationTimeUtc((& $path 'M'), [DateTime]::UtcNow.AddDays(-2))
+    [void](& $check 'the same lines in an older transcript that is found later')
+    Assert-Equal "$($fast.StepsOf('N').Steps.Count) $($fast.StepsOf('M').Steps.Count) $($fast.Events['mv1'].Sid) $($fast.Steps['mv2:req_mv2'].Cwd)" "$($had - 1) 1 M C:\work\moved\app" 'they belong to the older transcript'
 
     # Excluded sessions, pins, a session that ends.
     [IO.File]::WriteAllText($e.Cfg.ExcludedSessionsPath, "W`nS2`n")
