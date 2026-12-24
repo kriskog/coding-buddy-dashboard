@@ -4200,17 +4200,16 @@ Test-Case 'redact: a key can start with an underscore or a digit' {
 Test-Case 'redact: the value after a type is masked' {
     $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $m = '[redacted]'
     Assert-Masked @(
-        @("${pw}: str = `"$v`"", "${pw}: $m = $m"),
-        @("${pw}: str = $v", "${pw}: $m = $m"),
-        @("${pw}: str=`"$v x`"", "${pw}: $m$m"),
-        @("const ${tok}: string = '$v';", "const ${tok}: $m = $m;"),
-        @("let ${tok}: string | null = '$v';", "let ${tok}: $m | null = $m;"),
-        @("${tok}: Optional[str] = '$v'", "${tok}: $m = $m"),
-        @("${tok}: Dict[str, str] = '$v'", "${tok}: $m, str] = $m"),
-        @("const ${tok}: &'static str = `"$v`";", "const ${tok}: $m'static str = $m;"),
-        @("def f(${pw}: str = '$v', user: str = 'ann')", "def f(${pw}: $m = $m, user: str = 'ann')"),
-        @("def f(${pw}: str, user: str = 'ann')", "def f(${pw}: $m, user: str = 'ann')")
-    ) @('name: str = "ann"', 'const count: number = 5;', 'max_tokens: int = 4096', 'tokenizer: str = "bpe"')
+        @("${pw}: str = `"$v`"", "${pw}: str = $m"),
+        @("${pw}: str = $v", "${pw}: str = $m"),
+        @("${pw}: str=`"$v x`"", "${pw}: str=$m"),
+        @("const ${tok}: string = '$v';", "const ${tok}: string = $m;"),
+        @("let ${tok}: string | null = '$v';", "let ${tok}: string | null = $m;"),
+        @("${tok}: Optional[str] = '$v'", "${tok}: Optional[str] = $m"),
+        @("${tok}: Dict[str, str] = '$v'", "${tok}: $m"),
+        @("const ${tok}: &'static str = `"$v`";", "const ${tok}: $m;"),
+        @("def f(${pw}: str = '$v', user: str = 'ann')", "def f(${pw}: str = $m, user: str = 'ann')")
+    ) @("def f(${pw}: str, user: str = 'ann')", 'name: str = "ann"', 'const count: number = 5;', 'max_tokens: int = 4096', 'tokenizer: str = "bpe"')
 }
 Test-Case 'redact: comparisons and lambdas are not assignments' {
     $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'
@@ -4229,7 +4228,7 @@ Test-Case 'redact: a value that ends in "=" before a closing quote does not star
         @("connect(`"Server=localhost;$ak=$v==`", $pw=`"$w`")", "connect(`"Server=localhost;$ak=$m`", $pw=$m)"),
         @("connect('Server=localhost;$ak=$v=', $pw='$w')", "connect('Server=localhost;$ak=$m', $pw=$m)"),
         @("`"${tok}: $v=`", $pw=`"$w`"", "`"${tok}: $m`", $pw=$m"),
-        @("${pw}: str=`"$v`nnext `"line`"", "${pw}: $m$m`nnext `"line`"")
+        @("${pw}: str=`"$v`nnext `"line`"", "${pw}: str=$m")
     ) @("title = `"a=b==`"`nname = `"ann`"", 'name: str="ann"')
 }
 Test-Case 'redact: a value that starts with "=" and a literal after a comparison are masked' {
@@ -4258,8 +4257,8 @@ Test-Case 'redact: a secret flag inside a quoted command is masked' {
 Test-Case 'redact: the quoted argument of a call after a secret key is masked' {
     $v = 'Zq9' * 3; $tok = 'tok' + 'en'; $pw = 'pass' + 'word'; $m = '[redacted]'
     Assert-Masked @(
-        @("$pw = Wrap(`"$v`")", "$pw = $m$m)"),
-        @("${tok}: wrap.text('$v x'),", "${tok}: $m$m),")
+        @("$pw = Wrap(`"$v`")", "$pw = Wrap($m)"),
+        @("${tok}: wrap.text('$v x'),", "${tok}: wrap.text($m),")
     ) @('name = Wrap("ann")')
 }
 Test-Case 'redact: long lines of typed values, comparisons and flags stay fast' {
@@ -4320,7 +4319,7 @@ Test-Case 'redact: the host stays when the user of a URL is named like a secret'
     Assert-Masked @(
         @("git clone https://${user}:$v@example.com/x.git", "git clone https://${user}:[redacted]@example.com/x.git"),
         @("https://${user}:$v@example.com", "https://${user}:[redacted]@example.com"),
-        @("https://${user}:a@$v@example.com/x", "https://${user}:[redacted]"),
+        @("https://${user}:a@$v@example.com/x", "https://${user}:[redacted]@example.com/x"),
         @("${user}: [redacted]@$v", "${user}: [redacted]")
     ) @('https://example.com:8080/x', 'https://example.com/a?b=c', 'C:\work\alpha\a.txt')
 }
@@ -4334,6 +4333,332 @@ Test-Case 'redact: long lines of quotes, flags and headers stay fast' {
         # A pattern that runs out of its time gives up early, and the page then hides the whole text.
         Assert-True (-not $text.Contains('[hidden:')) "$part was not checked in time"
     }
+}
+# Each text holds the probe: it must be gone, a mark must be there, and a second pass must change nothing.
+function Assert-Gone($Texts, [string]$Probe) {
+    foreach ($t in $Texts) {
+        $r = [CcDash.Analytics]::Redact($t)
+        $show = $t -replace "`n", '\n'
+        Assert-True (-not $r.Contains($Probe)) "masked in: $show -> $($r -replace "`n", '\n')"
+        Assert-True ($r.Contains('[redacted]')) "marker in: $show"
+        Assert-Equal ([CcDash.Analytics]::Redact($r)) $r "a second pass: $show"
+    }
+}
+Test-Case 'redact: a plain text for a secure string is masked in every order of the arguments' {
+    $v = 'Qz7' * 4; $cap = 'Pass' + 'word'; $cts = 'ConvertTo-' + 'SecureString'; $K = 'DB_' + $cap.ToUpper(); $m = '[redacted]'
+    Assert-Gone @(
+        "New-LocalUser x -$cap ($cts `"$v`" -AsPlainText -Force)",
+        "Set-Thing -Admin$cap ($cts `"$v`" -AsPlainText -Force)",
+        "New-ADUser x -Account$cap ($cts '$v' -AsPlainText -Force) -Enabled `$true",
+        "`$$K = $cts -AsPlainText -Force `"$v`"",
+        "`$x = $cts -AsPlainText -Force `"$v`"",
+        "`"$v`" | $cts -AsPlainText -Force",
+        "`$s = $cts -AsPlainText -Force -String `"$v`"",
+        "`$s = $cts -AsPlainText `"$v`" -Force",
+        "`$s = $cts $v -AsPlainText -Force",
+        "`$s = $cts `"$v`" -AsPlainText -Force",
+        "Set-Thing -$cap (Get-Value `"$v`") -Force"
+    ) $v
+    Assert-Masked @(
+        , @("`$s = $cts -AsPlainText -Force -String `"$v`"; next", "`$s = $cts -AsPlainText -Force -String $m; next")
+    ) @("`$s = $cts `$plain -AsPlainText -Force", "`$s = Read-Host -AsSecureString")
+}
+Test-Case 'redact: the value of a secret key is masked when it is an expression' {
+    $v = 'Qz7' * 4; $p1 = 'ab1' * 3; $pw = 'pass' + 'word'; $K = 'DB_' + $pw.ToUpper(); $tok = 'tok' + 'en'; $m = '[redacted]'
+    $texts = @(
+        "$K = os.getenv(`"NAME`", `"$v`")",
+        "$K = process.env.NAME || `"$v`"",
+        "$K = cfg.value ?? `"$v`"",
+        "$K = cfg.value or `"$v`"",
+        "${K}: [`"$v`"]",
+        "$K = [`n    `"$v`",`n]",
+        "${K}: SecretStr = SecretStr(`"$v`")",
+        "${pw}: str = Field(`"$v`")",
+        "${pw}: str = Field(default=`"$v`", description=`"text`")",
+        "$K = `"`"`"$v`"`"`"",
+        "$K = '''$v'''",
+        "$K = `"$p1`" + `"$v`"",
+        "$K = `"$p1`" +`n    `"$v`"",
+        "$K = x if y else `"$v`"",
+        "$K = {$v}"
+    )
+    foreach ($pre in 'b', 'f', 'r', 'u', 'rb', '@', '$', '$@') { $texts += "$K = $pre`"$v`""; $texts += "$K = $pre'$v'" }
+    Assert-Gone $texts $v
+    Assert-Masked @(
+        @("$K = os.getenv(`"NAME`", `"$v`")", "$K = os.getenv($m, $m)"),
+        @("${pw}: str = `"$v`"", "${pw}: str = $m"),
+        @("$tok = `"$v`".strip() # note", "$tok = $m.strip() # note"),
+        @("$K=$v && echo `"done`"", "$K=$m && echo `"done`""),
+        @("tool --$pw=$v -e `"select 1`"", "tool --$pw=$m -e `"select 1`"")
+    ) @("name = os.getenv(`"NAME`", `"x`")", 'title = "a" + "b"')
+}
+Test-Case 'redact: a key in Markdown, in an index, in a table row or as an argument is masked' {
+    $v = 'Qz7' * 4; $pw = 'pass' + 'word'; $cap = 'Pass' + 'word'; $K = 'DB_' + $pw.ToUpper(); $tok = 'tok' + 'en'; $m = '[redacted]'
+    Assert-Gone @(
+        "os.environ[`"$K`"] = `"$v`"",
+        "headers[`"x-api-$('key')`"] = `"$v`"",
+        "`$h['$pw'] = '$v'",
+        "**$cap**: $v",
+        "``$K``: $v",
+        "**${cap}:** $v",
+        "- **${cap}:** ``$v``",
+        "| $pw | $v |",
+        "| ``$K`` | ``$v`` | note |",
+        "$K += `"$v`"",
+        "$K ?= $v",
+        "${K}?: string = `"$v`"",
+        "const $K string = `"$v`"",
+        "char $K[] = `"$v`";",
+        "define('$K', '$v');",
+        "setenv(`"$($tok.ToUpper())`", `"$v`")",
+        "os.environ.setdefault(`"$K`", `"$v`")",
+        "if ($pw != `"$v`") {",
+        "$pw ||= `"$v`"",
+        "$pw ??= `"$v`"",
+        ('{\"content\":\"{\\\"' + $pw + '\\\": \\\"' + $v + '\\\"}\"}'),
+        ("$('com.example.' * 6)$pw = `"$v`""),
+        ("$('SERVICE_' * 9)$K=$v")
+    ) $v
+    Assert-Masked @(
+        @("**$cap**: $v", "**$cap**: $m"),
+        @("| $pw | $v | note |", "| $pw | $m | note |"),
+        @("define('$K', '$v');", "define('$K', $m);")
+    ) @('| name | ann |', "| $tok count | 5 |", '**Name**: ann', 'x["name"] = "ann"', "define('NAME', 'ann');", 'count += 1', "if ($pw != other) {")
+}
+Test-Case 'redact: the lines below a YAML key named like a secret, and block texts, are masked' {
+    $v = 'Qz7' * 4; $w = 'Yk8' * 4; $pw = 'pass' + 'word'; $K = 'DB_' + $pw.ToUpper(); $tok = 'tok' + 'en'; $sec = 'sec' + 'ret'; $m = '[redacted]'
+    Assert-Gone @(
+        "${sec}:`n  ${pw}: $v",
+        "${pw}:`n${tok}: $v",
+        "${K}: |`n  $v`n  $v",
+        "${K}: >-`n  $v",
+        "${sec}:`n  value: $v`n  user: ann",
+        "${pw}:`n  - $v`n  - $v",
+        "${pw}:`n    $v",
+        "${pw}:`n$v",
+        "$K=`n$v",
+        "$K = \`n    `"$v`"",
+        "$K =`n    `"$v`""
+    ) $v
+    Assert-Masked @(
+        @("${sec}:`n  value: $v`n  user: ann`nnext: 1", "${sec}:`n  value: $m`n  user: $m`nnext: 1"),
+        @("${K}: |`n  $v`n  $w`nnext: 1", "${K}: |`n  $m`n  $m`nnext: 1"),
+        @("$K=`nNEXTVAR=hello", "$K=`nNEXTVAR=hello"),
+        @("${sec}KeyRef:`n  name: my-name`n  key: k", "${sec}KeyRef:`n  name: my-name`n  key: k"),
+        @("if ${pw}:`n    return True", "if ${pw}:`n    return True"),
+        @("${pw}:`n  child: x", "${pw}:`n  child: $m")
+    ) @("name:`n  first: ann`n  last: lee", "text: |`n  one`n  two")
+}
+Test-Case 'redact: a quote that does not close on its line does not show a later value' {
+    $v = 'Qz7' * 4; $pw = 'pass' + 'word'; $tok = 'tok' + 'en'
+    Assert-Gone @(
+        "$pw = `"ab\`"`n$tok = `"$v`"",
+        "$pw = `"abc`nother = 1`n$tok = `"$v`"",
+        "$pw = 'it`nother = 1`n$tok = '$v'",
+        "$pw = `"abc`nname = `"ann`"`n$tok = `"$v`""
+    ) $v
+}
+Test-Case 'redact: URL passwords with an empty user, a slash or an at sign are masked' {
+    $v = 'Qz7' * 4; $p1 = 'ab1' * 3; $m = '[redacted]'
+    Assert-Gone @(
+        "REDIS_URL=redis://:$v@host:6379/0",
+        "postgres://user:ab/$v@host/db",
+        "postgres://app:$p1@$v@db.example.com/x",
+        "jdbc:oracle:thin:scott/$v@dbhost:1521/x"
+    ) $v
+    Assert-Masked @(
+        @("redis://:$v@host:6379/0", "redis://:$m@host:6379/0"),
+        @("postgres://app:$p1@$v@db.example.com/x", "postgres://app:$m@db.example.com/x"),
+        @("https://ann:$v@example.com/x?mail=a@example.com", "https://ann:$m@example.com/x?mail=a@example.com")
+    ) @('https://example.com:8080/@scope/name', 'http://localhost:3000/a@b', 'ssh://git@example.com/x', 'https://example.com/x: see a@example.com')
+}
+Test-Case 'redact: unquoted values with separators, and doubled or escaped quotes, are masked' {
+    $v = 'Yk8' * 4; $p1 = 'ab1' * 3; $pw = 'pass' + 'word'; $K = 'DB_' + $pw.ToUpper(); $m = '[redacted]'
+    $texts = @("${pw}: $p1 $v", "$K = '$p1''$v'", "$K = '$p1\'$v'", "$K = @`"$p1`"`"$v`"")
+    foreach ($sep in ',', ';', "'", '"', '\') { $texts += "$K=$p1$sep$v" }
+    foreach ($sep in ',', ';', '\') { $texts += "$K=$sep$v" }
+    Assert-Gone $texts $v
+    Assert-Masked @(
+        @("Server=localhost;$pw=$p1;$v;Database=db", "Server=localhost;$pw=$m;Database=db"),
+        @("curl -H `"x-api-$('key'): $v`" -d `"data`" https://example.com", "curl -H `"x-api-$('key'): $m`" -d `"data`" https://example.com"),
+        @("f($pw=$v, name='ann')", "f($pw=$m, name='ann')"),
+        @("{`"$pw`": $v, `"name`": `"ann`"}", "{`"$pw`": $m, `"name`": `"ann`"}")
+    ) @('name=a,b;c', "title = 'it''s'")
+}
+Test-Case 'redact: short key names for passwords, signatures and credentials are masked' {
+    $v = 'Qz7' * 4; $m = '[redacted]'
+    Assert-Gone @(
+        "DB_PASS=$v", "SMTP_PASS=$v", "pass: `"$v`"", "_auth=$v", "{`"auths`":{`"example.com`":{`"auth`": `"$v`"}}}", "SIGNING_KEY=$v", "APP_KEY=$v",
+        "credentials=$v", "https://acct.blob.example.net/c/f.txt?sv=2022&sp=r&sig=$v", "tool --db-pass $v", "keytool -storepass $v -list"
+    ) $v
+    Assert-Masked @(, @("DB_PASS=$v", "DB_PASS=$m")) @('pass: 12', 'fail: 0, pass: 3', 'auth: true', 'bypass=on', 'compass: north', 'passes=3', 'credentials: include', 'signature: none',
+        'author: ann', 'keys: 5', 'tool --bypass list')
+}
+Test-Case 'redact: passwords in command lines are masked' {
+    $v = 'Qz7' * 4; $p1 = 'ab1' * 3; $pw = 'pass' + 'word'; $m = '[redacted]'
+    Assert-Gone @(
+        "mysql -P3306 -u root -p$v mydb",
+        "mariadb -u root -p$v mydb",
+        "mysqlimport -u root -p$v mydb f.txt",
+        "curl -ubob:$v https://example.com",
+        "curl -u `"bob:$p1 $v`" https://example.com",
+        "docker login -u bob -p $v registry.example.com",
+        "psexec \\host -u bob -p $v cmd",
+        "curl -b 'session=$v' https://example.com",
+        "curl --cookie `"a=1; b=$v`" https://example.com",
+        "[`"tool`",`"--$pw`",`"$v`"]",
+        "args:`n  - --$pw`n  - $v",
+        "tool --db_$pw -$v run",
+        "cmdkey /add:host /user:bob /pass:$v",
+        "schtasks /create /tn x /tr y /ru bob /rp $v",
+        "net user bob $v /add",
+        "net use Z: \\srv\share $v /user:bob",
+        "New-Object PSCredential(`"bob`", `"$v`")",
+        "7z a -p$v out.7z dir",
+        "openssl rsa -in a -passin pass:$v",
+        "ALTER USER app WITH $($pw.ToUpper()) '$v';",
+        "CREATE USER app IDENTIFIED BY '$v';",
+        "client.set$($pw.Replace('p', 'P'))(`"$v`")",
+        "builder.$pw(`"$v`").build()",
+        "kubectl create secret generic x --from-literal=db_pass=$v",
+        "kubectl create secret generic x --from-literal=other=$v",
+        "pscp -pw $v a.txt host:"
+    ) $v
+    Assert-Masked @(
+        @("mysql -P3306 -u root -p$v mydb", "mysql -P3306 -u root -p$m mydb"),
+        @("net user bob $v /add", "net user bob $m /add"),
+        @("curl -u `"bob:$p1 $v`" https://example.com", "curl -u `"bob:$m`" https://example.com")
+    ) @('mysql -h db -port 3306', 'mysql -h db -prompt x', 'mysql -h db -P 3306 -u root -p', 'docker run -u 1000:1001 img', 'net user bob /delete', 'net use Z: \\srv\share /persistent:no',
+        'curl -b cookies.txt https://example.com', 'git checkout -b a=b', '7z a out.7z dir -r')
+}
+Test-Case 'redact: a name and its value in separate places are masked' {
+    $v = 'Qz7' * 4; $pw = 'pass' + 'word'; $K = 'DB_' + $pw.ToUpper(); $m = '[redacted]'
+    Assert-Gone @(
+        "<$pw>$v</$pw>",
+        "<add key=`"$pw`" value=`"$v`"/>",
+        "<property name=`"$K`" value=`"$v`" />",
+        "{`"name`":`"$K`",`"value`":`"$v`"}",
+        "{`"name`": `"$K`", `"value`": `"$v`"}",
+        "- name: $K`n  value: $v",
+        "- name: $K`n  value: `"$v`"",
+        "ENV $K $v",
+        "setx $K $v",
+        "setx $K `"$v`" /M",
+        "machine example.com login bob $pw $v",
+        "machine example.com`n  login bob`n  $pw $v"
+    ) $v
+    Assert-Masked @(
+        @("<$pw>$v</$pw>", "<$pw>$m</$pw>"),
+        @("- name: $K`n  value: $v`n- name: OTHER`n  value: x", "- name: $K`n  value: $m`n- name: OTHER`n  value: x"),
+        @("ENV $K $v`nRUN make", "ENV $K $m`nRUN make")
+    ) @('<name>ann</name>', '<add key="name" value="ann"/>', '{"name":"NAME","value":"ann"}', "- name: NAME`n  value: ann", 'ENV NAME ann', 'setx NAME ann', "List<$('Tok' + 'en')> items")
+}
+Test-Case 'redact: more token shapes, key bodies with no opening marker and cut keys are masked' {
+    $a = 'aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0hJ3lO6rU9x'; $m = '[redacted]'
+    $shapes = @(
+        ('h' + 'f_' + $a.Substring(0, 34)), ('S' + 'G.' + $a.Substring(0, 22) + '.' + $a), ('xa' + 'pp-1-A0' + '-12345-' + $a), ('py' + 'pi-' + $a + $a),
+        ('do' + 'p_v1_' + $a), ('sh' + 'pat_' + $a.Substring(0, 32)), ('ya' + '29.' + $a), ('gs' + 'k_' + $a), ('wh' + 'sec_' + $a)
+    )
+    # No value in the message: a secret scanner would take it for a real one.
+    foreach ($t in $shapes) { Assert-True ([CcDash.Analytics]::Redact("use $t here") -ceq "use $m here") "shape $($t.Substring(0, 4))" }
+    $hook = 'curl https://hooks.' + 'sla' + 'ck' + '.com/' + 'serv' + 'ices' + '/T00000000/B00000000/' + $a.Substring(0, 24)
+    Assert-True (-not [CcDash.Analytics]::Redact($hook).Contains($a.Substring(0, 24))) 'chat webhook'
+    $b1 = 'Ab1+' * 16; $b2 = 'Cd2/' * 16; $b3 = ('Ef3' * 10) + '=='
+    $end = '-----END ' + 'RSA ' + 'PRIVATE KEY-----'; $begin = '-----BEGIN ' + 'RSA ' + 'PRIVATE KEY-----'
+    $r = [CcDash.Analytics]::Redact("context`n$b1`n$b2`n$b3`n$end`nafter")
+    Assert-Equal $r "context`n$m`nafter" 'body lines before a closing marker'
+    $r = [CcDash.Analytics]::Redact("context line`n $b1`n`f$b2`nafter line")
+    Assert-True (-not ($r.Contains($b1) -or $r.Contains($b2))) 'body lines with no marker'
+    Assert-True ($r.StartsWith('context line') -and $r.EndsWith('after line')) 'the lines around them stay'
+    $r = [CcDash.Analytics]::Redact("PuTTY-User-Key-File-3: ssh-ed25519`nPrivate-Lines: 1`n$($b3)`nPrivate-MAC: 00ff")
+    Assert-True (-not $r.Contains($b3)) 'PuTTY key body'
+    Assert-Equal ([CcDash.Analytics]::Redact("The line $begin starts a key.`nThis text is not a key body.")) "The line $m`nThis text is not a key body." 'an opening marker in a sentence takes its line only'
+    Assert-Equal ([CcDash.Analytics]::Redact("$begin`n$b1`n$b2")) $m 'a key with no end is masked to its last body line'
+    Assert-Equal ([CcDash.Analytics]::Redact("a`n$b1`nb")) "a`n$b1`nb" 'one such line alone stays'
+}
+Test-Case 'redact: words after a secret word in a sentence or in code stay' {
+    $pw = 'pass' + 'word'; $tok = 'tok' + 'en'; $sec = 'sec' + 'ret'; $m = '[redacted]'
+    Assert-Masked @(
+        @("function f(${pw}: string, $tok = `"abc`") {", "function f(${pw}: string, $tok = $m) {"),
+        @("It works without the ${tok}: see the notes below", "It works without the ${tok}: $m the notes below"),
+        @("$tok = function (r) {`n  return 'a';`n}", "$tok = $m (r) {`n  return 'a';`n}")
+    ) @("var sig = a + 'b' + c", "fetch(url, { credentials: 'omit', cache: 'no-store' })", "open http://localhost/#t=<$tok>``. Then go on", "var x_$tok = (function () {`n  var a = f('');`n})","the change-$pw form is broken", "function f(${pw}: string) {", "$tok = getToken()", "$tok = self.get_$tok()", "git commit -m `"add refresh-$tok handling`"",
+        "this is non-$sec data only", "${pw}: str", "${tok}: Optional[str] = None", "$pw = null", "interface A { ${pw}: string; name: string }")
+}
+Test-Case 'redact: long lines of the new shapes stay fast' {
+    $pw = 'pass' + 'word'; $cts = 'ConvertTo-' + 'SecureString'; $b = 'Ab1+' * 16
+    $parts = @("$pw = f(`"a`", ", "$pw = a or ", "$pw = [", "${pw}:`n  a: b`n", "${pw}: |`n", "**$pw**: ", "| $pw | a ", "x[`"$pw`"] = ", "'a', ", '"a","b",', "<$pw>", '<a>', "name: $pw value: ",
+        "$pw = '\'", "$pw = `"\`"", "$pw = `"`"`"", "$pw=a,b;c\d", "$cts -a ", ' -u a:b', ' -u "a:', 'mysql -p', 'curl -b a ', "$pw 'a' ", "set_$pw(", '://a:b/c', '://:', "$b`n", "$b ", 'a.b.c_d-', "$pw !=", "if ${pw}:`n  ",
+        '-----BEGIN ' + 'PRIVATE KEY-----', '-----END ' + 'PRIVATE KEY-----', '(', '[', '{', '"', "'", '`', '\', '=', ':', ', ', "`n")
+    foreach ($part in $parts) {
+        $text = $part * [int][Math]::Ceiling(200000 / $part.Length)
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        [void][CcDash.Analytics]::Redact($text)
+        $sw.Stop()
+        Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$($part -replace "`n", '\n') took $($sw.ElapsedMilliseconds) ms"
+    }
+}
+Test-Case 'changes: a flag at the start of a changed line is masked, and a token cut at the line limit is not shown' {
+    $e = New-TestEnv
+    $v = 'Qz7' * 4; $flag = '-Db' + 'Pass' + 'word'; $key = 'pass' + 'word'; $m = '[redacted]'
+    # The line is cut inside the token: what is left of it is too short for its pattern.
+    $tok = 'np' + 'm_' + ('B7' * 30)
+    $long = '+"' + $key + '":"' + ('a' * 3955) + '" x ' + $tok
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-EditResultLine -Uuid 'fl1' -Ts $T0 -Result @{ filePath = 'C:\work\alpha\run.ps1'; structuredPatch = @((New-Patch @("-$flag $v", "+$flag $v", ' context', $long))) })
+    )
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $lines = @((Get-ChangedFile (ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1'))) 'run.ps1').hunks[0].lines)
+    Assert-Equal ($lines[0..2] -join '|') "-$flag $m|+$flag $m| context" 'the flag at column 0'
+    Assert-Equal $lines[3] "+`"$key`":$m x " 'the cut token is gone'
+}
+Test-Case 'diff: a value in the line after its key is masked in the Git diff, and the signs stay' {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Skip-Test 'git not found' }
+    $e = New-TestEnv
+    $v = 'Qz7' * 4; $w = 'Yk8' * 4; $K = 'DB_' + 'PASS' + 'WORD'; $flag = '-Db' + 'Pass' + 'word'
+    $repo = Join-Path (New-TempDir) 'repo'
+    [void][IO.Directory]::CreateDirectory($repo)
+    Invoke-Git $repo @('init', '-q')
+    Invoke-Git $repo @('config', 'user.email', 'test@example.invalid')
+    Invoke-Git $repo @('config', 'user.name', 'tester')
+    Invoke-Git $repo @('config', 'commit.gpgsign', 'false')
+    Invoke-Git $repo @('config', 'core.autocrlf', 'false')
+    [IO.File]::WriteAllText((Join-Path $repo 'a.py'), "first`n$K =`n    `"$w`"`nlast`n", $Utf8)
+    Invoke-Git $repo @('add', '-A')
+    Invoke-Git $repo @('commit', '-q', '-m', 'init')
+    [IO.File]::WriteAllText((Join-Path $repo 'a.py'), "first`n$K =`n    `"$v`"`n$flag $v`n-- a comment`nlast`n", $Utf8)
+    Add-Lines (Get-TranscriptPath $e 'S-D') @((New-AssistantLine -Sid S-D -Ts $T0 -MsgId 'd1' -Cwd $repo))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $e.Cfg.GitDiffFolders.Add($repo)
+    $lines = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S-D'))).lines)
+    $text = $lines -join "`n"
+    Assert-True (-not ($text.Contains($v) -or $text.Contains($w))) 'no value in the diff'
+    Assert-True ($lines -contains '-    [redacted]' -and $lines -contains '+    [redacted]') 'the value lines keep their signs'
+    Assert-True ($lines -contains "+$flag [redacted]") 'a flag at the start of an added line'
+    Assert-True ($lines -contains '+-- a comment') 'an added line that starts with dashes'
+    Assert-True ($lines -contains '--- a/a.py' -and $lines -contains '+++ b/a.py') 'the header lines stay'
+    Assert-True (-not ($text.Contains("`v") -or $text.Contains("`f"))) 'no stand-in is left'
+}
+Test-Case 'live: a secret in a session title is masked in every answer' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $v = 'Qz7' * 4; $w = 'Yk8' * 4; $key = 'pass' + 'word'
+    Add-Lines (Get-TranscriptPath $e 'TT') @((New-StdStepLine -Sid TT -Ts ($now - 2000) -MsgId tt1), (New-TitleLine 'TT' "deploy with $key=$v"))
+    Add-Lines (Get-TranscriptPath $e 'TL') @((New-StdStepLine -Sid TL -Ts ($now - 1000) -MsgId tl1), (New-TitleLine 'TL' 'plain title'))
+    Write-LiveSession $e "$PID.json" $PID 'TL' 'busy' "run with $key=$w"
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    Assert-Equal $s.Sessions['TT'].Name "deploy with $key=[redacted]" 'the name of the session'
+    Assert-Equal $s.Sessions['TT'].Title "deploy with $key=$v" 'the title itself stays as it is, for the match of a fork'
+    $answers = [ordered]@{
+        live = $an.Live(); feed = $an.Feed(80); session = $an.Session('TT'); liveSession = $an.Session('TL'); report = $an.Report($now - $MS_HOUR, $now + $MS_HOUR, 0, $null, 'all')
+    }
+    foreach ($k in $answers.Keys) {
+        $json = [CcDash.J]::ToJson($answers[$k])
+        Assert-True (-not ($json.Contains($v) -or $json.Contains($w))) "no secret in $k"
+    }
+    Assert-True ([CcDash.J]::ToJson($answers.live).Contains("run with $key=[redacted]")) 'the name from the live session file is shown, masked'
+    Assert-True ([CcDash.J]::ToJson($answers.report).Contains("deploy with $key=[redacted]")) 'the title is shown, masked'
 }
 Test-Case 'live: secrets in the names of edited files are masked' {
     $e = New-TestEnv

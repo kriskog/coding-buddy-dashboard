@@ -45,7 +45,7 @@ namespace CcDash
                     var r = doc.RootElement;
                     var ls = new LiveSession
                     {
-                        Pid = (int)J.Num(r, "pid"), Sid = J.Str(r, "sessionId"), Name = J.Str(r, "name"), Cwd = J.Str(r, "cwd"),
+                        Pid = (int)J.Num(r, "pid"), Sid = J.Str(r, "sessionId"), Name = Redact(J.Str(r, "name")), Cwd = J.Str(r, "cwd"),
                         Status = J.Str(r, "status") ?? "unknown", Kind = J.Str(r, "kind"), Entry = J.Str(r, "entrypoint"),
                         StartedAt = J.Num(r, "startedAt"), UpdatedAt = J.Num(r, "updatedAt"), StatusUpdatedAt = J.Num(r, "statusUpdatedAt")
                     };
@@ -1191,6 +1191,8 @@ namespace CcDash
         static Regex Rx(string pattern) => new Regex(pattern, RegexOptions.Compiled | RegexOptions.CultureInvariant, RxTimeout);
 
 
+        const string Mark = "[redacted]";
+
         static readonly Regex[] SecretPatterns =
         {
             Rx(@"sk-ant-[A-Za-z0-9_\-]{8,}"),
@@ -1198,51 +1200,204 @@ namespace CcDash
             Rx(@"github_pat_[A-Za-z0-9_]{20,}"),
             Rx(@"\bAKIA[0-9A-Z]{16}\b"),
             Rx(@"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
+            Rx(@"\bxapp-[A-Za-z0-9\-]{10,}"),
             Rx(@"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
-            Rx(@"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)"),
             Rx(@"\bsk-(?:proj-|live_|test_)?[A-Za-z0-9_\-]{20,}"),
             Rx(@"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
             Rx(@"\bAIza[0-9A-Za-z_\-]{30,}"),
             Rx(@"\bglpat-[A-Za-z0-9_\-]{16,}"),
             Rx(@"\bnpm_[A-Za-z0-9]{30,}"),
+            Rx(@"\bhf_[A-Za-z0-9]{30,}"),
+            Rx(@"\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"),
+            Rx(@"\bpypi-[A-Za-z0-9_\-]{30,}"),
+            Rx(@"\bdo[opr]_v1_[A-Za-z0-9]{30,}"),
+            Rx(@"\bshp(?:at|ca|pa|ss)_[A-Za-z0-9]{30,}"),
+            Rx(@"\bya29\.[A-Za-z0-9_\-.]{20,}"),
+            Rx(@"\bgsk_[A-Za-z0-9]{30,}"),
+            Rx(@"\bwhsec_[A-Za-z0-9+/=]{20,}"),
         };
-        // key = value / key: value / "key": "value" (JSON, also escaped inside a JSON string) / key=value;
-        // The key is one identifier (atomic, max 64 chars, starts only at an identifier boundary, up to two dashes
-        // or dots before it), so the match is linear. It can start with an underscore or a digit (_authToken). KeyIsSecret then decides on the words of the key: PGPASSWORD,
+        // The address of a chat webhook: its path is the secret.
+        static readonly Regex Webhook = Rx(@"(?i)(\bhooks\.[a-z0-9\-]{1,40}\.com/(?:services|workflows|triggers)/|/api/webhooks/[0-9]{5,}/)[A-Za-z0-9_/\-]{20,}");
+
+        /// <summary>Builds the masked text: the parts between the cuts, and one mark for each cut. The cuts come in order.</summary>
+        sealed class Masked
+        {
+            readonly string _s;
+            StringBuilder _sb;
+            int _copied, _markEnd = -1;
+            public Masked(string s) { _s = s; }
+            public void Cut(int from, int to)
+            {
+                if (to <= _copied) return;
+                if (from < _copied) from = _copied;
+                _sb ??= new StringBuilder(_s.Length);
+                // A cut right after the last one shares its mark.
+                if (!(from == _copied && _markEnd == _copied)) _sb.Append(_s, _copied, from - _copied).Append(Mark);
+                _copied = _markEnd = to;
+            }
+            public override string ToString() => _sb == null ? _s : _sb.Append(_s, _copied, _s.Length - _copied).ToString();
+        }
+
+        static bool IsIndent(char c) => c == ' ' || c == '\t' || c == '\v' || c == '\f';
+        static bool IsSpace(char c) => c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r' || c == '\n';
+        static int LineStart(string s, int i) => i <= 0 ? 0 : s.LastIndexOf('\n', i - 1) + 1;
+        /// <summary>The end of the line, before its line break.</summary>
+        static int LineEnd(string s, int i)
+        {
+            int e = s.IndexOf('\n', i);
+            if (e < 0) e = s.Length;
+            return e > i && s[e - 1] == '\r' ? e - 1 : e;
+        }
+        static int SkipIndent(string s, int i) { while (i < s.Length && IsIndent(s[i])) i++; return i; }
+
+        // ---------- key blocks ----------
+
+        const string KeyBlockName = "[A-Z ]*" + "PRIVATE KEY(?: BLOCK)?-----";
+        static readonly Regex KeyBlockBegin = Rx("-----BEGIN " + KeyBlockName);
+        // Two or more lines of base64 only, the first one 40 characters or longer: the body of a key with no marker in sight.
+        static readonly Regex Base64Lines = Rx(
+            @"(?m)^([ \t\v\f]*)(?>[A-Za-z0-9+/]{40,})={0,2}[ \t]*\r?\n(?:[ \t\v\f]*(?>[A-Za-z0-9+/]{4,})={0,2}[ \t]*(?:(\r?\n)|\z))+");
+        static readonly Regex PuttyKey = Rx(
+            @"(Private-Lines:[ \t]*[0-9]+[ \t]*\r?\n[ \t\v\f]*)(?>[A-Za-z0-9+/=]+)(?:[ \t]*\r?\n[ \t\v\f]*(?>[A-Za-z0-9+/=]+)(?![^\s]))*");
+
+        /// <summary>A line of a key body: base64 (also the URL kind) and nothing else, at least the given length.</summary>
+        static bool IsKeyBody(string s, int from, int to, int min)
+        {
+            from = SkipIndent(s, from);
+            while (to > from && (s[to - 1] == ' ' || s[to - 1] == '\t' || s[to - 1] == '\r')) to--;
+            if (to - from < min) return false;
+            for (int i = from; i < to; i++)
+            {
+                char c = s[i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '_' || c == '-')) return false;
+            }
+            return true;
+        }
+
+        static readonly Regex KeyHeader = Rx(@"\G[ \t\v\f]*[A-Za-z][A-Za-z\-]{0,30}:[ \t]");
+
+        /// <summary>
+        /// The end of a key block that has no closing marker: the line of the opening marker, and the lines after it that
+        /// look like a key body. So a marker in a sentence does not hide the rest of the text.
+        /// </summary>
+        static int KeyBodyEnd(string s, int at)
+        {
+            int end = LineEnd(s, at), p = end;
+            while (true)
+            {
+                int line = s.IndexOf('\n', p) + 1;
+                if (line <= 0) break;
+                int e = LineEnd(s, line);
+                if (SkipIndent(s, line) < e)
+                {
+                    if (!IsKeyBody(s, line, e, 1) && !KeyHeader.IsMatch(s, line)) break;
+                    end = e;
+                }
+                p = e;
+            }
+            return end;
+        }
+
+        /// <summary>Masks key blocks: from the opening marker to the closing one, a block with one of the two, and body lines alone.</summary>
+        static string MaskKeyBlocks(string s)
+        {
+            var b = KeyBlockBegin.Match(s);
+            if (b.Success)
+            {
+                var o = new Masked(s);
+                bool noEnd = false;
+                while (b.Success)
+                {
+                    int body = b.Index + b.Length, to;
+                    var e = noEnd ? Match.Empty : KeyBlockEnd.Match(s, body);
+                    if (e.Success) to = e.Index + e.Length;
+                    else { noEnd = true; to = KeyBodyEnd(s, body); }
+                    o.Cut(b.Index, to);
+                    b = KeyBlockBegin.Match(s, to);
+                }
+                s = o.ToString();
+            }
+            var end = KeyBlockEnd.Match(s);
+            if (end.Success)
+            {
+                // A closing marker with no opening one (a hunk from the middle of a key): the body lines before it.
+                var o = new Masked(s);
+                for (; end.Success; end = KeyBlockEnd.Match(s, end.Index + end.Length))
+                {
+                    int line = LineStart(s, end.Index), top = line;
+                    if (SkipIndent(s, line) != end.Index) continue;
+                    while (top > 0)
+                    {
+                        int before = LineStart(s, top - 1);
+                        if (!IsKeyBody(s, before, top - 1, 16)) break;
+                        top = before;
+                    }
+                    if (top < line) o.Cut(SkipIndent(s, top), end.Index + end.Length);
+                }
+                s = o.ToString();
+            }
+            s = PuttyKey.Replace(s, "$1" + Mark);
+            return Base64Lines.Replace(s, m =>
+            {
+                bool digit = false, upper = false, lower = false, sign = false;
+                foreach (char c in m.Value)
+                {
+                    if (c >= '0' && c <= '9') digit = true;
+                    else if (c >= 'A' && c <= 'Z') upper = true;
+                    else if (c >= 'a' && c <= 'z') lower = true;
+                    else if (c == '+' || c == '/') sign = true;
+                }
+                // Not a list of hashes or of words.
+                return (digit && upper && lower) || (sign && digit) ? m.Groups[1].Value + Mark + m.Groups[2].Value : m.Value;
+            });
+        }
+
+        // ---------- names ----------
+
+        // The name of a key, with what can stand between it and the operator: a closing quote (also escaped, as inside a
+        // JSON string), Markdown marks, the bracket of an index (x["name"] = ...), a Go type. Then the operator, also
+        // "+=", "?=", "||=", "??=", "?:" and "!=". The name is one identifier (atomic, and it starts only at an identifier
+        // boundary, with up to two dashes or dots before it), so the match is linear, however long the name is. It can
+        // start with an underscore or a digit (_authToken). KeyIsSecret then decides on the words of the name: PGPASSWORD,
         // adminPassword, DB_PASSWORD, accessToken, AWS_SECRET_ACCESS_KEY and api-key match; max_tokens and tokenizer do not.
-        // The value is matched only after a secret key: MaskAssigned looks for more keys inside any other value.
-        static readonly Regex AssignKey = Rx(
-            @"(?<![A-Za-z0-9_.\-])[.\-]{0,2}((?>(?i:encryption[ ]key)|[A-Za-z0-9_$][A-Za-z0-9_.\-]{0,63}))(?![A-Za-z0-9_.\-])\\?[""']?\s*([:=]{1,3}>?)\s*");
-        // The last branch is a quote that never closes: to the end of the line.
-        static readonly Regex AssignValue = Rx(
-            @"\G(?:\\""(?:[^""\\]|\\(?!""))*\\""|""(?:[^""\\]|\\.)*""|'[^']*'|[^\s;,""'\\]+|\\?[""'][^\r\n]*)");
-        static readonly Regex AssignQuoted = Rx(@"\G\\?[""']");
-        static readonly Regex RestOfLine = Rx(@"\G[^\r\n]+");
-        // After the first value: " = " when that value was a type (name: str = "x", name: string | null = "x",
-        // name: Dict[str, str] = "x", name: &'static str = "x").
-        static readonly Regex AssignTyped = Rx(
-            @"\G(?:'\w{1,64}[ \t]+\w{1,64})?(?:[ \t]*(?:[|&][ \t]*[\w.\[\]<>?]{1,64}|,[ \t]*[\w.\[<]{0,64}[\]>]{1,8})){0,8}[ \t]*=(?![=>~])[ \t]*");
-        // name: str="x": the first value is a type name and one "=", and a quote follows. A value with base64 padding before
-        // the closing quote of a string ("...;key=abc==") ends the same way, so the name is short and has no digit.
-        static readonly Regex AssignTypeGlued = Rx(@"\G[A-Za-z_][A-Za-z_.\[\]<>?]{0,18}=(?=\\?[""'])");
-        // The quoted value after such a type, or after a call (name = Wrap("x")): it stays on its line. A quote that does
-        // not close there: to the end of the line.
-        static readonly Regex AssignQuotedLine = Rx(
-            @"\G(?:\\""(?:[^""\\\r\n]|\\(?![""\r\n]))*\\""|""(?:[^""\\\r\n]|\\[^\r\n])*""|'[^'\r\n]*'|\\?[""'][^\r\n]*)");
-        // An unquoted value after "==" or "=>" that is not a word, a variable or a call: 8 characters or more with a digit,
+        // The value is read only after a secret key: MaskAssigned looks for more keys inside any other value.
+        const string KeyPattern =
+            @"[.\-]{0,2}((?>(?i:encryption[ ]key)|[A-Za-z0-9_$][A-Za-z0-9_.\-]*))(?![A-Za-z0-9_.\-])" +
+            @"(?>(?:\\{0,7}[""'`]|\*\*|\]|\[[0-9]{0,6}\]){0,4})(?:[ \t]+(?:string|\[\]byte))?\s*((?:\?\?|\|\||[?+!])?[:=]{1,3}>?)(?:\*\*)?[ \t]*";
+        static readonly Regex AssignKey = Rx(@"(?<![A-Za-z0-9_.\-])" + KeyPattern);
+        // A key right here: the text is the next pair, not a part of the value before it.
+        static readonly Regex KeyAhead = Rx(@"\G(?:-[ \t]+)?(?:\\{0,7}[""'`])?" + KeyPattern);
+        // An unquoted value after "==", "!=" or "=>" that is not a word, a variable or a call: 8 characters or more with a digit,
         // or 20 or more, as in AuthRaw. The length is capped, and a longer value counts as a secret, so each try is short.
         static readonly Regex CodeSecret = Rx(
             @"\G(?!https?://)(?=[^\s""',;\\]{20}|[^\s""',;\\0-9]{0,19}[0-9])[^\s""',;\\$<>{}()\[\]=](?:(?>[^\s""',;\\$<>{}()\[\]]{7,511})(?=[\s""',;\\]|$)|[^\s""',;\\$<>{}()\[\]]{512})");
         static readonly Regex KeyWords = Rx(@"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+");
         static readonly string[] SecretWordEnds = { "password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "accesskey", "accountkey", "sharedaccesskey", "privatekey", "encryptionkey" };
-        static readonly string[] SecretPairs = { "api key", "access key", "account key", "private key", "encryption key", "client secret", "shared access" };
+        static readonly string[] SecretPairs = { "api key", "access key", "account key", "private key", "encryption key", "client secret", "shared access", "signing key", "app key", "master key", "auth key" };
+        // Weaker names. As the last word of a name: DB_PASS, aws_credentials. As the whole name: auth, sig (the signature in a
+        // signed URL). A plain word or a small number after one of them stays ("pass: 12", "auth: true").
+        static readonly string[] WeakLastWords = { "creds", "credential", "credentials" };
+        static readonly string[] WeakNames = { "auth", "sig" };
+        static readonly string[] NotPass = { "bypass", "compass", "encompass", "surpass", "trespass", "overpass", "underpass" };
         /// <summary>Keys checked in one text. A text with more is hidden. The largest diff (2 MB) stays below this in normal code.</summary>
         public const int RedactMaxKeys = 100_000;
         const string UncheckedText = "[hidden: text too large to check for secrets]";
 
         static List<string> WordsOf(string key) => KeyWords.Matches(key).Cast<Match>().Select(m => m.Value.ToLowerInvariant()).ToList();
 
-        static bool KeyIsSecret(string key) => WordsAreSecret(WordsOf(key));
+        static bool KeyIsSecret(string key) => SecretKind(key) > 0;
+
+        /// <summary>2: the name of a secret. 1: a weaker name. 0: neither.</summary>
+        static int SecretKind(string key) => SecretKind(WordsOf(key));
+
+        static int SecretKind(List<string> words)
+        {
+            if (WordsAreSecret(words)) return 2;
+            if (words.Count == 0) return 0;
+            var last = words[words.Count - 1];
+            if (Array.IndexOf(WeakLastWords, last) >= 0 || (last.EndsWith("pass", StringComparison.Ordinal) && Array.IndexOf(NotPass, last) < 0)) return 1;
+            return words.Count == 1 && Array.IndexOf(WeakNames, last) >= 0 ? 1 : 0;
+        }
 
         static bool WordsAreSecret(List<string> words)
         {
@@ -1255,79 +1410,603 @@ namespace CcDash
             return words.Count > 0 && words[words.Count - 1].EndsWith("cookie", StringComparison.Ordinal);
         }
 
-        /// <summary>The name of a flag is stricter: the secret word must be at its end, so "--password_file x" shows its path.</summary>
+        /// <summary>
+        /// The name of a flag is stricter: the secret word must be at its end, so "--password_file x" shows its path.
+        /// The same goes for a key whose value is in the lines below it (secretKeyRef: is not such a key).
+        /// </summary>
         static bool FlagIsSecret(string name)
         {
             var words = WordsOf(name);
-            return words.Count > 0 && (WordsAreSecret(words.GetRange(words.Count - 1, 1)) ||
+            return words.Count > 0 && (SecretKind(words.GetRange(words.Count - 1, 1)) > 0 ||
                 (words.Count > 1 && Array.IndexOf(SecretPairs, words[words.Count - 2] + " " + words[words.Count - 1]) >= 0));
         }
 
-        /// <summary>
-        /// End of the value of a secret key that starts at the given place, or -1 for no value. A passphrase is several words,
-        /// so it goes to the end of the line, except in a long flag (--passphrase=x), which takes one word.
-        /// </summary>
-        static int ValueEnd(string s, Match key, int start)
-        {
-            // https://user:[redacted]@host: UrlCreds masked the password, and the host stays.
-            const string masked = "[redacted]@";
-            if (key.Index >= 3 && string.CompareOrdinal(s, key.Index - 3, "://", 0, 3) == 0 && string.CompareOrdinal(s, start, masked, 0, masked.Length) == 0)
-            {
-                int stop = s.IndexOfAny(UrlHostEnds, start + masked.Length);
-                if (stop < 0 || s[stop] != '@') return start + masked.Length - 1;
-            }
-            bool phrase = !key.Value.StartsWith("--", StringComparison.Ordinal) && !AssignQuoted.IsMatch(s, start) &&
-                WordsOf(key.Groups[1].Value).Any(w => w.EndsWith("passphrase", StringComparison.Ordinal));
-            var v = (phrase ? RestOfLine : AssignValue).Match(s, start);
-            return v.Success ? v.Index + v.Length : -1;
-        }
+        // ---------- values ----------
+
         static readonly char[] UrlHostEnds = { '@', '/', ' ', '\t', '\r', '\n' };
+        // A call: the name stays, and the tail scan masks the quoted arguments.
+        static readonly Regex CallHead = Rx(@"\G(?>[A-Za-z_$][A-Za-z0-9_$]{0,127})(?:(?:\.|::|->)(?>[A-Za-z_$][A-Za-z0-9_$]{0,127})){0,8}\(");
+        // After "name:" these are types, not values (name: string, name: Optional[str] = "x").
+        static readonly Regex TypeWord = Rx(
+            @"\G(?:Optional\[)?(?:string|str|String|int|integer|number|float|double|bool|boolean|Boolean|bytes|any|Any|object|unknown|char|None|null|undefined|void|SecretStr|SecureString)\]?(?:\[\])?\??(?=[\s=,;)|\]}>]|$)");
+        static readonly Regex PlainValue = Rx(@"\G(?i:true|false|null|none|nil|undefined)(?=[\s,;)\]}]|$)");
+        static readonly Regex WeakValue = Rx(@"\G(?i:true|false|null|none|nil|undefined|yes|no|on|off|required|optional|include|omit|same-origin|[0-9]{1,4})(?=[\s,;)\]}]|$)");
+        static readonly Regex WeakQuoted = Rx(@"\G([""'])(?i:true|false|null|none|yes|no|on|off|required|optional|include|omit|same-origin|[0-9]{1,4})\1");
+        static readonly Regex PairWord = Rx(@"(?<![A-Za-z0-9_])(?:export|const|let|var|val|private|public|protected|internal|static|readonly|final|def|set|local|declare|my|our)$");
+        static readonly Regex ValueLead = Rx(@"\G(?:await|new|yield|return)[ \t]+");
+        // YAML: "name: |" and "name: >-" put the text in the lines below.
+        static readonly Regex BlockMark = Rx(@"\G[|>][+\-]?[0-9]?[+\-]?[ \t]*(?:#[^\r\n]{0,200})?(?=\r?\n)");
+        static readonly Regex ChildKey = Rx(@"\G(?:-[ \t]+)?\\{0,3}[""']?[A-Za-z0-9_.\-/$]{1,128}\\{0,3}[""']?[ \t]*:(?=[ \t\r\n]|$)[ \t]*");
+        // "if token:" starts a block of code, not of values.
+        static readonly Regex CodeLine = Rx(
+            @"\G(?:[}\])][ \t]*)?(?:if|elif|else|while|for|foreach|with|def|class|try|except|finally|case|switch|default|when|match|do|unless|until|function|fn|async|return|catch|public|private|protected|static)\b");
+        static readonly string[] TailWords = { "or", "and", "if", "else", "-or", "-and" };
+        const int TailMaxLines = 200, TailMaxChars = 20_000, GroupMaxChars = 512, BlockMaxLines = 2000;
+
+        /// <summary>
+        /// Reads the value of a secret key and masks it. A value is a quoted text (also over more lines, with a prefix, in
+        /// triple quotes, escaped as in a JSON string), a word, a group in brackets or a call. After it comes the tail: the
+        /// rest of the statement, where each quoted text is masked too ("a" + "b", x or "b", f("a", "b"), a list over more
+        /// lines). Every step moves forward, so the time is linear in the length of the text.
+        /// </summary>
+        sealed class ValueScan
+        {
+            readonly string s;
+            readonly int n;
+            readonly bool _path;
+            readonly Masked o;
+            // Per kind of quote: the place from which no closing one was found, so a text with many open quotes is read once.
+            readonly int[] _noClose = { int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue };
+            bool _tail, _needOp, _afterAssign;
+            int _tailPos, _tailStart, _depth, _tailLines, _operandEnd;
+
+            public ValueScan(string text, bool path = false) { s = text; n = text.Length; _path = path; o = new Masked(text); }
+            public string Text => s;
+            public string Result() => o.ToString();
+            public void Cut(int from, int to) => o.Cut(from, to);
+
+            public int Eol(int i) => LineEnd(s, i);
+            bool AtEol(int i) => i >= n || s[i] == '\n' || (s[i] == '\r' && (i + 1 >= n || s[i + 1] == '\n'));
+            bool MarkAt(int i) => string.CompareOrdinal(s, i, Mark, 0, Mark.Length) == 0;
+            static bool IsTerm(char c) => IsSpace(c) || c == ',' || c == ';' || c == ')' || c == ']' || c == '}';
+            static bool IsSep(char c) => c == ';' || c == ',' || c == '"' || c == '\'' || c == '\\';
+            static bool IsTokenStart(char c) => char.IsLetterOrDigit(c) || "_-+/=$@!#%^&*~.".IndexOf(c) >= 0;
+
+            /// <summary>A quote at i: bare, after up to 7 backslashes, or after a string prefix (b, f, r, u, @, $). at: the quote character.</summary>
+            public bool QuoteAt(int i, out int at, out int slashes)
+            {
+                at = i; slashes = 0;
+                if (i >= n) return false;
+                char c = s[i];
+                if (c == '"' || c == '\'' || c == '`') return true;
+                if (c == '\\')
+                {
+                    while (at < n && s[at] == '\\' && slashes < 7) { at++; slashes++; }
+                    return at < n && (s[at] == '"' || s[at] == '\'');
+                }
+                int p = i;
+                while (p < n && p - i < 2 && "bBfFrRuU@$".IndexOf(s[p]) >= 0) p++;
+                if (p > i && p < n && (s[p] == '"' || s[p] == '\'')) { at = p; return true; }
+                return false;
+            }
+
+            /// <summary>
+            /// The end of the quoted text whose quote is at "at". A text that goes over more lines takes the rest of the line
+            /// where it closes: that quote can be the opening one of another value. A quote that never closes ends with its line.
+            /// </summary>
+            public int QuotedEnd(int open, int at, int slashes)
+            {
+                char q = s[at];
+                int kind = (q == '"' ? 0 : q == '\'' ? 1 : 2) + (slashes > 0 ? 3 : 0), b = at + 1;
+                if (slashes == 0 && q != '`' && b + 1 < n && s[b] == q && s[b + 1] == q)
+                {
+                    int triple = q == '"' ? 6 : 7;
+                    int c = open >= _noClose[triple] ? -1 : s.IndexOf(q == '"' ? "\"\"\"" : "'''", b + 2, StringComparison.Ordinal);
+                    if (c >= 0) return c + 3;
+                    _noClose[triple] = Math.Min(_noClose[triple], open);
+                    return Eol(b + 2);
+                }
+                if (slashes == 0 && b < n && s[b] == q && (b + 1 >= n || IsTerm(s[b + 1]))) return b + 1;
+                if (open >= _noClose[kind]) return Eol(at);
+                bool lines = false;
+                for (int j = b; j < n; j++)
+                {
+                    char c = s[j];
+                    if (c == '\n') { lines = true; continue; }
+                    if (slashes == 0)
+                    {
+                        if (c == '\\')
+                        {
+                            // In single quotes a backslash is a plain character, unless the text clearly goes on after \'.
+                            if (q != '\'') j++;
+                            else if (j + 1 < n && s[j + 1] == '\'' && LaterOnLine('\'', j + 2)) j++;
+                            continue;
+                        }
+                        if (c != q) continue;
+                        // A doubled quote stands for one: 'it''s', @"say ""x""".
+                        if (q != '`' && j + 2 < n && s[j + 1] == q && !IsTerm(s[j + 2])) { j++; continue; }
+                        return lines ? Eol(j + 1) : j + 1;
+                    }
+                    if (c != q) continue;
+                    int run = 0;
+                    while (run < 16 && j - 1 - run >= b && s[j - 1 - run] == '\\') run++;
+                    if (run == slashes) return lines ? Eol(j + 1) : j + 1;
+                    if (run < slashes) return Eol(at); // the string around it has ended: as a quote that never closes
+                }
+                _noClose[kind] = open;
+                return Eol(at);
+            }
+
+            bool LaterOnLine(char c, int from)
+            {
+                if (from >= n) return false;
+                int e = s.IndexOf(c, from);
+                return e >= 0 && s.IndexOf('\n', from, e - from) < 0;
+            }
+
+            /// <summary>
+            /// The end of an unquoted value after "=": up to whitespace or a separator. One separator with more text right
+            /// after it is part of the value (a,b  a;b  a'b  a\b), unless that text is the next pair (a;Database=x).
+            /// </summary>
+            int BareEnd(int i)
+            {
+                int e = i;
+                while (true)
+                {
+                    while (e < n && !IsSpace(s[e]) && !IsSep(s[e])) e++;
+                    if (e >= n || !IsSep(s[e]) || (_path && s[e] == '\\')) break;
+                    int g = e + 1;
+                    if (g >= n || !IsTokenStart(s[g]) || KeyAhead.IsMatch(s, g)) break;
+                    e = g;
+                }
+                return e;
+            }
+
+            /// <summary>
+            /// The end of an unquoted value after ":": the rest of the line, because such a value can have spaces. It ends
+            /// before ", " and "; ", before a bracket that closes something opened earlier, and before a quote that closes a
+            /// text around the pair ("name: value" -d "data").
+            /// </summary>
+            int ColonEnd(int i)
+            {
+                int depth = 0, e = i, doubles = 0, singles = 0, ticks = 0;
+                for (; e < n; e++)
+                {
+                    char c = s[e];
+                    if (c == '\r' || c == '\n') break;
+                    bool last = e + 1 >= n;
+                    if (c == '(' || c == '[' || c == '{') depth++;
+                    else if (c == ')' || c == ']' || c == '}')
+                    {
+                        if (depth > 0) depth--;
+                        else if (last || IsTerm(s[e + 1])) break;
+                    }
+                    else if (c == ',' || c == ';') { if (depth == 0 && (last || IsSpace(s[e + 1]) || s[e + 1] == '"' || s[e + 1] == '\'')) break; }
+                    else if (c == '"' || c == '\'' || c == '`')
+                    {
+                        // The quote that closes one opened inside the value is part of it.
+                        ref int count = ref (c == '"' ? ref doubles : ref (c == '\'' ? ref singles : ref ticks));
+                        if (count % 2 == 0 && (last || IsTerm(s[e + 1]))) break;
+                        count++;
+                    }
+                }
+                while (e > i && (s[e - 1] == ' ' || s[e - 1] == '\t')) e--;
+                return e;
+            }
+
+            /// <summary>The bracket that closes the group at i, when it is near on the same line and no quote is inside. Else -1.</summary>
+            int GroupEnd(int i)
+            {
+                int depth = 0, stop = Math.Min(n, i + GroupMaxChars);
+                for (int e = i; e < stop; e++)
+                {
+                    char c = s[e];
+                    if (c == '\r' || c == '\n' || c == '"' || c == '\'' || c == '`' || (c == '[' && MarkAt(e))) return -1;
+                    if (c == '(' || c == '[' || c == '{') depth++;
+                    else if ((c == ')' || c == ']' || c == '}') && --depth == 0) return e;
+                }
+                return -1;
+            }
+
+            /// <summary>
+            /// True when the key stands where a pair starts: first on its line, or after a bracket, a comma, a quote or a
+            /// declaration word. In the middle of a sentence ("works without the token: see below") it is not a pair.
+            /// </summary>
+            bool StartsPair(int key)
+            {
+                int j = key - 1;
+                while (j >= 0 && (s[j] == '"' || s[j] == '\'' || s[j] == '`' || s[j] == '*' || s[j] == '\\')) j--;
+                int word = j;
+                while (j >= 0 && (s[j] == ' ' || s[j] == '\t')) j--;
+                if (j < 0 || j == word || !(char.IsLetterOrDigit(s[j]) || s[j] == '.' || s[j] == ')')) return true;
+                var before = PairWord.Match(s, Math.Max(0, j - 12), j + 1 - Math.Max(0, j - 12));
+                return before.Success;
+            }
+
+            void StartTail(int at)
+            {
+                _tail = true; _needOp = true; _afterAssign = false;
+                _tailPos = _tailStart = _operandEnd = at; _depth = 0; _tailLines = 0;
+            }
+
+            /// <summary>The value of the key in m. Returns the place where the search for keys goes on.</summary>
+            public int Value(Match m, bool weak)
+            {
+                var op = m.Groups[2];
+                string sign = op.Value, name = m.Groups[1].Value;
+                int pre = 0;
+                while (pre < sign.Length && sign[pre] != ':' && sign[pre] != '=') pre++;
+                string core = sign.Substring(pre);
+                int i = m.Index + m.Length, opEnd = op.Index + op.Length, at, slashes;
+                // "token == x", "token != x" and "token => x" are code. A quoted value after them is masked: 'token' => 'x' is a hash.
+                // So is an unquoted one that looks like a secret. "token==x" with no space is "token=" and a value that starts with "=".
+                bool code = core == "=>" || (pre == 1 && sign[0] == '!') || (pre == 0 && core.StartsWith("==", StringComparison.Ordinal) &&
+                    (char.IsWhiteSpace(s[op.Index - 1]) || (opEnd < n && char.IsWhiteSpace(s[opEnd]))));
+                if (code)
+                {
+                    if (QuoteAt(i, out at, out slashes)) { int end = QuotedEnd(i, at, slashes); o.Cut(i, end); return end; }
+                    var literal = CodeSecret.Match(s, i);
+                    if (literal.Success) { int end = Math.Max(BareEnd(i), literal.Index + literal.Length); o.Cut(i, end); return end; }
+                    return i;
+                }
+                _tail = false;
+                if (i >= n) return i;
+                bool url = m.Index >= 3 && string.CompareOrdinal(s, m.Index - 3, "://", 0, 3) == 0;
+                // https://user:[redacted]@host: UrlCreds masked the password, and the host stays.
+                if (url && MarkAt(i) && i + Mark.Length < n && s[i + Mark.Length] == '@')
+                {
+                    int stop = s.IndexOfAny(UrlHostEnds, i + Mark.Length + 1);
+                    if (stop < 0 || s[stop] != '@') { o.Cut(i, i + Mark.Length); return i + Mark.Length; }
+                }
+                bool colon = !url && core == ":" && StartsPair(m.Index);
+                // A passphrase is several words, so it goes to the end of the line, except in a long flag (--passphrase=x), which takes one word.
+                bool phrase = !m.Value.StartsWith("--", StringComparison.Ordinal) && WordsOf(name).Any(w => w.EndsWith("passphrase", StringComparison.Ordinal));
+                if (colon)
+                {
+                    var block = BlockMark.Match(s, i);
+                    if (block.Success) return Block(m.Index, block.Index + block.Length);
+                }
+                int j = s[i] == '\\' && AtEol(i + 1) ? i + 1 : i;
+                if (AtEol(j)) return NextLine(m.Index, j, colon && FlagIsSecret(name), weak);
+                return ValueAt(i, colon, phrase, weak);
+            }
+
+            int ValueAt(int i, bool colon, bool phrase, bool weak)
+            {
+                int end;
+                if (weak)
+                {
+                    var word = WeakQuoted.Match(s, i);
+                    if (word.Success) return word.Index + word.Length;
+                }
+                if (QuoteAt(i, out int at, out int slashes)) { end = QuotedEnd(i, at, slashes); o.Cut(i, end); StartTail(end); return end; }
+                if (phrase) { end = Eol(i); o.Cut(i, end); return end; }
+                // Masked before: the mark is the whole value.
+                if (MarkAt(i) && (i + Mark.Length >= n || IsTerm(s[i + Mark.Length]) || IsSep(s[i + Mark.Length])))
+                {
+                    end = i + Mark.Length; o.Cut(i, end);
+                    if (!colon) StartTail(end);
+                    return end;
+                }
+                var lead = ValueLead.Match(s, i);
+                if (lead.Success && !AtEol(lead.Index + lead.Length)) i = lead.Index + lead.Length;
+                char c = s[i];
+                if ((c == '(' || c == '[' || c == '{') && !MarkAt(i))
+                {
+                    // A short group with no quote in it is the value: PWD={a;b}. Any other one is for the tail scan: ["a", "b"].
+                    int close = GroupEnd(i);
+                    if (close < 0) { StartTail(i); return i; }
+                    o.Cut(i, close + 1); StartTail(close + 1);
+                    return close + 1;
+                }
+                var call = CallHead.Match(s, i);
+                if (call.Success)
+                {
+                    int p = call.Index + call.Length;
+                    if (p >= n || s[p] == ')' || AtEol(p) || MarkAt(p) || QuoteAt(p, out _, out _)) { StartTail(p - 1); return p - 1; }
+                }
+                if (colon)
+                {
+                    var type = TypeWord.Match(s, i);
+                    if (type.Success) { end = type.Index + type.Length; StartTail(end); return end; }
+                }
+                var plain = (weak ? WeakValue : PlainValue).Match(s, i);
+                if (plain.Success) return plain.Index + plain.Length;
+                end = colon ? ColonEnd(i) : BareEnd(i);
+                if (end <= i) return i;
+                o.Cut(i, end);
+                if (!colon) StartTail(end);
+                return end;
+            }
+
+            /// <summary>
+            /// A key with nothing after it on its line. The value can be on the next line: a quoted text or one word, but not
+            /// the next pair (so an empty NAME= does not take the line below it). Below a YAML key whose name ends in a
+            /// secret word, the lines with more indentation are its children, and each of them loses its value.
+            /// </summary>
+            int NextLine(int key, int j, bool children, bool weak)
+            {
+                int k = j, line = -1;
+                while (k < n && IsSpace(s[k])) { if (s[k] == '\n') line = k + 1; k++; }
+                if (k >= n || line < 0) return j;
+                int keyLine = LineStart(s, key), keyIndent = SkipIndent(s, keyLine) - keyLine;
+                if (CodeLine.IsMatch(s, keyLine + keyIndent)) return j;
+                if (children && k - line > keyIndent) return Children(line, keyIndent);
+                if (KeyAhead.IsMatch(s, k)) return j;
+                int end = ValueAt(k, false, false, weak);
+                // In a diff the value line can be there twice: removed, and added again with a new value and the same indentation.
+                int added = s[line] == '\v' ? s.IndexOf('\n', Math.Max(end, k)) + 1 : 0;
+                if (added > 0 && added < n && s[added] == '\f')
+                {
+                    int k2 = SkipIndent(s, added);
+                    if (k2 - added == k - line && !AtEol(k2) && !KeyAhead.IsMatch(s, k2))
+                    {
+                        RunTail(added);
+                        end = ValueAt(k2, false, false, weak);
+                    }
+                }
+                return end;
+            }
+
+            int Children(int p, int keyIndent)
+            {
+                for (int lines = 0; p < n && lines < BlockMaxLines; lines++)
+                {
+                    int e = Eol(p), c = SkipIndent(s, p);
+                    if (c < e)
+                    {
+                        if (c - p <= keyIndent) break;
+                        var child = ChildKey.Match(s, c);
+                        if (child.Success) { if (child.Index + child.Length < e) o.Cut(child.Index + child.Length, e); }
+                        else
+                        {
+                            if (s[c] == '-' && c + 1 < e && (s[c + 1] == ' ' || s[c + 1] == '\t')) c = SkipIndent(s, c + 1);
+                            if (c < e) o.Cut(c, e);
+                        }
+                    }
+                    int next = s.IndexOf('\n', e);
+                    if (next < 0) return n;
+                    p = next + 1;
+                }
+                return p;
+            }
+
+            /// <summary>The text of a YAML block: every line below the key with more indentation than the line of the key.</summary>
+            int Block(int key, int p)
+            {
+                int keyLine = LineStart(s, key), keyIndent = SkipIndent(s, keyLine) - keyLine;
+                int next = s.IndexOf('\n', p);
+                for (int lines = 0; next >= 0 && lines < BlockMaxLines; lines++)
+                {
+                    p = next + 1;
+                    int e = Eol(p), c = SkipIndent(s, p);
+                    if (c < e)
+                    {
+                        if (c - p <= keyIndent) return p;
+                        o.Cut(c, e);
+                    }
+                    next = s.IndexOf('\n', e);
+                }
+                return next < 0 ? n : next + 1;
+            }
+
+            /// <summary>The length of an operator that makes the statement go on, or 0.</summary>
+            int OpAt(int i, out bool assign)
+            {
+                assign = false;
+                char c = s[i], d = i + 1 < n ? s[i + 1] : '\0';
+                switch (c)
+                {
+                    case '|': return d == '|' ? 2 : 1;
+                    case '?': return d == '?' ? 2 : 1;
+                    case '&': return d == '&' ? 2 : 0;
+                    case '+': case '%': case '.': return 1;
+                    case ':': if (d != '=') return 1; assign = true; return 2;
+                    case '=': if (d == '=' || d == '>' || d == '~') return 0; assign = true; return 1;
+                }
+                foreach (var w in TailWords)
+                    if (string.CompareOrdinal(s, i, w, 0, w.Length) == 0 && i + w.Length < n && IsSpace(s[i + w.Length])) return w.Length;
+                return 0;
+            }
+
+            /// <summary>
+            /// Goes on with the tail of the last value, up to "stop": the place of the next key. Returns where it is. That is
+            /// after "stop" when a quoted text went past it: the key was inside that text.
+            /// </summary>
+            public int RunTail(int stop)
+            {
+                while (_tail && _tailPos < stop)
+                {
+                    int i = _tailPos;
+                    char c = s[i];
+                    if (c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r') { _tailPos++; continue; }
+                    if (i - _tailStart > TailMaxChars) { _tail = false; break; }
+                    if (c == '\n' || (c == '\\' && AtEol(i + 1)))
+                    {
+                        // The statement goes on in the next line inside brackets, after an operator and after a backslash.
+                        if ((c == '\n' && _depth == 0 && _needOp) || ++_tailLines > TailMaxLines) { _tail = false; break; }
+                        if (c == '\\') _needOp = false;
+                        _tailPos++;
+                        continue;
+                    }
+                    bool quote = QuoteAt(i, out int at, out int slashes);
+                    if (_depth > 0)
+                    {
+                        if (quote) { int end = QuotedEnd(i, at, slashes); o.Cut(i, end); _tailPos = end; continue; }
+                        // A function in the brackets is code, not a list of values.
+                        if ((c == '=' && i + 1 < n && s[i + 1] == '>') || (c == 'f' && string.CompareOrdinal(s, i, "function", 0, 8) == 0)) { _tail = false; break; }
+                        if (c == '(' || c == '[' || c == '{') _depth++;
+                        else if ((c == ')' || c == ']' || c == '}') && --_depth == 0) { _needOp = true; _operandEnd = i + 1; }
+                        _tailPos++;
+                        continue;
+                    }
+                    // A bracket right after a name or a text belongs to it: f("a"), x["a"]. After a space it starts something new.
+                    if ((c == '(' || c == '[' || c == '{') && (!_needOp || i == _operandEnd)) { _depth = 1; _tailPos++; continue; }
+                    if (_needOp)
+                    {
+                        int length = OpAt(i, out _afterAssign);
+                        if (length == 0) { _tail = false; break; }
+                        _tailPos = i + length; _needOp = false;
+                        continue;
+                    }
+                    _needOp = true;
+                    if (quote) { int end = QuotedEnd(i, at, slashes); o.Cut(i, end); _tailPos = _operandEnd = end; continue; }
+                    if (c == ')' || c == ']' || c == '}' || c == ',' || c == ';') { _tail = false; break; }
+                    int e = i;
+                    if (_afterAssign)
+                    {
+                        // name: type = value
+                        _afterAssign = false;
+                        var call = CallHead.Match(s, i);
+                        var plain = call.Success ? Match.Empty : PlainValue.Match(s, i);
+                        if (call.Success) e = call.Index + call.Length - 1;
+                        else if (plain.Success) e = plain.Index + plain.Length;
+                        else { e = BareEnd(i); if (e > i) o.Cut(i, e); }
+                    }
+                    else while (e < n && !IsSpace(s[e]) && !IsSep(s[e]) && "()[]{}`".IndexOf(s[e]) < 0) e++;
+                    _tailPos = _operandEnd = Math.Max(e, i + 1);
+                }
+                return _tailPos;
+            }
+
+            /// <summary>Runs the tail from a bracket to the end of its statement. For a call with a secret name: set_password("a", "b").</summary>
+            public int Group(int at)
+            {
+                StartTail(at);
+                RunTail(n);
+                _tail = false;
+                return _tailPos;
+            }
+        }
 
         /// <summary>
         /// Masks the value of each secret key. After any other key the scan goes on at the start of its value, because the
         /// real key can be in there: "$env:DB_PASSWORD=x", "https://host/?access_token=x". The scan only moves forward.
+        /// path: the text is a file path, where a backslash ends a value.
         /// </summary>
-        static string MaskAssigned(string s)
+        static string MaskAssigned(string s, bool path)
         {
-            StringBuilder sb = null;
-            int copied = 0, keys = 0;
+            var scan = new ValueScan(s, path);
+            int keys = 0;
             var m = AssignKey.Match(s);
-            while (m.Success)
+            while (true)
             {
+                int at = scan.RunTail(m.Success ? m.Index : s.Length);
+                if (m.Success && at > m.Index) { m = AssignKey.Match(s, at); continue; }
+                if (!m.Success) break;
                 if (++keys > RedactMaxKeys) return UncheckedText;
-                int next = m.Index + m.Length;
-                // "token == x", "token === x" and "token => x" are code. A quoted value after them is masked: 'token' => 'x' is a hash.
-                // So is an unquoted one that looks like a secret. "token==x" with no space is "token=" and a value that starts with "=".
-                var op = m.Groups[2];
-                int opEnd = op.Index + op.Length;
-                bool code = op.Value == "=>" || (op.Value.StartsWith("==", StringComparison.Ordinal) &&
-                    (char.IsWhiteSpace(s[op.Index - 1]) || (opEnd < s.Length && char.IsWhiteSpace(s[opEnd]))));
-                if (KeyIsSecret(m.Groups[1].Value) && (!code || AssignQuoted.IsMatch(s, next) || CodeSecret.IsMatch(s, next)))
-                {
-                    int end = ValueEnd(s, m, next);
-                    if (end >= 0)
-                    {
-                        sb ??= new StringBuilder(s.Length);
-                        sb.Append(s, copied, next - copied).Append("[redacted]");
-                        int first = next;
-                        copied = next = end;
-                        // A second value: after a type (name: str = "x", name: str="x"), or the quoted argument of a call (name = Wrap("x")).
-                        var glued = op.Value == ":" ? AssignTypeGlued.Match(s, first) : Match.Empty;
-                        bool sameLine = (glued.Success && glued.Index + glued.Length == end) ||
-                            (s[end - 1] == '(' && !AssignQuoted.IsMatch(s, first) && AssignQuoted.IsMatch(s, end));
-                        var typed = sameLine ? Match.Empty : AssignTyped.Match(s, next);
-                        var v = sameLine ? AssignQuotedLine.Match(s, end) : typed.Success ? AssignValue.Match(s, typed.Index + typed.Length) : Match.Empty;
-                        if (v.Success)
-                        {
-                            sb.Append(s, copied, v.Index - copied).Append("[redacted]");
-                            copied = next = v.Index + v.Length;
-                        }
-                    }
-                }
+                int next = m.Index + m.Length, kind = SecretKind(m.Groups[1].Value);
+                // "sig" is a secret only as a part of a query string: ?sv=1&sig=x.
+                if (kind == 1 && m.Groups[1].Length == 3 && !(m.Index > 0 && (s[m.Index - 1] == '&' || s[m.Index - 1] == '?'))) kind = 0;
+                if (kind > 0) next = Math.Max(next, scan.Value(m, kind == 1));
                 m = AssignKey.Match(s, next);
             }
-            return sb == null ? s : sb.Append(s, copied, s.Length - copied).ToString();
+            return scan.Result();
         }
+
+        // ---------- a name and its value in separate places ----------
+
+        // "NAME", "value": define('NAME', 'x'), setenv("NAME", "x"), ["--password", "x"].
+        static readonly Regex QuotedPair = Rx(@"(?<![A-Za-z0-9_\\])(?<q>\\{0,3}[""'])((?>-{0,2}[A-Za-z0-9_$][A-Za-z0-9_.\-]{0,127}))\k<q>[ \t]*,\s{0,200}(?=\\{0,3}[""'])");
+        // <password>x</password>
+        static readonly Regex XmlElement = Rx(@"<((?>[A-Za-z_][A-Za-z0-9_.:\-]{0,127}))>(?=[^<\s;,.)(\]\[{}>=])");
+        // name="NAME" value="x", {"name":"NAME","value":"x"}, and "name: NAME" with "value: x" in the next line.
+        static readonly Regex NameValue = Rx(
+            @"(?i)(?<![A-Za-z0-9_])(?:name|key)\\{0,3}[""']?[ \t]*[:=][ \t]*\\{0,3}[""']?((?>[A-Za-z0-9_$][A-Za-z0-9_.\-]{0,127}))\\{0,3}[""']?[ \t]*[,;]?\s{0,200}(?:-[ \t]+)?\\{0,3}[""']?(?:value|val|default)\\{0,3}[""']?[ \t]*[:=][ \t]*");
+        // ENV NAME x (Dockerfile), setx NAME x, setenv NAME x.
+        static readonly Regex EnvCommand = Rx(
+            @"(?im)(?:^[ \t\v\f]*(?-i:ENV|ARG)|(?<![A-Za-z0-9_\-])(?:setx|setenv)(?:\.exe)?)[ \t]+(?:/[a-z][ \t]+)?[""']?((?>[A-Za-z_][A-Za-z0-9_.\-]{0,127}))[""']?[ \t]+(?=[^\s=])");
+        // A secret word and a quoted text: PASSWORD 'x' and IDENTIFIED BY 'x' in SQL, the password "x" in a sentence.
+        static readonly Regex WordQuoted = Rx(
+            @"(?i)(?<![A-Za-z0-9_\-])(?:password|passwd|passphrase|pwd|secret|token|identified[ \t]+(?:with[ \t]+[A-Za-z0-9_]{1,64}[ \t]+)?by)[ \t]+(?=\\{0,3}[""'])");
+        // .netrc: machine x login y password z, on one line or on three.
+        static readonly Regex NetrcPassword = Rx(
+            @"(?im)((?:\bmachine[ \t]+\S{1,256}\s{1,40}|\bdefault\s{1,40}|^[ \t\v\f]*)login[ \t]+\S{1,256}\s{1,40}(?:password|passwd)[ \t]+)(\S+)");
+        // set_password("x"), builder.password("x"), PSCredential("user", "x"): the quoted arguments.
+        static readonly Regex SecretCall = Rx(@"(?<![A-Za-z0-9_$])((?>[A-Za-z_$][A-Za-z0-9_$]*))\((?=[ \t]*(?:\\{0,3}[""'`]|[bBfFrRuU@$]{1,2}[""']))");
+        // | name | value | in a Markdown table.
+        static readonly Regex TableRow = Rx(@"(?m)^[ \t\v\f]*\|[ \t]*[`*_]{0,3}((?>[A-Za-z0-9_$][A-Za-z0-9_.\-]{0,127}))[`*_]{0,3}[ \t]*\|[ \t]*(?=[^|\s])");
+        static readonly char[] XmlValueEnds = { '<', '\r', '\n' }, TableValueEnds = { '|', '\r', '\n' };
+
+        /// <summary>After each match of "key" whose first group is a secret name, masks the value that starts there. valueEnd gives its end, or less for no value.</summary>
+        static string MaskValueAfter(string s, Regex key, Func<ValueScan, int, int> valueEnd)
+        {
+            var m = key.Match(s);
+            if (!m.Success) return s;
+            var scan = new ValueScan(s);
+            while (m.Success)
+            {
+                int i = m.Index + m.Length, next = i;
+                if (KeyIsSecret(m.Groups[1].Value))
+                {
+                    int end = valueEnd(scan, i);
+                    if (end > i) next = end;
+                }
+                m = key.Match(s, next);
+            }
+            return scan.Result();
+        }
+
+        static int QuotedValue(ValueScan scan, int i)
+        {
+            if (!scan.QuoteAt(i, out int at, out int slashes)) return -1;
+            int end = scan.QuotedEnd(i, at, slashes);
+            scan.Cut(i, end);
+            return end;
+        }
+
+        static int QuotedOrLine(ValueScan scan, int i)
+        {
+            int end = QuotedValue(scan, i);
+            if (end < 0 && string.CompareOrdinal(scan.Text, i, Mark, 0, Mark.Length) != 0) scan.Cut(i, end = scan.Eol(i));
+            return end;
+        }
+
+        static string MaskPairs(string s)
+        {
+            s = MaskValueAfter(s, QuotedPair, (scan, i) =>
+            {
+                // Not "NAME","value": the second text is the name of the next pair there.
+                if (!scan.QuoteAt(i, out int at, out int slashes)) return -1;
+                int end = scan.QuotedEnd(i, at, slashes), after = end;
+                while (after < s.Length && (s[after] == ' ' || s[after] == '\t')) after++;
+                if (after < s.Length && s[after] == ':') return -1;
+                scan.Cut(i, end);
+                return end;
+            });
+            s = MaskValueAfter(s, XmlElement, (scan, i) =>
+            {
+                // Only with the closing tag right after the text: "<token>" alone is a placeholder in a sentence.
+                int end = s.IndexOfAny(XmlValueEnds, i);
+                if (end < 0 || end + 1 >= s.Length || s[end] != '<' || s[end + 1] != '/') return -1;
+                scan.Cut(i, end);
+                return end;
+            });
+            s = MaskValueAfter(s, NameValue, QuotedOrLine);
+            s = MaskValueAfter(s, EnvCommand, QuotedOrLine);
+            s = MaskValueAfter(s, TableRow, (scan, i) =>
+            {
+                int end = s.IndexOfAny(TableValueEnds, i);
+                if (end < 0) end = s.Length;
+                while (end > i && (s[end - 1] == ' ' || s[end - 1] == '\t')) end--;
+                scan.Cut(i, end);
+                return end;
+            });
+            s = MaskValueAfter(s, SecretCall, (scan, i) => scan.Group(i - 1));
+            s = NetrcPassword.Replace(s, "$1" + Mark);
+            // The pattern has no group: every match is a secret word.
+            var word = WordQuoted.Match(s);
+            if (!word.Success) return s;
+            var quoted = new ValueScan(s);
+            while (word.Success)
+            {
+                int i = word.Index + word.Length, end = QuotedValue(quoted, i);
+                word = WordQuoted.Match(s, Math.Max(i, end));
+            }
+            return quoted.Result();
+        }
+
+        // ---------- headers, URLs, command lines ----------
 
         // The header name makes a short value certain enough. BearerToken takes a longer one anywhere.
         static readonly Regex AuthHeader = Rx(@"(?i)(\bauthorization\\?[""']?\s*[:=]\s*\\?[""']?(?:bearer|basic|token|api-?key)\s+)(?!(?:tokens?|auth|authentication)(?:\s|$))[^\s""',;\\$<{\[(][^\s""',;\\]*");
@@ -1345,21 +2024,55 @@ namespace CcDash
         static readonly Regex BearerToken = Rx(@"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{12,}=*");
         // Basic auth only for a base64 blob, so prose like "basic configuration" stays.
         static readonly Regex BasicAuth = Rx(@"(?i)\b(basic)\s+[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])");
-        static readonly Regex UrlCreds = Rx(@"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@");
+        // scheme://user:password@host. The user can be empty (redis://:x@host). A password can hold "@" (the last one before
+        // the path ends it) or "/" (then it goes to the next "@"). Digits and then the path are a port, not a password.
+        static readonly Regex UrlCreds = Rx(
+            @"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]*):(?![0-9]{1,5}(?:[/?#\s]|$))(?![/\\])(?:[^\s@/]+(?:@[^\s@/?#]+)*|[^\s@""'<>]{1,512})@");
         // A token as the user of a URL: a long one, or one with a known prefix. Runs after UrlCreds. A "?" or "#" ends the
         // host, so an e-mail address in a query is not a user.
         static readonly Regex UrlUserToken = Rx(@"(://)(?:[^\s:/@?#""'<>\\()\[\]]{21,}|(?:sk-|[sr]k_|gh[pousr]_|github_pat_|glpat-|npm_|xox[abprs]-|AKIA|AIza|eyJ)[^\s:/@?#""'<>\\()\[\]]*)(?=(?::(?:\[redacted\])?)?@)");
-        static readonly Regex FlagSecret = Rx(@"(?i)(--?(?:password|passwd|passphrase|pwd|token|secret|api-key|apikey|access-key|secret-key|encryption-key|client-secret)(?:=|\s+))(""[^""]*""|'[^']*'|[""'][^\r\n]*|\S+)");
-        // Any other flag, when FlagIsSecret says so: --db_password x, -DbPassword x. One dash only after a space.
+        static readonly Regex JdbcThin = Rx(@"(?i)(\bjdbc:oracle:thin:[^\s/@:]{1,128}/)[^\s@]{1,512}(?=@)");
+        // The value of a flag: a group in brackets (-Password (Get-It "x")), a quoted text, or a word.
+        const string FlagArg = @"\((?>(?:[^()\r\n]|\([^()\r\n]{0,200}\)){0,400})\)|""[^""]*""|'[^']*'|[""'][^\r\n]*|\S+";
+        const string QuotedOrWord = @"(""[^""]*""|'[^']*'|\S+)";
+        // Not after a letter or a dash: "the change-password form" is a sentence, not a flag.
+        static readonly Regex FlagSecret = Rx(
+            @"(?i)(?<![A-Za-z0-9_\-])(--?(?:password|passwd|passphrase|pwd|pw|token|secret|api-key|apikey|access-key|secret-key|encryption-key|client-secret)(?:=|\s+))(?!-[ \t])(" + FlagArg + ")");
+        // Any other flag, when FlagIsSecret says so: --db_password x, -DbPassword x. One dash only at the start of a line or
+        // after whitespace (also the stand-in for the sign of a changed line). A value that starts with a dash counts only
+        // when it looks like a secret.
         // The value is matched only after a secret flag: MaskFlags looks for more flags inside any other value (sh -c "tool --db_password x").
-        static readonly Regex FlagName = Rx(@"(?:(?<![A-Za-z0-9_\-])--|(?<=[ \t])-)([A-Za-z0-9][A-Za-z0-9_\-]{0,63})[ \t]+(?=[^\s\-=|;&<>])");
-        static readonly Regex FlagValue = Rx(@"\G(?:""[^""]*""|'[^']*'|[""'][^\r\n]*|[^\s]+)");
-        // curl -u user:pw / --user user:pw, and sshpass -p pw gitleaks:allow (redaction pattern description)
-        static readonly Regex UserPass = Rx(@"(?i)((?:\s|^)(?:-u|--user)(?:=|\s+)[""']?[^\s:""']+:)(""[^""]*""|'[^']*'|[^\s""']+)");
-        static readonly Regex SshPass = Rx(@"(?i)(\bsshpass\s+-p\s*)(""[^""]*""|'[^']*'|\S+)");
-        // mysql/mysqldump/mysqladmin -pSECRET (no space: with a space, -p only prompts)
-        static readonly Regex MysqlPass = Rx(@"(?i)(\bmysql(?:dump|admin)?\b[^\r\n|;&]{0,200}?\s-p)(?=[^\s-])(""[^""]*""|'[^']*'|\S+)");
-        static readonly Regex PlainSecureString = Rx(@"(?i)(\bConvertTo-SecureString\s+(?:-String\s+)?)(""[^""]*""|'[^']*')");
+        static readonly Regex FlagName = Rx(
+            @"(?:(?<![A-Za-z0-9_\-])--|(?<=[ \t\v\f\n]|^)-)((?>[A-Za-z0-9][A-Za-z0-9_\-]*))[ \t]+(?=[^\s\-=|;&<>]|-(?=[^\s]{0,19}[0-9]|[^\s]{20})[^\s\-][^\s]{7})");
+        static readonly Regex FlagValue = Rx(@"\G(?:" + FlagArg + ")");
+        // A YAML list of arguments: "- --password" and the value in the next item.
+        static readonly Regex YamlArgument = Rx(@"(?m)^([ \t\v\f]*-[ \t]+[""']?--?([A-Za-z][A-Za-z0-9_\-]{0,63})[""']?[ \t]*\r?\n[ \t\v\f]*-[ \t]+)([^\r\n]+)");
+        // curl -u user:pw / --user user:pw, also quoted as a whole, and sshpass -p pw gitleaks:allow (redaction pattern description)
+        static readonly Regex UserFlag = Rx(@"(?i)((?:\s|^)(?:-u|--user)(?:=|\s+))([""']?)([^\s:""']+):");
+        static readonly Regex UserValue = Rx(@"\G(?:""[^""]*""|'[^']*'|[^\s""']+)");
+        static readonly Regex CurlUser = Rx(@"(\bcurl(?:\.exe)?(?=\s)[^\r\n|;&]{0,400}?\s-u[^\s:""'\-=][^\s:""']{0,127}:)(\S+)");
+        // tool -u user -p pw. Not for mysql and psql, where "-p name" asks for the password and names the database.
+        static readonly Regex UserThenPass = Rx(@"(?i)(\s-u(?:ser(?:name)?)?\s+\S{1,256}\s+-p(?:ass(?:word)?)?[ \t]+)(?!-)" + QuotedOrWord);
+        static readonly Regex AsksForPass = Rx(@"(?i)\b(?:mysql|mariadb|psql|pg_dump|pg_restore)");
+        static readonly Regex CommandPass = Rx(
+            @"(?i)(\b(?:docker|podman|nerdctl)\s+login\b[^\r\n|;&]{0,200}?\s(?:-p|--password)\s+|\b(?:psexec(?:64)?|plink|pscp|psftp|smbclient|winexe)(?:\.exe)?\b[^\r\n|;&]{0,200}?\s-(?:p|pw)\s+)(?!-)" + QuotedOrWord);
+        static readonly Regex SshPass = Rx(@"(?i)(\bsshpass\s+-p\s*)" + QuotedOrWord);
+        // mysql, mysqldump, mysqladmin, mysqlimport, mariadb -pSECRET (no space: with a space, -p only prompts). -P is the port.
+        static readonly Regex MysqlPass = Rx(@"(?i)(\b(?:mysql[a-z_]*|mariadb[a-z_\-]*)\b[^\r\n|;&]{0,200}?\s(?-i:-p))(?=[^\s\-])(?!(?:ort|rompt|rotocol|ipe|ager)\b)" + QuotedOrWord);
+        static readonly Regex ArchivePass = Rx(@"(\b(?:7z[ar]?|7za|rar|unrar)(?:\.exe)?(?=\s)[^\r\n|;&]{0,200}?\s-h?p)(?=[^\s\-])" + QuotedOrWord);
+        static readonly Regex ZipPass = Rx(@"(\b(?:zip|unzip)(?=\s)[^\r\n|;&]{0,200}?\s-P[ \t]*)(?![\s\-])" + QuotedOrWord);
+        static readonly Regex OpensslPass = Rx(@"(?i)(\s-{1,2}pass(?:in|out|word)?[ \t]+pass:)(\S+)");
+        // Windows: cmdkey /pass:x, schtasks /rp x, net user name x, net use \\host\share x.
+        static readonly Regex SlashFlag = Rx(@"(?i)(\s/(?:pass|password|passwd|pwd|pw|rp)(?::|[ \t]+))(?![/\s])" + QuotedOrWord);
+        static readonly Regex SchtasksPass = Rx(@"(?i)(\bschtasks(?:\.exe)?\b[^\r\n|;&]{0,300}?\s/p[ \t]+)(?![/\s])" + QuotedOrWord);
+        static readonly Regex NetUser = Rx(@"(?i)(\bnet1?(?:\.exe)?[ \t]+user[ \t]+(?:""[^""\r\n]*""|\S+)[ \t]+)(?![/\s])" + QuotedOrWord);
+        static readonly Regex NetUse = Rx(@"(?i)(\bnet1?(?:\.exe)?[ \t]+use[ \t]+(?:[a-z*]:[ \t]+)?\\\\\S+[ \t]+)(?![/\s])" + QuotedOrWord);
+        static readonly Regex FromLiteral = Rx(@"(--from-literal(?:=|\s+)[^\s=]{1,128}=)" + QuotedOrWord);
+        // curl -b "name=value". A value with no "=" is the name of a file.
+        static readonly Regex CurlCookie = Rx(
+            @"(?i)(\b(?:curl|wget|http|https|xh)(?:\.exe)?(?=\s)[^\r\n|;&]{0,400}?\s(?-i:-b|--cookie)(?:=|\s+))(""[^""\r\n]*=[^""\r\n]*""|'[^'\r\n]*=[^'\r\n]*'|[^\s""'=]+=\S*)");
+        static readonly Regex SecureCall = Rx(@"(?i)\bConvertTo-SecureString\b");
+        static readonly Regex SecurePiped = Rx(@"(?i)(""[^""\r\n]*""|'[^'\r\n]*')(\s*\|\s*ConvertTo-SecureString\b)");
 
         /// <summary>Masks the value of each flag with a secret name. After any other flag the scan goes on right after its name.</summary>
         static string MaskFlags(string s)
@@ -1377,7 +2090,7 @@ namespace CcDash
                     if (v.Success)
                     {
                         sb ??= new StringBuilder(s.Length);
-                        sb.Append(s, copied, next - copied).Append("[redacted]");
+                        sb.Append(s, copied, next - copied).Append(Mark);
                         copied = next = v.Index + v.Length;
                     }
                 }
@@ -1386,13 +2099,88 @@ namespace CcDash
             return sb == null ? s : sb.Append(s, copied, s.Length - copied).ToString();
         }
 
+        /// <summary>
+        /// The plain text given to ConvertTo-SecureString, wherever it stands: before or after the switches, after -String,
+        /// with or without quotes, or piped in. Names of parameters and variables stay.
+        /// </summary>
+        static string MaskSecureString(string s)
+        {
+            var m = SecureCall.Match(s);
+            if (!m.Success) return s;
+            s = SecurePiped.Replace(s, Mark + "$2");
+            var o = new Masked(s);
+            int n = s.Length;
+            for (m = SecureCall.Match(s); m.Success;)
+            {
+                int i = m.Index + m.Length;
+                while (i < n)
+                {
+                    char c = s[i];
+                    if (c == ' ' || c == '\t' || c == '(' || c == '`' || (c == '\r' && s[i - 1] == '`') || (c == '\n' && (s[i - 1] == '`' || s[i - 1] == '\r'))) { i++; continue; }
+                    if (c == ')' || c == '|' || c == ';' || c == '}' || c == '\r' || c == '\n') break;
+                    int e = i + 1;
+                    if (c == '"' || c == '\'')
+                    {
+                        while (e < n && s[e] != c && s[e] != '\n') e++;
+                        if (e < n && s[e] == c) e++;
+                        o.Cut(i, e);
+                    }
+                    else
+                    {
+                        while (e < n && !IsSpace(s[e]) && s[e] != ')' && s[e] != '|' && s[e] != ';') e++;
+                        if (c != '-' && c != '$' && c != '@' && string.CompareOrdinal(s, i, Mark, 0, Mark.Length) != 0) o.Cut(i, e);
+                    }
+                    i = e;
+                }
+                m = SecureCall.Match(s, i);
+            }
+            return o.ToString();
+        }
+
+        static bool AllDigits(string s, int from, int to)
+        {
+            for (int i = from; i < to; i++) if (s[i] < '0' || s[i] > '9') return false;
+            return to > from;
+        }
+
+        /// <summary>-u user:password. In quotes the password goes to the closing one. Two numbers are a user id and a group id.</summary>
+        static string MaskUserPass(string s)
+        {
+            var m = UserFlag.Match(s);
+            if (!m.Success) return s;
+            var o = new Masked(s);
+            while (m.Success)
+            {
+                int i = m.Index + m.Length, end = i;
+                if (m.Groups[2].Length > 0)
+                {
+                    char q = m.Groups[2].Value[0];
+                    while (end < s.Length && s[end] != q && s[end] != '\r' && s[end] != '\n') end++;
+                }
+                else
+                {
+                    var v = UserValue.Match(s, i);
+                    if (v.Success) end = v.Index + v.Length;
+                }
+                var user = m.Groups[3];
+                bool ids = m.Groups[2].Length == 0 && AllDigits(s, user.Index, user.Index + user.Length) && AllDigits(s, i, end);
+                if (end > i && !ids) o.Cut(i, end);
+                m = UserFlag.Match(s, Math.Max(end, i));
+            }
+            return o.ToString();
+        }
+
         /// <summary>Best-effort masking of common secret formats in text shown in the UI.</summary>
-        public static string Redact(string s)
+        public static string Redact(string s) => Redact(s, false);
+
+        static string Redact(string s, bool path)
         {
             if (string.IsNullOrEmpty(s)) return s;
             try
             {
-                foreach (var r in SecretPatterns) s = r.Replace(s, "[redacted]");
+                s = MaskKeyBlocks(s);
+                foreach (var r in SecretPatterns) s = r.Replace(s, Mark);
+                s = Webhook.Replace(s, "$1" + Mark);
                 s = AuthHeader.Replace(s, "$1[redacted]");
                 s = AuthPairs.Replace(s, "$1[redacted]");
                 s = AuthRaw.Replace(s, "$1[redacted]");
@@ -1401,13 +2189,35 @@ namespace CcDash
                 s = BasicAuth.Replace(s, "$1 [redacted]");
                 s = UrlCreds.Replace(s, "$1:[redacted]@");
                 s = UrlUserToken.Replace(s, "$1[redacted]");
+                s = JdbcThin.Replace(s, "$1[redacted]");
+                // Before the flags: in "-Password (ConvertTo-SecureString "x" ...)" the flag would take the name of the cmdlet as its value.
+                s = MaskSecureString(s);
                 s = FlagSecret.Replace(s, "$1[redacted]");
                 s = MaskFlags(s);
-                s = UserPass.Replace(s, "$1[redacted]");
+                if ((object)s == UncheckedText) return s;
+                s = YamlArgument.Replace(s, m => FlagIsSecret(m.Groups[2].Value) ? m.Groups[1].Value + Mark : m.Value);
+                s = MaskUserPass(s);
+                s = CurlUser.Replace(s, "$1[redacted]");
+                var text = s;
+                s = UserThenPass.Replace(s, m =>
+                {
+                    int from = Math.Max(LineStart(text, m.Index), m.Index - 200);
+                    return AsksForPass.Match(text, from, m.Index - from).Success ? m.Value : m.Groups[1].Value + Mark;
+                });
+                s = CommandPass.Replace(s, "$1[redacted]");
                 s = SshPass.Replace(s, "$1[redacted]");
                 s = MysqlPass.Replace(s, "$1[redacted]");
-                s = PlainSecureString.Replace(s, "$1[redacted]");
-                return MaskAssigned(s);
+                s = ArchivePass.Replace(s, "$1[redacted]");
+                s = ZipPass.Replace(s, "$1[redacted]");
+                s = OpensslPass.Replace(s, "$1[redacted]");
+                s = SlashFlag.Replace(s, "$1[redacted]");
+                s = SchtasksPass.Replace(s, "$1[redacted]");
+                s = NetUser.Replace(s, "$1[redacted]");
+                s = NetUse.Replace(s, "$1[redacted]");
+                s = FromLiteral.Replace(s, "$1[redacted]");
+                s = CurlCookie.Replace(s, "$1[redacted]");
+                s = MaskPairs(s);
+                return MaskAssigned(s, path);
             }
             catch (RegexMatchTimeoutException)
             {
@@ -2027,6 +2837,18 @@ namespace CcDash
             return result;
         }
 
+        /// <summary>
+        /// The start of a line that is too long to keep. The cut can go through a token, and the redaction does not know
+        /// half a token, so the last word goes too. Not when that word is very long: such a line has no words.
+        /// </summary>
+        static string CutLine(string l, int length)
+        {
+            int word = length;
+            while (word > 1 && length - word < KeepCutWord && !char.IsWhiteSpace(l[word - 1])) word--;
+            return l.Substring(0, length - word < KeepCutWord ? word : length);
+        }
+        const int KeepCutWord = 1000;
+
         static string Stamp(ChangedFile f) => f.Edits + "|" + f.Last + "|" + f.Add + "|" + f.Del;
 
         /// <summary>
@@ -2043,7 +2865,7 @@ namespace CcDash
                 {
                     int length = Math.Min(l.Length, KeepLineLength);
                     if (edit.Lines == maxLines || edit.Chars + length > maxChars) { edit.Cut = f.Shortened = true; break; }
-                    part.Add(length == l.Length ? l : l.Substring(0, length));
+                    part.Add(length == l.Length ? l : CutLine(l, length));
                     edit.Lines++; edit.Chars += length;
                 }
                 if (part.Count > 0) edit.Hunks.Add(part);
@@ -2149,7 +2971,7 @@ namespace CcDash
         /// </summary>
         const int MaskLinesMax = 600, MaskCharsMax = 100_000, MaskLinesMore = 20;
         // Lines that stand for the text after a part. The quotes close a value that is open there: 'x, \"x and "x.
-        const string MaskNext = "zq_next_line", MaskAfter = "zq_line_after", MaskTail = "\n" + MaskNext + "\n" + MaskAfter + "'\\\"\"";
+        const string MaskNext = "zqNextLine", MaskAfter = "zqLineAfter", MaskTail = "\n" + MaskNext + "\n" + MaskAfter + "'\\\"\"";
         const string KeyBlockStart = "-----BEGIN " + "PRIVATE KEY-----";
         static readonly Regex KeyBlockEnd = Rx(@"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----");
         // A line whose secret can be on the next one, and a line that can belong to a name before it.
@@ -2170,7 +2992,8 @@ namespace CcDash
             {
                 int end = i, chars = 0, next;
                 while (end < lines.Count && end - i < MaskLinesMax && (end == i || chars + lines[end].Length <= MaskCharsMax)) chars += lines[end++].Length + 1;
-                for (int more = 0; more < MaskLinesMore && end < lines.Count && (MaskGoesOn.IsMatch(lines[end - 1]) || MaskBelongs.IsMatch(lines[end])); more++) end++;
+                // Indented lines too: they can be the children of a key, or the text of a block.
+                for (int more = 0; more < MaskLinesMore && end < lines.Count && (MaskGoesOn.IsMatch(lines[end - 1]) || MaskBelongs.IsMatch(lines[end]) || Indented(lines[end])); more++) end++;
                 next = end;
                 var text = before + string.Join("\n", lines.GetRange(i, end - i));
                 string shown, goesOn = "";
@@ -2204,6 +3027,8 @@ namespace CcDash
             return true;
         }
 
+        static bool Indented(string line) => line.Length > 1 && (line[1] == ' ' || line[1] == '\t');
+
         /// <summary>
         /// The value that is still open at the end of a part. "next" becomes the line where it ends, "before" the start of a value
         /// of that kind, and "close" what ends the value in this part. False: not known, or not checked.
@@ -2228,7 +3053,7 @@ namespace CcDash
                 if (r.EndsWith(MaskNext + quote, StringComparison.Ordinal)) continue;
                 int at = ClosingLine(lines, next, quote);
                 // A quote that never closes ends with its line, as for the redaction of the whole text.
-                if (at >= 0) { next = at; before = "password=" + quote; close = quote; }
+                if (at >= 0) { next = at; before = "password=" + quote + "\n"; close = quote; }
                 return true;
             }
             return false;
@@ -2253,7 +3078,7 @@ namespace CcDash
         }
 
         /// <summary>Redacts a path with backslashes: they end a value, and a slash does not ("password=y/a.txt" would lose the file name).</summary>
-        static string RedactPath(string path) => Redact(path?.Replace('/', '\\'));
+        static string RedactPath(string path) => Redact(path?.Replace('/', '\\'), true);
 
         static string FileId(string file) =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Store.ProjectKey(file)))).Substring(0, FileIdLength);
@@ -2383,11 +3208,13 @@ namespace CcDash
             if (diff.code > 0) return new { source = "git", repo = true, cwd, folder, repoFolder, branch, reason = "git diff failed (exit " + diff.code + ")", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             if (stat.code == -2 || diff.code == -2) return new { source = "git", repo = true, cwd, folder, repoFolder, branch, reason = "git diff timed out (large repository?)", stat = "", lines = new List<string>(), truncated = false, totalLines = 0, untracked = new List<string>(), untrackedTotal = 0 };
             var untrackedAll = Git(cwd, "ls-files", "--others", "--exclude-standard").output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
-            var redacted = Redact(diff.output);
-            var lines = redacted.Length == 0 ? new string[0] : redacted.TrimEnd('\n').Split('\n');
-            int total = lines.Length;
             bool cut = diff.code == GitTruncated;
+            // The last line of a diff that was cut can be half a line, and the redaction does not know half a token.
+            var text = cut ? diff.output.Substring(0, diff.output.LastIndexOf('\n') + 1) : diff.output;
+            // Redact the whole text first so multi-line secrets (PEM bodies) are masked as a block.
+            var redacted = Redact(HideSigns(text));
+            var lines = redacted.Length == 0 ? new string[0] : redacted.TrimEnd('\n').Split('\n').Select(ShowSign).ToArray();
+            int total = lines.Length;
             return new
             {
                 source = "git", repo = true, cwd, folder, repoFolder, branch,
@@ -2398,6 +3225,30 @@ namespace CcDash
                 untracked = untrackedAll.Take(50).Select(Redact).ToList(), untrackedTotal = untrackedAll.Length
             };
         }
+
+        /// <summary>
+        /// The text of a Git diff with a stand-in for the sign of each changed line, as in ShowHunk: with the sign, the
+        /// redaction reads "+NAME =" and the value in the next line as two lines that do not belong together.
+        /// </summary>
+        static string HideSigns(string diff)
+        {
+            var sb = new StringBuilder(diff.Length);
+            bool hunk = false;
+            for (int i = 0; i < diff.Length;)
+            {
+                int e = diff.IndexOf('\n', i);
+                if (e < 0) e = diff.Length - 1;
+                char c = diff[i];
+                if (c == '@') hunk = true;
+                else if (c != '+' && c != '-' && c != ' ' && c != '\\') hunk = false;
+                if (hunk && (c == '+' || c == '-')) sb.Append(c == '-' ? '\v' : '\f').Append(diff, i + 1, e - i);
+                else sb.Append(diff, i, e - i + 1);
+                i = e + 1;
+            }
+            return sb.ToString();
+        }
+
+        static string ShowSign(string line) => line.Length > 0 && (line[0] == '\v' || line[0] == '\f') ? (line[0] == '\v' ? "-" : "+") + line.Substring(1) : line;
 
         /// <summary>
         /// git diff against the worktree runs clean/process filters from repo config and .gitattributes, and the

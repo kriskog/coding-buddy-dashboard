@@ -439,8 +439,18 @@ namespace CcDash
         /// <summary>Name made from the first prompt of an untitled excluded session (Store.NameExcluded). Not saved: it depends on feedShowText.</summary>
         internal string AutoName;
         internal long AutoNameLength = -1;
-        /// <summary>The name to show: the title, else the generated name, else null.</summary>
-        public string Name => string.IsNullOrEmpty(Title) ? AutoName : Title;
+        string _shownTitle, _shownTitleOf;
+        /// <summary>The name to show: the title, else the generated name, else null. A title is the user's text, so it is redacted like the rest.</summary>
+        public string Name
+        {
+            get
+            {
+                var title = Title;
+                if (string.IsNullOrEmpty(title)) return AutoName;
+                if (!ReferenceEquals(_shownTitleOf, title)) { _shownTitle = Analytics.Redact(title); _shownTitleOf = title; }
+                return _shownTitle;
+            }
+        }
         /// <summary>First cwd seen in the main transcript; set once.</summary>
         public string Pcwd;
         public long First, Last;
