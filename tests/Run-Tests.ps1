@@ -1537,28 +1537,49 @@ Test-Case 'excluded: the list is read again when it changes; a missing file mean
     Assert-Equal $s.IsExcluded('X1') $true 'listed now (case does not matter)'
     Assert-Equal $s.IsExcluded($null) $false 'null'
 }
-Test-Case 'excluded: untitled sessions are named from their first prompt' {
+Test-Case 'names: untitled sessions are named from their first prompt' {
     $e = New-TestEnv
     $now = Get-NowMs
     $prompts = @{ X1 = "# Goal: check the example texts`n`nMore text"; X2 = "`n  ## Context: " + ('long ' * 40); X3 = 'Count the files'; X4 = 'https://example.com is down'; X5 = 'C: is full' }
     foreach ($k in $prompts.Keys) {
         Add-Lines (Get-TranscriptPath $e $k) @((New-UserLine -Sid $k -Ts ($now - 5000) -Content $prompts[$k] -Entry 'sdk-cli'), (New-CliStep $k ($now - 1000)))
     }
-    Add-Lines (Get-TranscriptPath $e 'N1') @((New-UserLine -Sid 'N1' -Ts ($now - 5000) -Content '# Goal: not listed'))
+    Add-Lines (Get-TranscriptPath $e 'T1') @((New-TitleLine 'T1' 'My title'), (New-UserLine -Sid 'T1' -Ts ($now - 5000) -Content 'Other text'))
+    Set-ExcludedSessions $e @('X2', 'NOTRANSCRIPT')
     $s = New-LoadedStore $e; [void]$s.Scan($null)
-    Assert-Equal $s.Sessions['X1'].Name $null 'not listed: no name'
-    Set-ExcludedSessions $e @('X1', 'X2', 'X3', 'X4', 'X5', 'NOTRANSCRIPT')
-    [void]$s.Scan($null)
     Assert-Equal $s.Sessions['X1'].Name 'check the example texts' 'heading and label removed'
     Assert-True ($s.Sessions['X2'].Name -match '^long .*…$' -and $s.Sessions['X2'].Name.Length -le 90) 'long line cut'
     Assert-Equal $s.Sessions['X3'].Name 'Count the files' 'plain first line'
     Assert-Equal $s.Sessions['X4'].Name 'https://example.com is down' 'an address is no label'; Assert-Equal $s.Sessions['X5'].Name 'C: is full' 'nor is a drive'
-    Assert-Equal $s.Sessions['N1'].Name $null 'other sessions are not named'
+    Assert-Equal $s.Sessions['T1'].Name 'My title' 'a title wins'
+    Add-Lines (Get-TranscriptPath $e 'X3') @((New-TitleLine 'X3' 'Late title')); [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['X3'].Name 'Late title' 'also one that comes later'
     Assert-Equal $s.Sessions['X1'].Title $null 'not stored as the title'
     # The setting can change between two starts: the name follows it.
     $e.Cfg.FeedShowText = $false
     $s2 = New-LoadedStore $e; [void]$s2.Scan($null)
     Assert-Equal $s2.Sessions['X1'].Name $null 'setting off after it was named'
+}
+Test-Case 'names: a summary of an older chat is no name' {
+    $e = New-TestEnv
+    $sum = (New-UserLine -Sid 'C1' -Uuid c1a -Ts $T0 -Content 'This session continues another one') -replace '^\{', '{"isCompactSummary":true,'
+    Add-Lines (Get-TranscriptPath $e 'C1') @($sum, (New-UserLine -Sid 'C1' -Uuid c1b -Ts ($T0 + 1000) -Content 'Count the files'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-Equal $s.Sessions['C1'].Name 'Count the files' 'the first real prompt'
+}
+Test-Case 'names: the time budget of a scan is kept, and the next scan goes on' {
+    $e = New-TestEnv
+    foreach ($id in 'B1', 'B2', 'B3') { Add-Lines (Get-TranscriptPath $e $id) @((New-UserLine -Sid $id -Uuid "u$id" -Ts $T0 -Content 'Count the files')) }
+    $s = New-LoadedStore $e
+    $keep = [CcDash.Store]::NameBudgetMs
+    [CcDash.Store]::NameBudgetMs = 0
+    try {
+        foreach ($n in 1..3) {
+            [void]$s.Scan($null)
+            Assert-Equal @($s.Sessions.Values | Where-Object Name).Count $n "after scan $n"
+        }
+    }
+    finally { [CcDash.Store]::NameBudgetMs = $keep }
 }
 Test-Case 'excluded: a secret is masked in the name, and a late prompt is still found' {
     $e = New-TestEnv
@@ -1911,6 +1932,29 @@ Test-Case 'live: ended sessions are listed for 7 days' {
     $rows = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).sessions)
     Assert-Equal $limit (7 * $MS_DAY) '7 days'
     Assert-SetEqual @($rows | ForEach-Object sid) @('IN7') 'an hour inside is listed, an hour outside is not'
+}
+
+Test-Case 'live: an ended session without a step has no card, unless it is pinned or still runs' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    foreach ($id in 'EMPTY', 'PINNED', 'RUNS', 'MAIN') { Add-Lines (Get-TranscriptPath $e $id) @((New-UserLine -Sid $id -Uuid "u$id" -Ts ($now - 5000))) }
+    Add-Lines (Get-TranscriptPath $e 'USED') @((New-StdStepLine -Sid USED -Ts ($now - 5000) -MsgId usedm))
+    Add-Lines (Get-TranscriptPath $e 'HELPER') @((New-StdStepLine -Sid HELPER -Ts ($now - 5000) -MsgId helperm))
+    Write-LiveSession $e "$PID.json" $PID 'RUNS' 'idle'
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    [void]$s.SetHelperOf('HELPER', 'MAIN')
+    $rows = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live([string[]]@('PINNED')))).sessions)
+    Assert-SetEqual @($rows | ForEach-Object sid) @('PINNED', 'RUNS', 'USED', 'MAIN') 'the empty one is left out'
+}
+
+Test-Case 'gauges: the page lists a recorded reset for 24 hours' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $fn = [regex]::Match($js, '(?m)^  function recentResets\(.*$').Value
+    Assert-True ($fn.Length -gt 0) 'the function was found'
+    $script = Join-Path (New-TempDir) 'resets.js'
+    [IO.File]::WriteAllText($script, "$fn`nvar H = 3600000; console.log(JSON.stringify([recentResets([1 * H, 25 * H, 47 * H], 48 * H), recentResets(null, 0)]));")
+    Assert-Equal "$(node $script)" '[[90000000,169200000],[]]' 'the one from 47 hours ago is left out'
 }
 
 Test-Case 'live: pinned sessions stay listed past 7 days and the row limit' {
@@ -6207,6 +6251,7 @@ Test-Case 'feed: only the sessions of the last feed stay in memory, and nothing 
 Test-Case 'live: midnight, and a name that a scan finds without new rows, give the whole answer' {
     $e = New-TestEnv
     $e.Cfg.ExcludedSessionsPath = Join-Path $e.Root 'excluded.txt'
+    $e.Cfg.FeedShowText = $false   # no name from the first scan
     $now = Get-NowMs
     Add-Lines (Get-TranscriptPath $e 'S1') @((New-UserLine -Sid S1 -Uuid mn1 -Ts ($now - 5000) -Content 'Count the files'), (New-StdStepLine -Sid S1 -Ts ($now - 1000) -MsgId mn2))
     $s = New-LoadedStore $e; [void]$s.Scan()
@@ -6220,6 +6265,7 @@ Test-Case 'live: midnight, and a name that a scan finds without new rows, give t
     [IO.File]::WriteAllText($e.Cfg.ExcludedSessionsPath, "S1`n")
     $r = ConvertTo-Plain ($an.Live($null, $null, 1000, $now))
     Assert-Equal "$($r.sessions[0].excluded) $($r.sessions[0].name)" 'True (untitled)' 'no name yet'
+    $e.Cfg.FeedShowText = $true
     Assert-Equal $s.Scan() 0 'no new rows'
     $r = ConvertTo-Plain ($an.Live($null, $r.version, 1000, $now))
     Assert-Equal @($r.sessions)[0].name 'Count the files' 'the name'
@@ -9115,12 +9161,14 @@ assert.deepStrictEqual([q(asked[0].url).from, q(asked[0].url).to, q(asked[0].url
 }
 Test-Case 'page: an exported report has the figures and no folder paths' {
     Invoke-Page ($ReportJs + @'
-lastReport = report(); renderReport(lastReport);
+lastReport = report(); lastReport.sessionsAll.push(Object.assign({}, lastReport.sessionsAll[0], { sid: 'P', name: 'Text of a prompt', autoName: true })); renderReport(lastReport);
+assert.ok($('report').innerHTML.indexOf('Text of a prompt') > 0, 'the page shows it');
 assert.ok($('report').innerHTML.indexOf('c:\\work\\alpha') > 0, 'the page has the path as a tooltip');
 exportHtml();
 assert.strictEqual(await reply('.r-path { color: red }'), '/style.css');
 assert.ok(saved.indexOf('Alpha') > 0 && saved.indexOf('$16.50') > 0 && saved.indexOf('.r-path { color: red }') > 0);
 assert.strictEqual(saved.toLowerCase().indexOf('c:\\work'), -1);
+assert.ok(saved.indexOf('Tidy') > 0 && saved.indexOf('Text of a prompt') < 0, 'a title stays, a prompt does not');
 assert.ok(/^Saved claude-usage-report-\d{8}-\d{4}\.html$/.test($('r-status').textContent));
 assert.ok($('report').innerHTML.indexOf('c:\\work\\alpha') > 0, 'the page itself keeps it');
 '@)

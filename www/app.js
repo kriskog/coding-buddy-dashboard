@@ -368,6 +368,7 @@
       d.sessionsAll.forEach(function (x) {
         e = incognito(x.sid);
         if (!e || !maskSession(x, e, true)) return;
+        x.autoName = false;   // the user chose this name
         x.recacheUsd = HIDDEN;
         x.perPeriod = (x.perPeriod || []).map(function () { return HIDDEN; });
       });
@@ -590,7 +591,7 @@
     section('gauge-week', withJobAlert(gaugeModel(w.weekly, 'weeklyBudgetUsd', w.weeklyAnchorSet !== false, false), d.planJob),
       function (m) { renderGauge($('gauge-week'), 'Weekly', m); });
     section('gauge-models', (w.models || []).map(modelGaugeModel), renderModelGauges);
-    section('plan-reset', { resets: w.planResets || [], drop: w.planDrop || null, dismissed: prefs.dismissedDrop || 0 }, renderPlanResets);
+    section('plan-reset', { resets: recentResets(w.planResets, nowMs()), drop: w.planDrop || null, dismissed: prefs.dismissedDrop || 0 }, renderPlanResets);
     renderSessions(d.sessions || [], d.excludedSummary || {});
     renderHeat(d.heat || {});
     var files = (d.touched || []).map(function (f) { return { file: f.file, name: f.name, project: f.project, add: f.add, del: f.del, ago: ago(f.ts) }; });
@@ -706,7 +707,10 @@
   function dayTime(t) { return WDAYS[new Date(t).getDay()] + ' ' + hhmm(t); }
   var planDrop = null;
 
-  /** The drop prompt (unless dismissed) and the resets of the last 7 days, each with a link that removes it. */
+  /** The resets to list: those of the last 24 hours. The link is there to take back a mistake, so it does not stay for the whole week. */
+  function recentResets(list, now) { return (list || []).filter(function (t) { return now - t < 24 * 3600000; }); }
+
+  /** The drop prompt (unless dismissed) and the latest resets, each with a link that removes it. */
   function renderPlanResets(m) {
     planDrop = m.drop && m.drop.from !== m.dismissed ? m.drop : null;
     var dropEl = $('plan-drop');
@@ -2594,7 +2598,7 @@
       var multi = num(r.parts) > 1;
       var tr = h('tr', { class: 'click', title: fmtShortDT(r.first) + ' to ' + fmtShortDT(r.last) +
         (multi ? '. Includes ' + (num(r.parts) - 1) + ' fork(s) or continued chat(s).' : '') + ' Open the session panel.' },
-        h('td', null, h('button', { type: 'button', class: 'link-btn', text: r.name || '(untitled)' }),
+        h('td', null, h('button', { type: 'button', class: 'link-btn' + (r.autoName ? ' r-prompt' : ''), 'data-export': r.autoName ? r.project || '(untitled)' : null, text: r.name || '(untitled)' }),
           multi ? h('span', { class: 'muted', text: ' +' + (num(r.parts) - 1) }) : null),
         h('td', { text: r.project || '–' }),
         h('td', { class: 'n', text: fmtInt(r.steps) }), h('td', { class: 'n', text: fmtN(r.raw) }),
@@ -2658,9 +2662,10 @@
   // ----- export and print -----
   function exportHtml() {
     if (!lastReport) { setStatus('Run a report first.'); return; }
-    // The file is made to be shared: leave out the full folder paths that the page shows as tooltips.
+    // The file is made to be shared: leave out the full folder paths that the page shows as tooltips, and names that are text of a prompt.
     var copy = $('report').cloneNode(true);
     copy.querySelectorAll('.r-path').forEach(function (e) { e.removeAttribute('title'); });
+    copy.querySelectorAll('.r-prompt').forEach(function (e) { e.textContent = e.getAttribute('data-export'); });
     var reportHtml = copy.innerHTML;
     fetch('/style.css', { cache: 'no-store' }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);

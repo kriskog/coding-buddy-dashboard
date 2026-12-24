@@ -999,7 +999,7 @@ namespace CcDash
                 return new
                 {
                     live = running.Count, working = running.Count(x => StatusGroup(x.Status) == "working"), ended = all.Count - running.Count,
-                    list = running.Take(20).Select(x => new { name = string.IsNullOrEmpty(x.Name) ? "(untitled)" : x.Name, group = StatusGroup(x.Status) }).ToList(),
+                    list = running.Take(20).Select(x => new { name = !string.IsNullOrEmpty(x.Name) ? x.Name : (S.Sessions.TryGetValue(x.Sid, out var hm) ? hm.Name : null) ?? "(untitled)", group = StatusGroup(x.Status) }).ToList(),
                     keys = all.Select(x => (root: S.RootOf(x), projectKey: Store.ProjectKey(S.ProjCwd(x, CwdOf(x))), cwdKey: Store.ProjectKey(CwdOf(x)))).Distinct()
                         .Select(x => new { x.root, x.projectKey, x.cwdKey }).ToList()
                 };
@@ -1018,7 +1018,9 @@ namespace CcDash
                 : Math.Max(x.Last, list.Max(f => S.Sessions.TryGetValue(f, out var fm) ? fm.Last : 0));
             // Ended: every pinned one, then the latest of the last 7 days (pins do not use up those places).
             // Excluded sessions have a list of their own, so they do not push other sessions out.
-            var cardsLeft = recent.Where(x => !folded.Contains(x.Sid)).OrderByDescending(LastUse).ToList();
+            // One without a single step used nothing: no card. The excluded ones are all counted in their summary.
+            var cardsLeft = recent.Where(x => !folded.Contains(x.Sid) && (excluded.Contains(x.Sid) || CardTotals(x.Sid, out _, out _).steps > 0))
+                .OrderByDescending(LastUse).ToList();
             var excludedCards = cardsLeft.Where(x => excluded.Contains(x.Sid)).ToList();
             foreach (var m in ended.Where(x => pinsBySid.ContainsKey(x.Sid)).Concat(cardsLeft.Where(x => !excluded.Contains(x.Sid)).Take(RecentEndedMax))
                          .Concat(excludedCards.Take(RecentEndedMax)))
@@ -4190,7 +4192,8 @@ namespace CcDash
                 var a = x.Value;
                 return (object)new
                 {
-                    sid = x.Key, name = m?.Name ?? Store.ProjectName(m?.Cwd), project = S.ProjectLabel(S.ProjCwd(x.Key, m?.Cwd)),
+                    // autoName: the name is text of the prompt, which an exported report leaves out.
+                    sid = x.Key, name = m?.Name ?? Store.ProjectName(m?.Cwd), autoName = m?.Name != null && string.IsNullOrEmpty(m.Title), project = S.ProjectLabel(S.ProjCwd(x.Key, m?.Cwd)),
                     projectKey = Store.ProjectKey(S.ProjCwd(x.Key, m?.Cwd)), cwdKey = Store.ProjectKey(m?.Cwd),
                     first = a.first, last = a.last, steps = a.steps, raw = a.raw, valueUsd = Math.Round(a.value, 4),
                     cacheHitRate = a.denom > 0 ? Math.Round((double)a.cr / a.denom, 4) : (double?)null,

@@ -567,9 +567,10 @@ namespace CcDash
     public sealed class SessMeta
     {
         public string Sid, Cwd, Title, Branch, Entry, File;
-        /// <summary>Name made from the first prompt of an untitled excluded session (Store.NameExcluded). Not saved: it depends on feedShowText.</summary>
+        /// <summary>Name made from the first prompt of an untitled session (Store.NameUntitled). Not saved: it depends on feedShowText.</summary>
         internal string AutoName;
         internal long AutoNameLength = -1;
+        internal bool AutoNameGone;
         string _shownTitle, _shownTitleOf;
         /// <summary>The name to show: the title, else the generated name, else null. A title is the user's text, so it is redacted like the rest.</summary>
         public string Name
@@ -640,7 +641,7 @@ namespace CcDash
         /// session does not wait.
         /// </summary>
         public long SaveEveryMs;
-        bool _sessionsUnsaved, _stateUnsaved, _saveNow, _linksPending;
+        bool _sessionsUnsaved, _stateUnsaved, _saveNow, _linksPending, _namesPending;
         /// <summary>Rows were appended to the file and are not flushed to the disk yet.</summary>
         bool _stepsUnsynced, _eventsUnsynced;
         /// <summary>What Persist wrote, in order, when a test sets a list. "sync" is a flush of a row file to the disk.</summary>
@@ -1321,13 +1322,13 @@ namespace CcDash
             }
             // Rows are counted too: a transcript that failed half way added some without a new offset.
             if (anyRead || _sessionsDirty || _newSteps.Count + _newEvents.Count != before) Changes++;
-            // Nothing grew: the links and names are as the last scan left them, unless that scan ran out of time for the links.
-            if (hotOnly && !anyRead && !_sessionsDirty && !_linksPending)
+            // Nothing grew: the links and names are as the last scan left them, unless that scan ran out of time for them.
+            if (hotOnly && !anyRead && !_sessionsDirty && !_linksPending && !_namesPending)
             {
                 if (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)) { try { Persist(); } catch (Exception) { /* retried next scan */ } }
                 return 0;
             }
-            if (LinkSessions() | NameExcluded()) Changes++;   // the links are cheap once every session is checked
+            if (LinkSessions() | NameUntitled(hotOnly)) Changes++;   // the links are cheap once every session is checked
             if (anyRead || _sessionsDirty) _parentCache.Clear();   // titles, times or links may have changed
             added = _newSteps.Count + _newEvents.Count - before;
             if (added > 0 || _sessionsDirty || anyRead || (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)))
@@ -1372,28 +1373,38 @@ namespace CcDash
 
         public bool IsExcluded(string sid) => sid != null && ExcludedSids().Contains(sid);
 
+        /// <summary>Time for names per scan, as for the links. Settable for tests.</summary>
+        public static int NameBudgetMs = 300;
         const int PromptNameMax = 80;
         // Heading marks and a one-word label at the start of a prompt ("# Goal: …") say nothing about the session.
         static readonly Regex PromptHeading = new Regex(@"^(#+\s*)?([A-Za-z]{2,}\s*:(\s+|$))?", RegexOptions.CultureInvariant);
 
-        /// <summary>Names untitled excluded sessions (not every kind of run gets a title) from the first line of their first prompt.
+        /// <summary>Names untitled sessions (not every kind of run gets a title, for example "claude -p") from the first line of their first prompt.
         /// No name when feedShowText is off, or while there is no prompt yet (looked for again when the file has grown).
+        /// A transcript that is gone is looked for again by the full scans only: there can be thousands.
         /// Returns true when a session got a name.</summary>
-        bool NameExcluded()
+        bool NameUntitled(bool hotOnly)
         {
             if (!Cfg.FeedShowText) return false;
             bool changed = false;
-            foreach (var sid in ExcludedSids())
+            System.Diagnostics.Stopwatch sw = null;   // starts after the first read, so every scan names at least one
+            _namesPending = false;
+            foreach (var m in Sessions.Values)
             {
-                if (!Sessions.TryGetValue(sid, out var m) || m.Name != null || m.File == null) continue;
+                if (m.File == null || m.AutoName != null || !string.IsNullOrEmpty(m.Title) || (hotOnly && m.AutoNameGone)) continue;
                 try
                 {
                     var fi = new FileInfo(m.File);
-                    if (!fi.Exists || fi.Length == m.AutoNameLength) continue;
+                    m.AutoNameGone = !fi.Exists;
+                    if (m.AutoNameGone || fi.Length == m.AutoNameLength) continue;
+                    if (sw != null && sw.ElapsedMilliseconds >= NameBudgetMs) { _namesPending = true; break; }   // the rest next scan
                     long length = fi.Length;
-                    m.AutoName = FirstPromptLine(m.File);
+                    var name = FirstPromptLine(m.File);
+                    sw ??= System.Diagnostics.Stopwatch.StartNew();
+                    if (name == Analytics.UncheckedText) continue;   // a busy moment: try again next time
+                    m.AutoName = name;
                     m.AutoNameLength = length;
-                    changed |= m.AutoName != null;
+                    changed |= name != null;
                 }
                 catch (Exception) { /* unreadable now: try again next scan */ }
             }
@@ -1409,7 +1420,7 @@ namespace CcDash
                 try
                 {
                     using var doc = JsonDocument.Parse(line);
-                    if (J.Str(doc.RootElement, "type") != "user" || J.Bool(doc.RootElement, "isMeta") || !J.Obj(doc.RootElement, "message", out var msg)) continue;
+                    if (J.Str(doc.RootElement, "type") != "user" || J.Bool(doc.RootElement, "isMeta") || J.Bool(doc.RootElement, "isCompactSummary") || !J.Obj(doc.RootElement, "message", out var msg)) continue;
                     text = PromptText(msg);
                 }
                 catch (JsonException) { continue; }
