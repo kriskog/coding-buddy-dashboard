@@ -5,7 +5,8 @@
 .DESCRIPTION
     The task runs as the current user with limited rights, so no admin rights are needed.
     It starts Start-Dashboard.ps1 -NoBrowser 30 seconds after logon and has no time limit.
-    If the task exists already, it is replaced.
+    If the task exists already, it is replaced. A task with the same name that runs the dashboard of another folder is
+    left alone: the script then changes nothing and ends with an error (-Stop stops only the dashboard of this folder).
     With HTTPS on in the config, -Start and -Restart first check its parts. When the dashboard would not start, they
     change nothing, print the reason and the command that repairs it, and end with exit code 1.
 .PARAMETER Unregister
@@ -16,6 +17,7 @@
     Stops the running dashboard. Changes nothing else.
 .PARAMETER Restart
     Stops the running dashboard and starts the task again (for example after git pull or a config change).
+    Without the task, it stops nothing and ends with an error.
 .PARAMETER TaskName
     Name of the task. Default: 'Coding Buddy Dashboard (<your user name>)', or the name without the user
     name when an older version made the task under it.
@@ -42,14 +44,16 @@ $root = Split-Path -Parent $PSScriptRoot
 $script = if ($DashboardScript) { [IO.Path]::GetFullPath($DashboardScript) } else { Join-Path $root 'Start-Dashboard.ps1' }
 . (Join-Path $PSScriptRoot 'lib\Instance.ps1')
 . (Join-Path $PSScriptRoot 'lib\Https.ps1')
+. (Join-Path $PSScriptRoot 'lib\Config.ps1')
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $script }
+$taskState = Get-TaskState $TaskName $script
 
 # Stop-ScheduledTask is not enough: the task runs conhost --headless, and the pwsh it starts survives the stop.
 # A new start then exits at once, because the old one still holds the instance lock. So stop that pwsh itself:
 # a pwsh, powershell or conhost process that runs this folder's Start-Dashboard.ps1 with -File. A command that only
 # mentions the path (a search, an editor) does not match. Returns how many were stopped.
 function Stop-Dashboard {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($taskState -ne 'other') { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
     $runs = '-File\s+"?' + [regex]::Escape($script) + '"?(\s|$)'
     $procs = @(Get-CimInstance Win32_Process -Property ProcessId, Name, CommandLine |
             Where-Object {
@@ -73,6 +77,7 @@ if (($Start -or $Restart) -and -not ($Stop -or $Unregister)) {
         try { $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable } catch { throw "$p is not valid JSON, so the dashboard cannot start: $($_.Exception.Message)" }
         foreach ($k in $c.Keys) { $cfg[$k] = $c[$k] }
     }
+    $cfg['port'] = Get-ConfigPort $cfg (Split-Path -Parent $script)
     $problem = @(Get-HttpsStartProblem $cfg)
     if ($problem.Count) {
         $problem | ForEach-Object { Write-Host $_ }
@@ -82,11 +87,13 @@ if (($Start -or $Restart) -and -not ($Stop -or $Unregister)) {
 }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+# Everything that can refuse comes first, so a refusal stops and changes nothing.
+if ($taskState -eq 'other' -and ($Restart -or -not $Stop)) { throw (Get-OtherTaskText $TaskName) }
+if ($Restart -and -not $existing) { throw "No task named '$TaskName'. Nothing was stopped. Register the task first: pwsh -File .\tools\Register-StartupTask.ps1 -Start" }
 if ($Stop -or $Restart) {
     $n = Stop-Dashboard
     Write-Host ($(if ($n) { "Stopped the dashboard ($n process(es))." } else { 'The dashboard was not running.' }))
     if ($Restart) {
-        if (-not $existing) { throw "No task named '$TaskName'. Register it first: pwsh -File .\tools\Register-StartupTask.ps1 -Start" }
         Start-ScheduledTask -TaskName $TaskName
         Write-Host 'Started the task.'
     }

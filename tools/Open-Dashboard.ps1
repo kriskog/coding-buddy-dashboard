@@ -6,6 +6,7 @@
     Use it when the dashboard runs from the logon task (no browser opens then), after a token rotation,
     or for another browser. The token goes into the URL fragment, which never reaches a server; the page keeps it
     in local storage and removes it from the address bar. The script does not print the token.
+    It opens the port on which the dashboard runs, also when that is not the one in the config (Start-Dashboard.ps1 -Port).
 .PARAMETER Browser
     edge, chrome, firefox, waterfox, 'default', or the full path to a browser's .exe.
     Default: "browser" from config.local.json / config.json, else the system default browser.
@@ -38,12 +39,13 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib\Browser.ps1')
 . (Join-Path $PSScriptRoot 'lib\Instance.ps1')
+. (Join-Path $PSScriptRoot 'lib\Config.ps1')
 
 $cfg = @{}
 foreach ($name in 'config.json', 'config.local.json') {
     $p = Join-Path $root $name
     if (Test-Path -LiteralPath $p) {
-        $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable
+        try { $c = Get-Content -Raw -LiteralPath $p | ConvertFrom-Json -AsHashtable } catch { throw "$p is not valid JSON: $($_.Exception.Message)" }
         foreach ($k in $c.Keys) { if ($k -notlike '_*') { $cfg[$k] = $c[$k] } }
     }
 }
@@ -52,10 +54,11 @@ if (-not $PSBoundParameters.ContainsKey('Browser')) { $Browser = [string]$cfg.br
 $exe = Resolve-Browser $Browser
 if ($ResolveOnly) { if ($exe) { $exe } else { 'default' }; return }
 
-$port = if ($cfg.port) { [int]$cfg.port } else { 8787 }
 $dataDir = if ($cfg.dataDir) { [IO.Path]::GetFullPath($cfg.dataDir, $root) } else { Join-Path $root 'data' }
 $tokenPath = Join-Path $dataDir 'token'
 if (-not (Test-Path -LiteralPath $tokenPath)) { throw "No access token in $dataDir. Start the dashboard first (Start-Dashboard.ps1)." }
+$port = Get-RunningPort $dataDir
+if (-not $port) { $port = Get-ConfigPort $cfg $root }
 # The link holds the token, so never open it when another program can answer on the port.
 if (-not (Test-InstanceRunning $dataDir $port)) { throw "The dashboard does not run on port $port. Start it first (Start-Dashboard.ps1 or the logon task). If it started just now, wait a moment and try again." }
 

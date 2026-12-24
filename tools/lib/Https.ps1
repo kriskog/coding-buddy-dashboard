@@ -448,6 +448,17 @@ function Get-HttpsStartProblem([hashtable]$Config) {
     if ($s.State -ne 'other-reservation') { 'To repair it, run: pwsh -File .\Setup.ps1 -Https' }
 }
 
+# Why the step as administrator would refuse this port, or nothing. Setup asks before it asks for the rights: the message
+# of that step is in a hidden window. The step checks it again itself.
+function Get-HttpsPortProblem([int]$Port, [string]$Sid) {
+    $look = 'Look at it with: netsh http show urlacl. Choose another port (-Port).'
+    if ((Get-DashReserved $Port $Sid) -eq 'other') { return "HTTPS cannot be set up on port ${Port}: the port is reserved for another account. $look" }
+    if ((Get-DashBinding $Port $script:HttpsAppId) -eq 'other') { return "HTTPS cannot be set up: port $Port has a certificate binding of another program. Choose another port (-Port)." }
+    $others = @(Get-DashOtherReservation $Port)
+    if ($others -contains '?') { return 'HTTPS cannot be set up: the address reservations of Windows could not be read (netsh http show urlacl).' }
+    if ($others.Count) { return "HTTPS cannot be set up: port $Port has another address reservation: $($others -join ', '). The account that it names could listen behind the certificate. $look" }
+}
+
 function Get-HttpsUrlText([int]$Port) { $u = @(Get-DashUrl $Port); "$($u[0]), $($u[1]) and $($u[2])" }
 
 # One state in words, for the check and for the message of a dashboard that does not start.

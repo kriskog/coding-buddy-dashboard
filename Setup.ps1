@@ -6,7 +6,8 @@
     With no switches it asks about each optional part. With switches it asks nothing, so a script or an AI agent
     can run it. Only -Firewall and -Https need administrator rights; all other parts need none. It can be run again:
     parts that are set up already stay or are renewed.
-    When you answer the questions and only HTTPS cannot be set up, the other answers are still used. The exit code is then 1.
+    What cannot be done is not asked about. When a step fails, the steps that do not need it are still done, a last line
+    names what was not done, and the exit code is 1.
 
     It changes only what you choose:
     - StartAtLogon: a scheduled task that starts the dashboard hidden at logon (and starts it now).
@@ -38,6 +39,7 @@
     Removes the scheduled tasks and the status line entry of this folder, and stops the dashboard.
     Keeps the folder and its data. Removes the HTTPS parts that the config of this folder names; other HTTPS parts
     of the dashboard on this computer are only reported (see -RemoveHttpsLeftovers).
+    Every step that can be done is done. The exit code is 1 when something was not removed.
 .PARAMETER RemoveHttpsLeftovers
     With -Uninstall or -Https: also removes the HTTPS parts of the dashboard that the config of this folder does not
     name: each certificate binding of the dashboard, on all ports, with its certificate and reservations. With
@@ -48,7 +50,8 @@
     Dashboard (<your user name>)', because all users of a computer share one list of task names. Tasks that an older
     version made keep their names.
 .PARAMETER Firewall
-    Adds a Windows Firewall rule that closes the dashboard's port to other computers. Needs administrator rights: it
+    Adds a Windows Firewall rule that closes the dashboard's port to other computers. The rule has the port in its name,
+    and rules for other ports stay. Needs administrator rights: it
     asks for them, or prints the command when it cannot ask.
 .PARAMETER Https
     Serves the dashboard on https://localhost:<port>/ only. Makes a certificate for the name localhost in the computer's
@@ -86,9 +89,10 @@ $statusScript = Join-Path $root 'tools\statusline.ps1'
 . (Join-Path $root 'tools\lib\Instance.ps1')
 . (Join-Path $root 'tools\lib\Folder-Access.ps1')
 . (Join-Path $root 'tools\lib\Https.ps1')
+. (Join-Path $root 'tools\lib\Config.ps1')
 $planTaskName = if ($TaskName) { "$TaskName - plan reading" } else { Get-DashboardTaskName $planScript ' - plan reading' }
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $startScript }
-$ruleName = 'Coding Buddy Dashboard - block inbound'
+$ruleName = 'Coding Buddy Dashboard - block inbound'   # and the port; the rules of version 1.2.1 and older have no port in the name
 function ConvertTo-Quoted([string]$s) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
 $unblockCommand = "Get-ChildItem -LiteralPath $(ConvertTo-Quoted $root) -Recurse -File | Unblock-File"
 
@@ -105,7 +109,12 @@ foreach ($name in 'config.json', 'config.local.json') {
         foreach ($k in $c.Keys) { if ($k -notlike '_*') { $cfg[$k] = $c[$k] } }
     }
 }
-$savedPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
+$portProblem = ''
+$savedPort = try { Get-ConfigPort $cfg $root } catch {
+    if (-not ($Check -or $Uninstall -or $Port)) { throw }
+    $portProblem = $_.Exception.Message
+    if ($Port -and -not ($Check -or $Uninstall)) { 0 } else { 8787 }   # 0: -Port is a change then, and is saved
+}
 $activePort = $savedPort   # -Port replaces it, in the setup part only
 # HTTPS (-Https): on only with true, and with the thumbprint of the certificate that setup made. A value that is not
 # true or false is refused, as the dashboard refuses it. The check and the removal go on, and look as if it is on.
@@ -131,27 +140,16 @@ function Get-Url { "$(if ($httpsOn) { 'https' } else { 'http' })://localhost:$ac
 $url = Get-Url
 $dataDir = if ($cfg.dataDir) { [IO.Path]::GetFullPath($cfg.dataDir, $root) } else { Join-Path $root 'data' }
 # The same order as Start-Dashboard.ps1.
-$claudeDir = if ($cfg.claudeDir) { $cfg.claudeDir } elseif ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
+$claudeDir = if ($cfg.claudeDir) { Resolve-ClaudeDir $cfg.claudeDir $root } elseif ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
 $settingsPath = Join-Path $claudeDir 'settings.json'
 
 # ---------- state ----------
 
-# 'none', 'ours' (runs this folder's script), 'other' (same name, another folder) or 'stale' (that folder's script is gone:
-# the dashboard was moved or deleted).
-function Get-TaskState([string]$Name, [string]$Script) {
-    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-    if (-not $task) { return 'none' }
-    $text = @($task.Actions | ForEach-Object { $_.Arguments }) -join ' '
-    if ($text.Contains("`"$Script`"", [StringComparison]::OrdinalIgnoreCase)) { return 'ours' }
-    Get-OtherState $text ([IO.Path]::GetRelativePath($root, $Script))
-}
-# 'stale' only for a full, plain path to this script in a dashboard folder that is gone. A command of the user's own
-# (a path with a variable, or another place) is 'other', and is never replaced or removed.
-function Get-OtherState([string]$Text, [string]$Tail) {
-    $m = [regex]::Match($Text, '-File\s+"([^"]+)"')
-    $p = $m.Groups[1].Value.Replace('/', '\')
-    if ($m.Success -and $p -notmatch '[$%~`]' -and [IO.Path]::IsPathFullyQualified($p) -and
-        $p.EndsWith('\' + $Tail, [StringComparison]::OrdinalIgnoreCase) -and -not (Test-Path -LiteralPath $p)) { 'stale' } else { 'other' }
+# What could not be done, for the last line and the exit code.
+$notDone = [Collections.Generic.List[string]]::new()
+function Add-NotDone([string]$Part, [string]$Reason) {
+    if ($Reason) { Write-Warning $Reason }
+    if (-not $notDone.Contains($Part)) { $notDone.Add($Part) }
 }
 
 # settings.json as a JSON tree, which keeps the key order and all values as they are. Null when there is no file.
@@ -163,6 +161,12 @@ function Read-Settings([string]$Path = $settingsPath) {
     catch { throw "$Path is not plain JSON (comments or an error in it), so it was not changed. Change it by hand (docs\manual-setup.md)." }
     if ($node -isnot [Text.Json.Nodes.JsonObject]) { throw "$Path does not hold a JSON object, so it was not changed." }
     return , $node
+}
+# The same for a file with comments or trailing commas. Only to look at: such a file is never written from the tree,
+# because the comments would be lost. Throws when the text is no JSON at all.
+function ConvertFrom-LooseJson([string]$Text) {
+    $opt = [Text.Json.JsonDocumentOptions]@{ CommentHandling = 'Skip'; AllowTrailingCommas = $true }
+    return , [Text.Json.Nodes.JsonNode]::Parse($Text, $null, $opt)
 }
 
 # No backup copy is made: it would hold everything that settings.json holds, also keys in "env", and nobody deletes it.
@@ -188,12 +192,15 @@ function Write-Json([string]$Path, $Node) {
     $opt = [Text.Json.JsonSerializerOptions]::new()
     $opt.WriteIndented = $true
     $opt.Encoder = [Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
+    Write-FileText $Path ($Node.ToJsonString($opt) + "`n")
+}
+function Write-FileText([string]$Path, [string]$Text) {
     # A new file next to it, then one step that puts it in place: a stop half way leaves the old file whole.
     $link = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if ($link -and $link.LinkTarget) { $Path = $link.ResolveLinkTarget($true).FullName }   # a linked file stays a link
     $tmp = "$Path.new-$PID"
     try {
-        [IO.File]::WriteAllText($tmp, $Node.ToJsonString($opt) + "`n")
+        [IO.File]::WriteAllText($tmp, $Text)
         if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }   # keeps the permissions of the file
         else { [IO.File]::Move($tmp, $Path) }
     }
@@ -207,7 +214,7 @@ function Write-Json([string]$Path, $Node) {
 
 # 'none', 'ours', 'other' or 'stale', as for the tasks.
 function Get-StatusLineState($Node) {
-    if ($null -eq $Node -or $null -eq $Node['statusLine']) { return 'none' }
+    if ($Node -isnot [Text.Json.Nodes.JsonObject] -or $null -eq $Node['statusLine']) { return 'none' }
     $cmd = $Node['statusLine']
     $text = if ($cmd -is [Text.Json.Nodes.JsonObject] -and $cmd['command']) { $cmd['command'].ToString() } else { '' }
     if ($text.Replace('/', '\').Contains($statusScript, [StringComparison]::OrdinalIgnoreCase)) { return 'ours' }
@@ -249,17 +256,25 @@ function Get-ParentText {
     if ($p) { "Could not check whether other accounts can rename the folder $p." }
 }
 
-# 'ok', 'none', 'port' (the rule is for another port, or turned off), or 'unknown' when the rules cannot be read.
+# 'ok', 'none', 'port' (the rules are for other ports, or turned off), or 'unknown' when the rules cannot be read.
 # Through the firewall's COM interface: the firewall cmdlets need administrator rights to read.
 function Get-FirewallState {
     try {
-        $rules = @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object Name -EQ $ruleName)
+        $rules = @((New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object { $_.Name -eq $ruleName -or "$($_.Name)".StartsWith("$ruleName (port ") })
         if (-not $rules.Count) { return 'none' }
         # Direction 1 = in, action 0 = block, protocol 6 = TCP.
         $good = $rules | Where-Object { $_.Enabled -and $_.Direction -eq 1 -and $_.Action -eq 0 -and $_.Protocol -eq 6 -and ("$($_.LocalPorts)" -split ',') -contains "$activePort" }
         if ($good) { 'ok' } else { 'port' }
     }
     catch { 'unknown' }
+}
+
+# The text of the command that makes the rule for a port. It replaces a rule for the same port, and leaves the rules for
+# other ports alone: they can belong to another copy or another account. No double quotes: it goes on a command line.
+function Get-FirewallCommand([int]$ForPort) {
+    $name = "$ruleName (port $ForPort)"
+    "Get-NetFirewallRule -DisplayName '$ruleName', '$name' -ErrorAction SilentlyContinue | Where-Object { (@((Get-NetFirewallPortFilter -AssociatedNetFirewallRule `$_).LocalPort) -join ',') -eq '$ForPort' } | Remove-NetFirewallRule; " +
+    "New-NetFirewallRule -DisplayName '$name' -Direction Inbound -Protocol TCP -LocalPort $ForPort -Action Block | Out-Null"
 }
 
 function Test-Admin { [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
@@ -296,6 +311,7 @@ if ($Check) {
     }
     if (Test-Path -LiteralPath $claudeDir) { Write-State 'OK' "Claude Code folder: $claudeDir" }
     else { Write-State 'MISSING' "Claude Code folder: $claudeDir. Install Claude Code and start one session first." }
+    if ($portProblem) { Write-State 'MISSING' $portProblem }
     $blocked = @(Get-BlockedFile)
     if ($blocked.Count) { Write-State 'MISSING' "$($blocked.Count) scripts are blocked (downloaded files). Run: $unblockCommand" }
     if (Test-OthersCanWrite) { Write-State 'OPTION' "$othersText -ProtectFolder removes their access." }
@@ -346,7 +362,7 @@ if ($Check) {
     switch (Get-FirewallState) {
         'ok' { Write-State 'OK' "A firewall rule closes port $activePort to other computers" }
         'none' { Write-State 'OPTION' "No firewall rule closes port $activePort to other computers (-Firewall). Windows blocks most of this already; docs\privacy-and-security.md, Close the port to the network" }
-        'port' { Write-State 'OPTION' "The firewall rule '$ruleName' does not block port ${activePort}: it is for another port, or turned off (-Firewall corrects it)" }
+        'port' { Write-State 'OPTION' "No firewall rule of the dashboard blocks port ${activePort}: the rule that is there is for another port, or turned off (-Firewall adds one for this port)" }
     }
     if ($httpsOn) {
         $httpsState = Get-HttpsState $activePort $savedThumb
@@ -379,21 +395,57 @@ if ($Check) {
 # ---------- uninstall ----------
 
 if ($Uninstall) {
-    switch (Get-TaskState $planTaskName $planScript) {
-        { $_ -in 'ours', 'stale' } { & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -Unregister -TaskName $planTaskName }
-        'other' { Write-Host "Kept the task '$planTaskName': it belongs to a dashboard in another folder." }
+    # Every step on its own: one that fails does not stop the next one.
+    if ($portProblem) { Write-Warning $portProblem }
+    foreach ($t in @{ n = $planTaskName; s = $planScript; r = 'Register-PlanReadingTask.ps1' }, @{ n = $TaskName; s = $startScript; r = 'Register-StartupTask.ps1' }) {
+        try {
+            switch (Get-TaskState $t.n $t.s) {
+                { $_ -in 'ours', 'stale' } { & (Join-Path $root "tools\$($t.r)") -Unregister -TaskName $t.n }
+                'other' { Write-Host "Kept the task '$($t.n)': it belongs to a dashboard in another folder." }
+            }
+        }
+        catch { Add-NotDone "the task '$($t.n)'" "The task '$($t.n)' was not removed: $($_.Exception.Message)" }
     }
-    switch (Get-TaskState $TaskName $startScript) {
-        { $_ -in 'ours', 'stale' } { & (Join-Path $root 'tools\Register-StartupTask.ps1') -Unregister -TaskName $TaskName }
-        'other' { Write-Host "Kept the task '$TaskName': it belongs to a dashboard in another folder." }
+    try {
+        $node = Read-Settings
+        if ((Get-StatusLineState $node) -in 'ours', 'stale') {
+            [void]$node.Remove('statusLine')
+            Write-Settings $node
+            Write-Host 'Removed the status line entry.'
+        }
     }
-    $node = Read-Settings
-    if ((Get-StatusLineState $node) -in 'ours', 'stale') {
-        [void]$node.Remove('statusLine')
-        Write-Settings $node
-        Write-Host 'Removed the status line entry.'
+    catch {
+        $why = $_.Exception.Message
+        # Not a failure when the file has no status line of this folder.
+        $state = try { Get-StatusLineState (ConvertFrom-LooseJson ([IO.File]::ReadAllText($settingsPath))) } catch { 'unknown' }
+        if ($state -notin 'none', 'other') { Add-NotDone 'the status line entry' "$why Delete the `"statusLine`" entry by hand, if its command runs tools\statusline.ps1." }
     }
     if (Test-InstanceRunning $dataDir) { Write-Warning 'A dashboard that was started by hand still runs. Press Ctrl+C in its window.' }
+    # Turns HTTPS off in config.local.json when the parts are gone: without them the dashboard does not start.
+    # KeepThumbprint: some parts stay, and a later uninstall must find them.
+    function Clear-HttpsConfig([switch]$KeepThumbprint) {
+        try {
+            $local = Read-Settings $localPath
+            if ($null -eq $local -or -not ($local.ContainsKey('https') -or $local.ContainsKey('httpsThumbprint'))) { return }
+            if (-not $KeepThumbprint) { [void]$local.Remove('https'); [void]$local.Remove('httpsThumbprint') }
+            elseif ($local.ContainsKey('https')) { $local['https'] = [Text.Json.Nodes.JsonValue]::Create($false) }
+            Write-Json $localPath $local
+        }
+        catch {
+            # With comments in the file, only the one value changes. When it is not clear which text that is, nothing does.
+            $why = $_.Exception.Message
+            $isOff = { param($Text) $n = ConvertFrom-LooseJson $Text; $n -is [Text.Json.Nodes.JsonObject] -and (-not $n.ContainsKey('https') -or ($null -ne $n['https'] -and $n['https'].ToJsonString() -eq 'false')) }
+            try {
+                $text = [IO.File]::ReadAllText($localPath)
+                if (& $isOff $text) { return }
+                $rx = [regex]'("https"\s*:\s*)true\b'
+                $new = $rx.Replace($text, '${1}false')
+                if ($rx.Matches($text).Count -eq 1 -and (& $isOff $new)) { Write-FileText $localPath $new; return }
+            }
+            catch { $why = $_.Exception.Message }
+            Add-NotDone 'the HTTPS setting in config.local.json' "The HTTPS parts are removed, but the setting is not: $why $(if ($KeepThumbprint) { 'Set "https" to false in it by hand' } else { 'Delete "https" and "httpsThumbprint" from it by hand' }). Until then the dashboard does not start."
+        }
+    }
     # The HTTPS parts that the config of this folder names are removed: those of the saved port, the saved
     # certificate where it is bound, and certificates that no port uses. With -RemoveHttpsLeftovers, all parts of the
     # dashboard under this account. Without a name in the config and without the switch, nothing is removed: a part
@@ -418,19 +470,17 @@ if ($Uninstall) {
             $done = -not $saved.Removable.Count
             if ($done -and $httpsNamed -and $saved.Stays.Count) {
                 # Plain HTTP, but the config still names the parts: a later uninstall must find them.
-                $local = Read-Settings $localPath
-                if ($null -ne $local -and $local.ContainsKey('https')) { $local['https'] = [Text.Json.Nodes.JsonValue]::Create($false); Write-Json $localPath $local }
+                Clear-HttpsConfig -KeepThumbprint
                 Write-Warning "Not removed: $($saved.Stays -join ', and '). An address of the port is reserved for another account, or another program uses the certificate, so setup leaves this alone. If it is the dashboard of that account, there is nothing to do. If it is yours, run Setup.ps1 -Uninstall again when that reservation is gone (netsh http show urlacl): the config of this folder still names the parts. The dashboard uses plain HTTP now."
             }
             elseif ($done) {
                 # Back to plain HTTP, as before -Https.
-                $local = Read-Settings $localPath
-                if ($null -ne $local -and ($local.ContainsKey('https') -or $local.ContainsKey('httpsThumbprint'))) { [void]$local.Remove('https'); [void]$local.Remove('httpsThumbprint'); Write-Json $localPath $local }
-                if ($httpsNamed) { Write-Host "Removed the HTTPS certificate, its binding to port $savedPort and the reservations of $(Get-HttpsUrlText $savedPort). The dashboard uses plain HTTP again." }
+                Clear-HttpsConfig
+                if ($httpsNamed) { Write-Host "Removed the HTTPS certificate, its binding to port $savedPort and the reservations of $(Get-HttpsUrlText $savedPort).$(if (-not $notDone.Contains('the HTTPS setting in config.local.json')) { ' The dashboard uses plain HTTP again.' })" }
             }
             $left = @(& $pending)
             if ($left.Count) {
-                Write-Warning "HTTPS parts are still on this computer: $($left -join '; '). Removing them needs administrator rights."
+                Add-NotDone 'the HTTPS parts' "HTTPS parts are still on this computer: $($left -join '; '). Removing them needs administrator rights."
                 Write-ElevatedCommand (Get-HttpsElevatedCommand @remove)
                 Write-Host "Then run Setup.ps1 -Uninstall$(if ($RemoveHttpsLeftovers) { ' -RemoveHttpsLeftovers' }) again.$(if (-not $done -and $httpsOn) { ' Until then the dashboard stays on HTTPS, and does not start without these parts.' })"
             }
@@ -447,10 +497,16 @@ if ($Uninstall) {
             }
         }
     }
-    catch { Write-Warning "The HTTPS parts were not removed: $($_.Exception.Message)" }
+    catch { Add-NotDone 'the HTTPS parts' "The HTTPS parts were not removed: $($_.Exception.Message)" }
     $backupText = Get-OldBackupText
     if ($backupText) { Write-Warning $backupText }
-    Write-Host "Done. The folder and its data are still there: $root. See docs\manual-setup.md, Uninstall, for what is left."
+    $stays = "The folder and its data are still there: $root. See docs\manual-setup.md, Uninstall, for what is left."
+    if ($notDone.Count) {
+        Write-Host $stays
+        Write-Warning "Not done: $($notDone -join ', '). The messages above say why. All other steps are done."
+        exit 1
+    }
+    Write-Host "Done. $stays"
     return
 }
 
@@ -467,6 +523,21 @@ if ($Port) {
     # A saved port alone does nothing until a restart, so renew the logon task that runs it.
     if ((Get-TaskState $TaskName $startScript) -eq 'ours') { $StartAtLogon = $true }
 }
+# Why a part cannot be done, or nothing. Asked before anything is changed.
+$byHand = 'The dashboard runs already, started by hand. Press Ctrl+C in its window, then run this again.'
+function Get-StartProblem {
+    if ((Get-TaskState $TaskName $startScript) -eq 'other') { return "The task '$TaskName' belongs to a dashboard in another folder. Run that folder's Setup.ps1 -Uninstall first." }
+    if ((Test-InstanceRunning $dataDir) -and -not (Test-Stoppable)) { return $byHand }
+}
+function Get-StatusLineProblem {
+    try { [void](Read-Settings) } catch { return $_.Exception.Message }
+    # Claude Code can run the status line through a Unix shell, which gives these characters a meaning inside quotes.
+    if ($root -match '[$`]') { "The status line does not work from a folder with `$ or `` in its path: $root. Move the folder first." }
+}
+function Get-PlanProblem {
+    if ((Get-TaskState $planTaskName $planScript) -eq 'other') { return "The task '$planTaskName' belongs to a dashboard in another folder. Run that folder's Setup.ps1 -Uninstall first." }
+    if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { 'The plan reading task needs the claude command on PATH.' }
+}
 $open = Test-OthersCanWrite
 $asked = $false; $interactive = $false
 if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or $Firewall -or $Https -or $Port)) {
@@ -478,8 +549,15 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
         $asked = $true
         $ProtectFolder = (Read-Host 'Remove their access to this folder? [Y/n]').Trim() -notin 'n', 'no'
     }
+    # What cannot be done is not asked about: a yes would only fail later.
+    function Test-Askable([string]$What, [string]$Problem) {
+        if ($Problem) { Write-Host "Not asked: $What. $Problem" }
+        -not $Problem
+    }
+    $localProblem = try { [void](Read-Settings $localPath); '' } catch { $_.Exception.Message }
+    $askLocal = Test-Askable 'the port and HTTPS' $localProblem
     $default = if ((Test-PortInUse) -and -not (Test-InstanceRunning $dataDir)) { Get-FreePort ($activePort + 1) } else { $activePort }
-    while ($true) {
+    while ($askLocal) {
         $answer = (Read-Host "Port for the dashboard [$default]").Trim()
         $n = 0
         if (-not $answer) { $n = $default }
@@ -493,12 +571,12 @@ if (-not ($StartAtLogon -or $StatusLine -or $PlanReading -or $ProtectFolder -or 
         Write-Host 'The dashboard starts at every logon already.'
         $StartAtLogon = $activePort -ne $savedPort   # as with -Port: restart it on the new port
     }
-    else { $StartAtLogon = Read-YesNo 'Start the dashboard hidden at every logon?' }
-    $StatusLine = Read-YesNo "Record your plan percentages with a Claude Code status line? (changes only the `"statusLine`" entry in $settingsPath)"
-    $PlanReading = Read-YesNo 'Read your plan percentages every hour in the background? (runs the /usage command of Claude Code; uses no plan quota)'
+    else { $StartAtLogon = (Test-Askable 'the start at logon' (Get-StartProblem)) -and (Read-YesNo 'Start the dashboard hidden at every logon?') }
+    $StatusLine = (Test-Askable 'the status line' (Get-StatusLineProblem)) -and (Read-YesNo "Record your plan percentages with a Claude Code status line? (changes only the `"statusLine`" entry in $settingsPath)")
+    $PlanReading = (Test-Askable 'the hourly plan reading' (Get-PlanProblem)) -and (Read-YesNo 'Read your plan percentages every hour in the background? (runs the /usage command of Claude Code; uses no plan quota)')
     if ((Get-FirewallState) -in 'none', 'port') { $Firewall = Read-YesNo "Close port $activePort to other computers with a Windows Firewall rule? (asks for administrator rights)" }
     if ($httpsOn -and $activePort -eq $savedPort -and (Get-HttpsState $activePort $savedThumb).State -eq 'ok') { Write-Host 'The dashboard uses HTTPS already.' }
-    else { $Https = Read-YesNo 'Serve the dashboard over HTTPS, so no other account on this computer can pose as it? (asks for administrator rights once)' }
+    elseif ($askLocal) { $Https = Read-YesNo 'Serve the dashboard over HTTPS, so no other account on this computer can pose as it? (asks for administrator rights once)' }
 }
 $portChanged = $activePort -ne $savedPort
 # With HTTPS on, the certificate binding and the reservations move with the port.
@@ -540,33 +618,34 @@ if ($httpsTodo -in 'adopt', 'make' -and $taskOurs) { $StartAtLogon = $true }
 
 # Everything that can refuse comes first, so a refusal leaves nothing half done.
 if ($StartAtLogon) {
-    if ((Get-TaskState $TaskName $startScript) -eq 'other') { throw "The task '$TaskName' belongs to a dashboard in another folder. Run that folder's Setup.ps1 -Uninstall first." }
-    if ((Test-InstanceRunning $dataDir) -and -not (Test-Stoppable)) {
-        $byHand = 'The dashboard runs already, started by hand. Press Ctrl+C in its window, then run this again.'
-        if ($startAsked) { throw $byHand }
-        # Only HTTPS needs the restart: without it, the dashboard keeps running as it is.
-        Stop-Https $byHand
+    $problem = Get-StartProblem
+    if ($problem) {
+        if ($startAsked -and -not $interactive) { throw $problem }
+        # Only HTTPS needs the restart: without it, the dashboard keeps running as it is. After the questions, the other answers still count.
+        if ($startAsked) { Add-NotDone 'the start of the dashboard' $problem }
+        else { Stop-Https $problem }
         $StartAtLogon = $false
     }
 }
 # The step as administrator binds the certificate only while nothing listens on the port: a program that is there
 # already could be another account's. So the dashboard is stopped first, and that must be possible.
 if ($httpsTodo -eq 'make') {
-    if ((Test-InstanceRunning $dataDir) -and -not ($taskOurs -and (Test-Stoppable))) { Stop-Https 'The dashboard runs, started by hand. -Https needs its port free: press Ctrl+C in its window, then run this again.' }
+    $httpsProblem = Get-HttpsPortProblem $activePort $mySid
+    if ($httpsProblem) { Stop-Https $httpsProblem }
+    elseif ((Test-InstanceRunning $dataDir) -and -not ($taskOurs -and (Test-Stoppable))) { Stop-Https 'The dashboard runs, started by hand. -Https needs its port free: press Ctrl+C in its window, then run this again.' }
     elseif ((Test-PortInUse) -and -not (Test-InstanceRunning $dataDir $activePort)) { Stop-Https "Another program uses port $activePort, so HTTPS cannot be set up there. Stop it, or choose another port, for example -Port $(Get-FreePort ($activePort + 1))." }
 }
 # A new port must be free. The saved one may be in use by this dashboard itself.
 if (($StartAtLogon -or $portChanged) -and (Test-PortInUse) -and ($portChanged -or -not (Test-Answering))) {
-    throw "Another program uses port $activePort. Choose another one, for example -Port $(Get-FreePort ($activePort + 1))."
+    $text = "Another program uses port $activePort. Choose another one, for example -Port $(Get-FreePort ($activePort + 1))."
+    if ($portChanged -or -not $interactive) { throw $text }
+    Add-NotDone 'the start of the dashboard' $text
+    $StartAtLogon = $false
 }
 $local = if ($portChanged -or $Https) { Read-Settings $localPath } else { $null }
-if ($PlanReading) {
-    if ((Get-TaskState $planTaskName $planScript) -eq 'other') { throw "The task '$planTaskName' belongs to a dashboard in another folder. Run that folder's Setup.ps1 -Uninstall first." }
-    if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { throw 'The plan reading task needs the claude command on PATH.' }
-}
+if ($PlanReading) { $problem = Get-PlanProblem; if ($problem) { throw $problem } }
+if ($StatusLine) { $problem = Get-StatusLineProblem; if ($problem) { throw $problem } }
 $settings = if ($StatusLine) { Read-Settings } else { $null }
-# Claude Code can run the status line through a Unix shell, which gives these characters a meaning inside quotes.
-if ($StatusLine -and $root -match '[$`]') { throw "The status line does not work from a folder with `$ or `` in its path: $root. Move the folder first." }
 
 # Before anything that runs the scripts.
 if ($ProtectFolder) {
@@ -585,16 +664,15 @@ if ($httpsTodo -eq 'make') {
 }
 
 function Set-FirewallRule {
-    $make = "Remove-NetFirewallRule -DisplayName '$ruleName' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Protocol TCP -LocalPort $activePort -Action Block | Out-Null"
-    $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ((Get-FirewallState) -eq 'ok') { Write-Host "The firewall rule for port $activePort is there already." }
-    elseif ($admin) { & ([scriptblock]::Create($make)) }
+    if ((Get-FirewallState) -eq 'ok') { Write-Host "A firewall rule closes port $activePort to other computers already."; return }
+    $make = Get-FirewallCommand $activePort
+    if (Test-Admin) { try { & ([scriptblock]::Create($make)) } catch { Write-Warning $_.Exception.Message } }
     elseif (-not [Console]::IsInputRedirected) {
         # Windows asks the user for administrator rights; only this one command gets them.
         try { Start-Process (Join-Path $PSHOME 'pwsh.exe') -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '-NoProfile', '-Command', $make } catch { Write-Warning "No administrator rights: $($_.Exception.Message)" }
     }
-    if ((Get-FirewallState) -eq 'ok') { Write-Host "A firewall rule closes port $activePort to other computers. To remove it (as administrator): Remove-NetFirewallRule -DisplayName '$ruleName'" }
-    else { Write-Warning "The firewall rule was not made. Run this in a PowerShell window that you opened as administrator: $make" }
+    if ((Get-FirewallState) -eq 'ok') { Write-Host "A firewall rule closes port $activePort to other computers. To remove it (as administrator): Remove-NetFirewallRule -DisplayName '$ruleName (port $activePort)'" }
+    else { Add-NotDone 'the firewall rule' "The firewall rule was not made. Run this in a PowerShell window that you opened as administrator: $make" }
 }
 # After the questions, HTTPS comes first: when it cannot be done, the port can stay the old one.
 if ($Firewall -and -not $interactive) { Set-FirewallRule }
@@ -632,6 +710,7 @@ elseif ($httpsTodo) {
         }
         else {
             $httpsRefused = $interactive
+            if (-not $interactive) { Add-NotDone 'HTTPS' }
             Write-Warning "HTTPS was not set up, and the dashboard stays on plain HTTP. Run the command above as administrator, then run $again again."
         }
     }
@@ -666,30 +745,36 @@ if ($portChanged -or $newThumb) {
     }
 }
 
+# From here on the steps do not need each other: one that fails does not stop the next one.
 if ($StatusLine) {
-    switch (Get-StatusLineState $settings) {
-        'ours' { Write-Host 'The status line is set already.' }
-        'other' { Write-Warning "$settingsPath has a status line of your own, so it was not changed. Without the plan reading task (-PlanReading), the dashboard then shows estimates only." }
-        { $_ -in 'none', 'stale' } {
-            if ($null -eq $settings) { $settings = [Text.Json.Nodes.JsonObject]::new() }
-            $entry = [Text.Json.Nodes.JsonObject]::new()
-            $entry['type'] = [Text.Json.Nodes.JsonValue]::Create('command')
-            $entry['command'] = [Text.Json.Nodes.JsonValue]::Create("pwsh -NoProfile -File `"$($statusScript.Replace('\', '/'))`"")
-            $settings['statusLine'] = $entry
-            Write-Settings $settings
-            [void][IO.Directory]::CreateDirectory($dataDir)   # the status line records nothing while it is missing
-            $backupText = Get-OldBackupText
-            if ($backupText) { Write-Warning $backupText }
-            Write-Host 'Added the status line. The first reading comes with the first reply in a terminal session of Claude Code.'
+    try {
+        switch (Get-StatusLineState $settings) {
+            'ours' { Write-Host 'The status line is set already.' }
+            'other' { Write-Warning "$settingsPath has a status line of your own, so it was not changed. Without the plan reading task (-PlanReading), the dashboard then shows estimates only." }
+            { $_ -in 'none', 'stale' } {
+                if ($null -eq $settings) { $settings = [Text.Json.Nodes.JsonObject]::new() }
+                $entry = [Text.Json.Nodes.JsonObject]::new()
+                $entry['type'] = [Text.Json.Nodes.JsonValue]::Create('command')
+                $entry['command'] = [Text.Json.Nodes.JsonValue]::Create("pwsh -NoProfile -File `"$($statusScript.Replace('\', '/'))`"")
+                $settings['statusLine'] = $entry
+                Write-Settings $settings
+                [void][IO.Directory]::CreateDirectory($dataDir)   # the status line records nothing while it is missing
+                $backupText = Get-OldBackupText
+                if ($backupText) { Write-Warning $backupText }
+                Write-Host 'Added the status line. The first reading comes with the first reply in a terminal session of Claude Code.'
+            }
         }
     }
+    catch { Add-NotDone 'the status line' $_.Exception.Message }
 }
 
 if ($StartAtLogon) {
-    & (Join-Path $root 'tools\Register-StartupTask.ps1') -Start -TaskName $TaskName
-    $started = $?
-    if (-not $started -and -not $interactive) { exit 1 }   # HTTPS is not complete: the script said what to do
-    if (-not $started) { $httpsRefused = $true; $httpsLater += ' -StartAtLogon' }
+    $started = $false; $why = ''
+    try { & (Join-Path $root 'tools\Register-StartupTask.ps1') -Start -TaskName $TaskName; $started = $? } catch { $why = $_.Exception.Message }
+    if (-not $started) {
+        Add-NotDone 'the start of the dashboard' $why   # no reason here: HTTPS is not complete, and the script said what to do
+        if ($interactive -and -not $why) { $httpsRefused = $true; $httpsLater += ' -StartAtLogon' }
+    }
     # The first start compiles the core and reads all transcripts.
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
     $up = $false
@@ -697,9 +782,9 @@ if ($StartAtLogon) {
         Start-Sleep -Milliseconds 500
         $up = Test-Answering
     }
-    if ($started -and -not $up) { throw "The dashboard does not answer on $url. Run Start-Dashboard.ps1 by hand to see the error." }
+    if ($started -and -not $up) { Add-NotDone 'the start of the dashboard' "The dashboard does not answer on $url. Run Start-Dashboard.ps1 by hand to see the error." }
     if ($up) { Write-Host "The dashboard runs: $url" }
-    if ($up -and -not $NoBrowser) { & (Join-Path $root 'tools\Open-Dashboard.ps1') }
+    if ($up -and -not $NoBrowser) { try { & (Join-Path $root 'tools\Open-Dashboard.ps1') } catch { Add-NotDone 'opening the browser' $_.Exception.Message } }
 }
 elseif (-not (Test-InstanceRunning $dataDir)) { Write-Host "Start the dashboard by hand with: pwsh -File `"$startScript`"" }
 if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {
@@ -707,9 +792,10 @@ if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {
 }
 
 if ($PlanReading) {
-    & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -TaskName $planTaskName
+    try { & (Join-Path $root 'tools\Register-PlanReadingTask.ps1') -TaskName $planTaskName } catch { Add-NotDone 'the plan reading task' $_.Exception.Message }
 }
 if ($httpsRefused) {
     Write-Warning "HTTPS was not $(if ($httpsOn) { 'repaired or moved to another port' } else { 'set up' }). The messages above say why. Setup went on with your other answers. To do it later, run: $httpsLater"
-    exit 1
 }
+if ($notDone.Count) { Write-Warning "Not done: $($notDone -join ', '). The messages above say why." }
+if ($httpsRefused -or $notDone.Count) { exit 1 }
