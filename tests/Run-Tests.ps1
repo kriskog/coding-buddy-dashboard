@@ -2725,19 +2725,26 @@ Test-Case 'changes: a secret over the border of two checked parts stays masked' 
             Assert-Equal ($lines[$at..($at + 1)] + $lines[-3..-1] -join '|') "+after|+end 1|+end 700|+$name=[redacted]|+last" "${c} after ${rows}: the lines after"
         }
     }
-    # A list that is open at the border: every line stays, and no value shows.
-    foreach ($rows in 560, 580, 599) {
+    # A list or a statement that is open at the border: every line stays, and no value shows.
+    $items = @(1..98 | ForEach-Object { '  "made-up-value",' })
+    $open = [ordered]@{
+        'list'      = @("$name = [") + $items + '  "made-up-value",' + '  "made-up-value",' + ']'
+        'nested'    = @("$name = {") + '"a": [' + $items[1..97] + '],' + '"b": ["made-up-value"],' + '}'
+        'statement' = @("$name = `"a`" +") + @(1..99 | ForEach-Object { '"made-up-value" +' }) + ' "made-up-value"' + ']'
+    }
+    foreach ($kind in $open.Keys) { foreach ($rows in 560, 580, 599) {
         $e = New-TestEnv
-        $text = @(1..$rows | ForEach-Object { "row $_" }) + "$name = [" + @(1..100 | ForEach-Object { '  "made-up-value",' }) + ']' + @(1..300 | ForEach-Object { "it's $_" })
+        $body2 = @($open[$kind])
+        $text = @(1..$rows | ForEach-Object { "row $_" }) + $body2 + @(1..300 | ForEach-Object { "it's $_" })
         Add-Lines (Get-TranscriptPath $e 'S1') @((New-EditResultLine -Uuid 'bl1' -Ts $T0 -Result @{ type = 'create'; filePath = 'C:\work\alpha\k.txt'; content = $text -join "`n" }))
         $s = New-LoadedStore $e; [void]$s.Scan($null)
         $an = [CcDash.Analytics]::new($s)
         $id = (ConvertTo-Plain ($an.Diff('S1'))).files[0].id
         $row = (ConvertTo-Plain ($an.Diff('S1', $id, $id))).files[0]
         $lines = @($row.hunks[0].lines)
-        Assert-True (($lines -join "`n") -notmatch 'made-up') "list after ${rows}: no value"
-        Assert-Equal "$($row.notChecked) $($lines.Count) $($lines[$rows + 101]) $($lines[-1])" "False $($text.Count) +] +it's 300" "list after ${rows}: every line is there"
-    }
+        Assert-True (($lines -join "`n") -notmatch 'made-up') "$kind after ${rows}: no value"
+        Assert-Equal "$($row.notChecked) $($lines.Count) $($lines[-300]) $($lines[-1])" "False $($text.Count) +it's 1 +it's 300" "$kind after ${rows}: every line is there"
+    } }
     # The same as one check of the whole text, also for a key with no end and a quote that never closes.
     foreach ($open in @(@($begin) + (& $body 900)), @("$name = `"never closed") + (& $body 900)) {
         $e = New-TestEnv
@@ -4636,10 +4643,26 @@ Test-Case 'redact: key lines in quotes or comments, and more commands with a pas
     Assert-Masked @(, @("`v`$s = ConvertTo-$('Secure' + 'String') ```n`f    -String `"$v`" -AsPlainText", "`v`$s = ConvertTo-$('Secure' + 'String') ```n`f    -String $m -AsPlainText")) @(
         'echo $CI_KEY | docker login -u me --password-stdin', 'aws configure set region eu-north-1', "variable `"region`" {`n  default = `"eu`"`n}")
 }
+Test-Case 'redact: a domain user, a cast with escaped quotes and a value that starts with a bracket are masked' {
+    $v = 'Qz7' * 4; $pw = 'pass' + 'word'; $K = 'PASS' + 'WORD'
+    Assert-Gone @(
+        "curl --ntlm -u CORP\svc:$v https://example.com", "curl -u `"CORP\svc:$v`" x", "curl --user='CORP\svc:$v' x", "{`"command`":`"curl -u CORP\\svc:$v https://example.com`"}",
+        "{`"new_string`":`"var $('sec' + 'ret') = []byte(\`"$v\`")`"}", "{`"a`":`"$pw = [string](\`"$v\`")`"}",
+        "$K=($v cmd", "${pw}: ($v # x", "Server=x;${pw}=($v;Database=y", "Server=x;${pw}={$v;Database=y", "$pw = (NAME or `"$v`")",
+        "$pw=abc()-$v", "pub ${pw}: &'static str = `"$v`";"
+    ) $v
+    foreach ($sign in '[', '(') { Assert-True (-not [CcDash.Analytics]::Redact("{`"a`":`"$pw=$v$sign`"}").Contains($v)) "a value that ends in $sign" }
+    # A key with no end: the short last line is a part of it, also when it starts with a sign.
+    $b1 = 'Ab1+' * 16
+    foreach ($last in '/Ab1xYz=', '+Ab1xYz=') {
+        $r = [CcDash.Analytics]::Redact("-----BEGIN $('PRIVATE' + ' KEY')-----`n$b1`n$last`nthe text after")
+        Assert-True (-not $r.Contains('Ab1') -and $r.EndsWith('the text after')) "the last line $($last[0])"
+    }
+}
 Test-Case 'redact: long lines of the new shapes stay fast' {
     $pw = 'pass' + 'word'; $cts = 'ConvertTo-' + 'SecureString'; $b = 'Ab1+' * 16
     $parts = @("$pw = f(`"a`", ", "$pw = a or ", "$pw = [", "${pw}:`n  a: b`n", "${pw}: |`n", "**$pw**: ", "| $pw | a ", "x[`"$pw`"] = ", "'a', ", '"a","b",', "<$pw>", '<a>', "name: $pw value: ",
-        "$pw = '\'", "$pw = `"\`"", "$pw = `"`"`"", "$pw=a,b;c\d", "$cts -a ", ' -u a:b', ' -u "a:', 'mysql -p', 'curl -b a ', "$pw 'a' ", "set_$pw(", '://a:b/c', '://:', ' -u a -p b', "env[`"$pw`"] ?? ", "$pw = (x", "$pw === ", "# $b`n", "variable `"$pw`" { ", "config set $pw ", '"a" | docker login ', "$b`n", "$b ", 'a.b.c_d-', "$pw !=", "if ${pw}:`n  ",
+        "$pw = '\'", "$pw = `"\`"", "$pw = `"`"`"", "$pw=a,b;c\d", "$cts -a ", ' -u a:b', ' -u "a:', 'mysql -p', 'curl -b a ', "$pw 'a' ", "set_$pw(", '://a:b/c', '://:', ' ', "`t", ('x' + ' ' * 200), 'echo ', "$pw=(", "$pw=(a", "$pw=[{", ' -u a -p b', "env[`"$pw`"] ?? ", "$pw = (x", "$pw === ", "# $b`n", "variable `"$pw`" { ", "config set $pw ", '"a" | docker login ', "$b`n", "$b ", 'a.b.c_d-', "$pw !=", "if ${pw}:`n  ",
         '-----BEGIN ' + 'PRIVATE KEY-----', '-----END ' + 'PRIVATE KEY-----', '(', '[', '{', '"', "'", '`', '\', '=', ':', ', ', "`n")
     foreach ($part in $parts) {
         $text = $part * [int][Math]::Ceiling(200000 / $part.Length)

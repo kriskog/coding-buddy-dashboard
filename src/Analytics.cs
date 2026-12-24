@@ -1283,6 +1283,7 @@ namespace CcDash
             int a = SkipIndent(s, from), e = to;
             while (e > a && IsSpace(s[e - 1])) e--;
             int a0 = a, e0 = e;
+            if (a < e && IsKeyBody(s, a, e, min)) { bare = true; empty = false; return true; }
             while (a < e && (IsSpace(s[a]) || "#/>*|\"'`+-,".IndexOf(s[a]) >= 0) && !IsMarker(s, a)) a++;
             while (true)
             {
@@ -1461,7 +1462,7 @@ namespace CcDash
         static readonly Regex PlainValue = Rx(@"\G(?i:true|false|null|none|nil|undefined)(?=[\s,;)\]}]|$)");
         static readonly Regex WeakValue = Rx(@"\G(?i:true|false|null|none|nil|undefined|yes|no|on|off|required|optional|include|omit|same-origin|[0-9]{1,4})(?=[\s,;)\]}]|$)");
         static readonly Regex WeakQuoted = Rx(@"\G([""'])(?i:true|false|null|none|yes|no|on|off|required|optional|include|omit|same-origin|[0-9]{1,4})\1");
-        static readonly Regex PairWord = Rx(@"(?<![A-Za-z0-9_])(?:export|const|let|var|val|private|public|protected|internal|static|readonly|final|def|set|local|declare|my|our)$");
+        static readonly Regex PairWord = Rx(@"(?<![A-Za-z0-9_])(?:export|const|let|var|val|pub|private|public|protected|internal|static|readonly|final|def|set|local|declare|my|our)$");
         static readonly Regex ValueLead = Rx(@"\G(?:await|new|yield|return)[ \t]+");
         // YAML: "name: |" and "name: >-" put the text in the lines below.
         static readonly Regex BlockMark = Rx(@"\G[|>][+\-]?[0-9]?[+\-]?[ \t]*(?:#[^\r\n]{0,200})?(?=\r?\n)");
@@ -1505,7 +1506,8 @@ namespace CcDash
             static bool IsTerm(char c) => IsSpace(c) || c == ',' || c == ';' || c == ')' || c == ']' || c == '}';
             static readonly char[] Quotes = { '"', '\'', '`' };
             // After a group: byte("x"), string{"x"}, [string]("x").
-            static readonly Regex TypedHead = Rx(@"\G(?:[A-Za-z_][A-Za-z0-9_.]{0,63})?[({](?=[ \t]*(?:[""'`]|\[redacted\]|\r?\n))");
+            static readonly Regex TypedHead = Rx(@"\G(?:[A-Za-z_][A-Za-z0-9_.]{0,63})?[({](?=[ \t]*(?:\\{0,3}[""'`]|\[redacted\]|\r?\n))");
+            static readonly Regex GroupWord = Rx(@"\G[(\[{]+(?:function|async|await|new|not|lambda|yield|typeof)\b");
             static bool IsSep(char c) => c == ';' || c == ',' || c == '"' || c == '\'' || c == '\\';
             static bool IsTokenStart(char c) => char.IsLetterOrDigit(c) || "_-+/=$@!#%^&*~.".IndexOf(c) >= 0;
 
@@ -1746,11 +1748,17 @@ namespace CcDash
                     int close = GroupEnd(i);
                     if (close < 0)
                     {
-                        // One word to the end of the line that only starts with a bracket is a value: (abc
+                        // A word that only starts with a bracket is a value: (abc. Not a keyword, a call or a quoted text after the
+                        // bracket. The look ahead is capped, and a longer word is a value, so many of them stay fast.
+                        int w = i;
+                        while (w < n && w - i < GroupMaxChars && !IsSpace(s[w]) && Array.IndexOf(Quotes, s[w]) < 0 && !(s[w] == '[' && MarkAt(w))) w++;
+                        bool word = w - i >= GroupMaxChars || ((w >= n || IsSpace(s[w])) && "([{,".IndexOf(s[w - 1]) < 0 && !GroupWord.IsMatch(s, i));
+                        if (!word) { StartTail(i); return i; }
                         end = BareEnd(i);
-                        if (AtEol(end) && "([{,".IndexOf(s[end - 1]) < 0 && s.IndexOfAny(Quotes, i, end - i) < 0 && s.IndexOf(Mark, i, end - i, StringComparison.Ordinal) < 0) { o.Cut(i, end); StartTail(end); return end; }
-                        StartTail(i);
-                        return i;
+                        o.Cut(i, end); StartTail(end);
+                        // (NAME or "x"): still inside the bracket.
+                        if (end < n && (s[end] == ' ' || s[end] == ',') && !AtEol(SkipIndent(s, end))) _depth = 1;
+                        return end;
                     }
                     end = close + 1;
                     int after = SkipIndent(s, end);
@@ -1771,12 +1779,16 @@ namespace CcDash
                     int p = call.Index + call.Length;
                     bool quoted = MarkAt(p) || QuoteAt(p, out _, out _);
                     // "ab()x" is not a call.
-                    bool none = s[p - 1] == '(' && p < n && s[p] == ')' && (p + 1 >= n || !(char.IsLetterOrDigit(s[p + 1]) || s[p + 1] == '_'));
+                    bool none = s[p - 1] == '(' && p < n && s[p] == ')' && (p + 1 >= n || IsTerm(s[p + 1]) || ".?[(\"'`\\:|&+=>".IndexOf(s[p + 1]) >= 0);
                     if (quoted || none || (s[p - 1] == '(' && AtEol(p)))
                     {
                         // A single name with a digit can be a password that has a bracket in it.
                         var head = call.Groups[1];
-                        if (!quoted && head.Length == call.Length - 1 && head.Value.Any(char.IsDigit)) { o.Cut(i, p); StartTail(p); _depth = 1; return p; }
+                        if (head.Length == call.Length - 1 && head.Value.Any(char.IsDigit))
+                        {
+                            if (quoted) o.Cut(i, p - 1);
+                            else { o.Cut(i, p); StartTail(p); _depth = 1; return p; }
+                        }
                         StartTail(p - 1);
                         return p - 1;
                     }
@@ -2183,7 +2195,7 @@ namespace CcDash
         // A YAML list of arguments: "- --password" and the value in the next item.
         static readonly Regex YamlArgument = Rx(@"(?m)^([ \t\v\f]*-[ \t]+[""']?--?([A-Za-z][A-Za-z0-9_\-]{0,63})[""']?[ \t]*\r?\n[ \t\v\f]*-[ \t]+)([^\r\n]+)");
         // curl -u user:pw / --user user:pw, also quoted as a whole, and sshpass -p pw gitleaks:allow (redaction pattern description)
-        static readonly Regex UserFlag = Rx(@"(?i)((?:\s|^)(?:-u|--(?:proxy-)?user)(?:=|\s+))(\\{0,3}[""']|)([^\s:""'\\]+):");
+        static readonly Regex UserFlag = Rx(@"(?i)((?:\s|^)(?:-u|--(?:proxy-)?user)(?:=|\s+))(\\{0,3}[""']|)((?:[^\s:""'\\]|\\(?![""']))+):");
         static readonly Regex UserValue = Rx(@"\G(?:""[^""]*""|'[^']*'|[^\s""']+)");
         static readonly Regex CurlUser = Rx(@"(\bcurl(?:\.exe)?(?=\s)[^\r\n|;&]{0,400}?\s-u[^\s:""'\-=][^\s:""']{0,127}:)(\S+)");
         // tool -u user -p pw. Not for mysql and psql, where "-p name" asks for the password and names the database.
@@ -2193,7 +2205,7 @@ namespace CcDash
             @"(?i)(\b(?:docker|podman|nerdctl)\s+login\b[^\r\n|;&]{0,200}?\s(?:-p|--password)\s+|\b(?:psexec(?:64)?|plink|pscp|psftp|smbclient|winexe)(?:\.exe)?\b[^\r\n|;&]{0,200}?\s-(?:p|pw)\s+|\bredis-cli(?:\.exe)?\b[^\r\n|;&]{0,200}?\s(?:-a|--pass)\s+)(?!-)" + QuotedOrWord);
         // echo "x" | docker login --password-stdin. A variable stays.
         static readonly Regex StdinPass = Rx(
-            @"(?i)(""[^""\r\n]{1,1000}""|'[^'\r\n]{1,1000}'|(?<=\b(?:echo|printf)[ \t]+(?:-n[ \t]+)?)[^\s""'|]{1,1000})(?=[ \t]*\|[^\r\n|]{0,300}[ \t]--password-stdin\b)");
+            @"(?i)(""[^""\r\n]{1,1000}""|'[^'\r\n]{1,1000}'|(?<=\b(?:echo|printf)[ \t]{1,8}(?:-n[ \t]{1,8})?)[^\s""'|]{1,1000})(?=[ \t]*\|[^\r\n|]{0,300}[ \t]--password-stdin\b)");
         static readonly Regex OneVariable = Rx(@"\A[""']?\$[A-Za-z0-9_:{}]+[""']?\z");
         static readonly Regex SshPass = Rx(@"(?i)(\bsshpass\s+-p\s*)" + QuotedOrWord);
         // mysql, mysqldump, mysqladmin, mysqlimport, mariadb -pSECRET (no space: with a space, -p only prompts). -P is the port.
@@ -2346,7 +2358,7 @@ namespace CcDash
                     return AsksForPass.Match(text, from, m.Index - from).Success ? m.Value : m.Groups[1].Value + Mark;
                 });
                 s = CommandPass.Replace(s, "$1[redacted]");
-                s = StdinPass.Replace(s, m => OneVariable.IsMatch(m.Value) ? m.Value : Mark);
+                if (s.Contains("--password-stdin", StringComparison.OrdinalIgnoreCase)) s = StdinPass.Replace(s, m => OneVariable.IsMatch(m.Value) ? m.Value : Mark);
                 s = SshPass.Replace(s, "$1[redacted]");
                 s = MysqlPass.Replace(s, "$1[redacted]");
                 s = ArchivePass.Replace(s, "$1[redacted]");
@@ -3113,11 +3125,14 @@ namespace CcDash
         /// </summary>
         const int MaskLinesMax = 600, MaskCharsMax = 100_000, MaskLinesMore = 20;
         // Lines that stand for the text after a part. The quotes close a value that is open there: 'x, \"x and "x.
-        const string MaskNext = "zqNextLine", MaskAfter = "zqLineAfter", MaskTail = "\n" + MaskNext + "\n" + MaskAfter + "'\\\"\"";
+        const string MaskNext = "zqNextLine", MaskAfter = "zqLineAfter", MaskTail = "\n" + MaskNext + "\n" + MaskAfter + "'\\\"\"`\"\"\"'''";
         const string KeyBlockStart = "-----BEGIN " + "PRIVATE KEY-----";
         static readonly Regex KeyBlockEnd = Rx(@"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----");
         // A line whose secret can be on the next one, and a line that can belong to a name before it.
         static readonly Regex MaskGoesOn = Rx(@"(?i)(?:\s--?[\w\-]+|securestring|-string|bearer|basic|token|key|authorization|cookie|password|secret|passphrase|pwd|[:=\\`^])\\?[""']?\s*\z");
+        // A statement that goes on in the next line, and the start of a part with the rest of it.
+        static readonly Regex MaskMore = Rx(@"(?:\+|\\|`|\|\||\?\?|&&|\?|:|,|=|\bor|\band)\s*\z");
+        const string MaskRest = "password=\"x\"+";
         static readonly Regex MaskBelongs = Rx(@"\A\s*(?:[:=]|\z)");
 
         /// <summary>
@@ -3143,7 +3158,16 @@ namespace CcDash
                 else
                 {
                     shown = RedactChange(text + MaskTail);
-                    if (shown.EndsWith(MaskTail, StringComparison.Ordinal)) shown = shown.Substring(0, shown.Length - MaskTail.Length);
+                    if (shown.EndsWith(MaskTail, StringComparison.Ordinal))
+                    {
+                        shown = shown.Substring(0, shown.Length - MaskTail.Length);
+                        if (MaskMore.IsMatch(lines[end - 1]))
+                        {
+                            var more = RedactChange(text + "\n\"x\"\n" + MaskAfter);
+                            if (more == UncheckedText) return false;
+                            if (more.EndsWith("\n" + mask + "\n" + MaskAfter, StringComparison.Ordinal)) goesOn = MaskRest;
+                        }
+                    }
                     else
                     {
                         if (shown == UncheckedText || !FindOpenValue(text, lines, ref next, out goesOn, out var close)) return false;
@@ -3152,7 +3176,12 @@ namespace CcDash
                     }
                 }
                 if (shown == UncheckedText) return false;
-                if (before.Length > 0)
+                if (before == MaskRest)
+                {
+                    if (!shown.StartsWith("password=" + mask + "+", StringComparison.Ordinal)) return false;
+                    shown = shown.Substring("password=".Length + mask.Length + 1);
+                }
+                else if (before.Length > 0)
                 {
                     // Only the rest of the first line is new: the mask for the value is already there.
                     int at = shown.IndexOf(mask, StringComparison.Ordinal);
@@ -3191,8 +3220,19 @@ namespace CcDash
             // Inside the brackets of a value (a list, an object) only the quoted texts are masked. The next part starts in them too.
             r = RedactChange(text + "\n" + MaskNext + " \"x\"\n" + MaskAfter);
             if (r == UncheckedText) return false;
-            if (r.EndsWith(MaskNext + " " + Mark + "\n" + MaskAfter, StringComparison.Ordinal)) { before = "password=[\"x\"\n"; return true; }
-            foreach (var quote in new[] { "'", "\"", "\\\"" })
+            if (r.EndsWith(MaskNext + " " + Mark + "\n" + MaskAfter, StringComparison.Ordinal)) 
+            {
+                // As many brackets as are open.
+                for (int depth = 1; depth <= 12; depth++)
+                {
+                    before = "password=" + new string('[', depth) + "\"x\"\n";
+                    r = RedactChange(text + "\n" + new string(']', depth) + "\n" + MaskNext + " \"x\"\n" + MaskAfter);
+                    if (r == UncheckedText) return false;
+                    if (r.EndsWith(MaskNext + " \"x\"\n" + MaskAfter, StringComparison.Ordinal)) break;
+                }
+                return true;
+            }
+            foreach (var quote in new[] { "'", "\"", "\\\"", "`", "\"\"\"", "'''" })
             {
                 r = RedactChange(text + "\n" + MaskNext + quote);
                 if (r == UncheckedText) return false;
@@ -3209,6 +3249,7 @@ namespace CcDash
         static int ClosingLine(List<string> lines, int from, string quote)
         {
             if (quote == "'") return lines.FindIndex(from, l => l.Contains('\''));
+            if (quote.Length == 3 || quote == "`") return lines.FindIndex(from, l => l.Contains(quote));
             if (quote.Length == 2)
             {
                 // Such a value has no other quote in it.
