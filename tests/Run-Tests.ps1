@@ -4037,8 +4037,10 @@ Test-Case 'redact: more token shapes, key bodies with no opening marker and cut 
 Test-Case 'redact: words after a secret word in a sentence or in code stay' {
     $pw = 'pass' + 'word'; $tok = 'tok' + 'en'; $sec = 'sec' + 'ret'; $m = '[redacted]'
     Assert-Masked @(
-        , @("function f(${pw}: string, $tok = `"abc`") {", "function f(${pw}: string, $tok = $m) {")
-    ) @("the change-$pw form is broken", "function f(${pw}: string) {", "$tok = getToken()", "$tok = self.get_$tok()", "git commit -m `"add refresh-$tok handling`"",
+        @("function f(${pw}: string, $tok = `"abc`") {", "function f(${pw}: string, $tok = $m) {"),
+        @("It works without the ${tok}: see the notes below", "It works without the ${tok}: $m the notes below"),
+        @("$tok = function (r) {`n  return 'a';`n}", "$tok = $m (r) {`n  return 'a';`n}")
+    ) @("var sig = a + 'b' + c", "fetch(url, { credentials: 'omit', cache: 'no-store' })", "open http://localhost/#t=<$tok>``. Then go on", "var x_$tok = (function () {`n  var a = f('');`n})","the change-$pw form is broken", "function f(${pw}: string) {", "$tok = getToken()", "$tok = self.get_$tok()", "git commit -m `"add refresh-$tok handling`"",
         "this is non-$sec data only", "${pw}: str", "${tok}: Optional[str] = None", "$pw = null", "interface A { ${pw}: string; name: string }")
 }
 Test-Case 'redact: long lines of the new shapes stay fast' {

@@ -1388,6 +1388,8 @@ namespace CcDash
             @"\G(?:Optional\[)?(?:string|str|String|int|integer|number|float|double|bool|boolean|Boolean|bytes|any|Any|object|unknown|char|None|null|undefined|void|SecretStr|SecureString)\]?(?:\[\])?\??(?=[\s=,;)|\]}>]|$)");
         static readonly Regex PlainValue = Rx(@"\G(?i:true|false|null|none|nil|undefined)(?=[\s,;)\]}]|$)");
         static readonly Regex WeakValue = Rx(@"\G(?i:true|false|null|none|nil|undefined|yes|no|on|off|required|optional|include|omit|same-origin|[0-9]{1,4})(?=[\s,;)\]}]|$)");
+        static readonly Regex WeakQuoted = Rx(@"\G([""'])(?i:true|false|null|none|yes|no|on|off|required|optional|include|omit|same-origin|[0-9]{1,4})\1");
+        static readonly Regex PairWord = Rx(@"(?<![A-Za-z0-9_])(?:export|const|let|var|val|private|public|protected|internal|static|readonly|final|def|set|local|declare|my|our)$");
         static readonly Regex ValueLead = Rx(@"\G(?:await|new|yield|return)[ \t]+");
         // YAML: "name: |" and "name: >-" put the text in the lines below.
         static readonly Regex BlockMark = Rx(@"\G[|>][+\-]?[0-9]?[+\-]?[ \t]*(?:#[^\r\n]{0,200})?(?=\r?\n)");
@@ -1413,7 +1415,7 @@ namespace CcDash
             // Per kind of quote: the place from which no closing one was found, so a text with many open quotes is read once.
             readonly int[] _noClose = { int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue, int.MaxValue };
             bool _tail, _needOp, _afterAssign;
-            int _tailPos, _tailStart, _depth, _tailLines;
+            int _tailPos, _tailStart, _depth, _tailLines, _operandEnd;
 
             public ValueScan(string text, bool path = false) { s = text; n = text.Length; _path = path; o = new Masked(text); }
             public string Text => s;
@@ -1563,10 +1565,25 @@ namespace CcDash
                 return -1;
             }
 
+            /// <summary>
+            /// True when the key stands where a pair starts: first on its line, or after a bracket, a comma, a quote or a
+            /// declaration word. In the middle of a sentence ("works without the token: see below") it is not a pair.
+            /// </summary>
+            bool StartsPair(int key)
+            {
+                int j = key - 1;
+                while (j >= 0 && (s[j] == '"' || s[j] == '\'' || s[j] == '`' || s[j] == '*' || s[j] == '\\')) j--;
+                int word = j;
+                while (j >= 0 && (s[j] == ' ' || s[j] == '\t')) j--;
+                if (j < 0 || j == word || !(char.IsLetterOrDigit(s[j]) || s[j] == '.' || s[j] == ')')) return true;
+                var before = PairWord.Match(s, Math.Max(0, j - 12), j + 1 - Math.Max(0, j - 12));
+                return before.Success;
+            }
+
             void StartTail(int at)
             {
                 _tail = true; _needOp = true; _afterAssign = false;
-                _tailPos = _tailStart = at; _depth = 0; _tailLines = 0;
+                _tailPos = _tailStart = _operandEnd = at; _depth = 0; _tailLines = 0;
             }
 
             /// <summary>The value of the key in m. Returns the place where the search for keys goes on.</summary>
@@ -1598,7 +1615,7 @@ namespace CcDash
                     int stop = s.IndexOfAny(UrlHostEnds, i + Mark.Length + 1);
                     if (stop < 0 || s[stop] != '@') { o.Cut(i, i + Mark.Length); return i + Mark.Length; }
                 }
-                bool colon = !url && core == ":";
+                bool colon = !url && core == ":" && StartsPair(m.Index);
                 // A passphrase is several words, so it goes to the end of the line, except in a long flag (--passphrase=x), which takes one word.
                 bool phrase = !m.Value.StartsWith("--", StringComparison.Ordinal) && WordsOf(name).Any(w => w.EndsWith("passphrase", StringComparison.Ordinal));
                 if (colon)
@@ -1614,6 +1631,11 @@ namespace CcDash
             int ValueAt(int i, bool colon, bool phrase, bool weak)
             {
                 int end;
+                if (weak)
+                {
+                    var word = WeakQuoted.Match(s, i);
+                    if (word.Success) return word.Index + word.Length;
+                }
                 if (QuoteAt(i, out int at, out int slashes)) { end = QuotedEnd(i, at, slashes); o.Cut(i, end); StartTail(end); return end; }
                 if (phrase) { end = Eol(i); o.Cut(i, end); return end; }
                 // Masked before: the mark is the whole value.
@@ -1768,12 +1790,15 @@ namespace CcDash
                     if (_depth > 0)
                     {
                         if (quote) { int end = QuotedEnd(i, at, slashes); o.Cut(i, end); _tailPos = end; continue; }
+                        // A function in the brackets is code, not a list of values.
+                        if ((c == '=' && i + 1 < n && s[i + 1] == '>') || (c == 'f' && string.CompareOrdinal(s, i, "function", 0, 8) == 0)) { _tail = false; break; }
                         if (c == '(' || c == '[' || c == '{') _depth++;
-                        else if ((c == ')' || c == ']' || c == '}') && --_depth == 0) _needOp = true;
+                        else if ((c == ')' || c == ']' || c == '}') && --_depth == 0) { _needOp = true; _operandEnd = i + 1; }
                         _tailPos++;
                         continue;
                     }
-                    if (c == '(' || c == '[' || c == '{') { _depth = 1; _tailPos++; continue; }
+                    // A bracket right after a name or a text belongs to it: f("a"), x["a"]. After a space it starts something new.
+                    if ((c == '(' || c == '[' || c == '{') && (!_needOp || i == _operandEnd)) { _depth = 1; _tailPos++; continue; }
                     if (_needOp)
                     {
                         int length = OpAt(i, out _afterAssign);
@@ -1782,7 +1807,7 @@ namespace CcDash
                         continue;
                     }
                     _needOp = true;
-                    if (quote) { int end = QuotedEnd(i, at, slashes); o.Cut(i, end); _tailPos = end; continue; }
+                    if (quote) { int end = QuotedEnd(i, at, slashes); o.Cut(i, end); _tailPos = _operandEnd = end; continue; }
                     if (c == ')' || c == ']' || c == '}' || c == ',' || c == ';') { _tail = false; break; }
                     int e = i;
                     if (_afterAssign)
@@ -1796,7 +1821,7 @@ namespace CcDash
                         else { e = BareEnd(i); if (e > i) o.Cut(i, e); }
                     }
                     else while (e < n && !IsSpace(s[e]) && !IsSep(s[e]) && "()[]{}`".IndexOf(s[e]) < 0) e++;
-                    _tailPos = Math.Max(e, i + 1);
+                    _tailPos = _operandEnd = Math.Max(e, i + 1);
                 }
                 return _tailPos;
             }
@@ -1828,6 +1853,8 @@ namespace CcDash
                 if (!m.Success) break;
                 if (++keys > RedactMaxKeys) return UncheckedText;
                 int next = m.Index + m.Length, kind = SecretKind(m.Groups[1].Value);
+                // "sig" is a secret only as a part of a query string: ?sv=1&sig=x.
+                if (kind == 1 && m.Groups[1].Length == 3 && !(m.Index > 0 && (s[m.Index - 1] == '&' || s[m.Index - 1] == '?'))) kind = 0;
                 if (kind > 0) next = Math.Max(next, scan.Value(m, kind == 1));
                 m = AssignKey.Match(s, next);
             }
@@ -1906,8 +1933,9 @@ namespace CcDash
             });
             s = MaskValueAfter(s, XmlElement, (scan, i) =>
             {
+                // Only with the closing tag right after the text: "<token>" alone is a placeholder in a sentence.
                 int end = s.IndexOfAny(XmlValueEnds, i);
-                if (end < 0) end = s.Length;
+                if (end < 0 || end + 1 >= s.Length || s[end] != '<' || s[end + 1] != '/') return -1;
                 scan.Cut(i, end);
                 return end;
             });
