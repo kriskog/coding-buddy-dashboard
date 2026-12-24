@@ -806,7 +806,8 @@ if ($StartAtLogon) {
     }
     if ($started -and -not $up) { Add-NotDone 'the start of the dashboard' "The dashboard does not answer on $url. Run Start-Dashboard.ps1 by hand to see the error." }
     if ($up) { Write-Host "The dashboard runs: $url" }
-    if ($up -and -not $NoBrowser) { try { & (Join-Path $root 'tools\Open-Dashboard.ps1') } catch { Add-NotDone 'opening the browser' $_.Exception.Message } }
+    # Not after a failed -Https: the dashboard only runs again as it was.
+    if ($up -and -not $NoBrowser -and ($interactive -or -not $httpsRefused)) { try { & (Join-Path $root 'tools\Open-Dashboard.ps1') } catch { Add-NotDone 'opening the browser' $_.Exception.Message } }
 }
 elseif (-not (Test-InstanceRunning $dataDir)) { Write-Host "Start the dashboard by hand with: pwsh -File `"$startScript`"" }
 if ($httpsSwitched -and ($NoBrowser -or -not $StartAtLogon)) {

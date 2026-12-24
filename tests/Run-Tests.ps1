@@ -6584,14 +6584,15 @@ Test-Case 'setup: a dashboard that setup stopped for HTTPS runs again when the a
         & $check $app $r 'task -Stop;task -Start;' $case
         Assert-Equal ([IO.File]::ReadAllText($f)) $before "$case : the config is unchanged"
     }
-    # With the switch and nobody to ask, setup prints the command and stops there. What it stopped runs again first.
+    # With the switch and nobody to ask, setup prints the command. What it stopped runs again, and no browser opens for it.
     foreach ($case in 'repair', 'moved') {
         $app = New-AppCopy @{ port = (Get-FreePort); https = $true; httpsThumbprint = ('AB' * 20) }; $f = Join-Path $app 'config.local.json'
         Set-NotElevated $app; Set-HttpsStandIn $app '' ''; Set-RunningStandIn $app
         $before = [IO.File]::ReadAllText($f)
         $r = Invoke-Setup $app (New-TempDir) (@('-Https') + $(if ($case -eq 'moved') { '-Port', "$(Get-FreePort)" }))
         Assert-Equal $r.code 1 "switch, $case : $($r.text)"
-        & $check $app $r 'task -Stop;task -Restart;' "switch, $case"
+        & $check $app $r 'task -Stop;task -Start;' "switch, $case"
+        Assert-True ($r.text -like '*Not done: HTTPS.*') "switch, $case : $($r.text)"
         Assert-Equal ([IO.File]::ReadAllText($f)) $before "switch, $case : the config is unchanged"
     }
 }
