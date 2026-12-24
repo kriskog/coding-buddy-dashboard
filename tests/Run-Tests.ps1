@@ -6311,6 +6311,7 @@ Test-Case 'setup: the questions ask for the port again until it is a free number
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$dir'
 `$global:a = [Collections.Queue]@('abc', '80', '$($l.LocalEndpoint.Port)', '$port', 'n', 'n', 'n', 'n', 'n')
+function global:claude { }
 function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
 & '$(Join-Path $app 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
 "left `$(`$global:a.Count)" >> '$log'
@@ -6611,6 +6612,7 @@ Test-Case 'setup: the questions offer to protect an open folder, and Enter means
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$dir'
 `$global:a = [Collections.Queue]@('', '$(Get-FreePort)', 'n', 'n', 'n', 'n', 'n')
+function global:claude { }
 function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
 & '$(Join-Path $app 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
 "left `$(`$global:a.Count)" >> '$log'
