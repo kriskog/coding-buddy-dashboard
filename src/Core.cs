@@ -463,6 +463,8 @@ namespace CcDash
         public string ForkOf;
         /// <summary>Continued chat: the older transcript whose last messages this one repeats under its own id.</summary>
         public string ContOf;
+        /// <summary>The session whose program started this one (a script that runs Claude Code), or null. See Analytics.FindOwners.</summary>
+        public string HelperOf;
         /// <summary>The link check ran (it reads other transcripts, so it runs once per session and LinkVersion).</summary>
         public bool LinkChecked;
         /// <summary>When this session's transcript file was created (Unix ms), or 0 before the link check.</summary>
@@ -698,7 +700,7 @@ namespace CcDash
                     {
                         Sid = p.Name, Cwd = J.Str(e, "cwd"), Title = J.Str(e, "title"), Branch = J.Str(e, "branch"),
                         Entry = J.Str(e, "entry"), File = J.Str(e, "file"), First = J.Num(e, "first"), Last = J.Num(e, "last"),
-                        Pcwd = J.Str(e, "pcwd")
+                        Pcwd = J.Str(e, "pcwd"), HelperOf = J.Str(e, "helperOf")
                     };
                     // Links from an older rule are found again.
                     if (J.Num(e, "linkV") == LinkVersion)
@@ -874,7 +876,8 @@ namespace CcDash
                 {
                     cwd = kv.Value.Cwd, title = kv.Value.Title, branch = kv.Value.Branch, entry = kv.Value.Entry,
                     file = kv.Value.File, first = kv.Value.First, last = kv.Value.Last, pcwd = kv.Value.Pcwd,
-                    forkOf = kv.Value.ForkOf, contOf = kv.Value.ContOf, born = kv.Value.Born, linkV = kv.Value.LinkChecked ? LinkVersion : 0
+                    forkOf = kv.Value.ForkOf, contOf = kv.Value.ContOf, born = kv.Value.Born, linkV = kv.Value.LinkChecked ? LinkVersion : 0,
+                    helperOf = kv.Value.HelperOf
                 });
                 WriteAtomic(SessionsPath, JsonSerializer.Serialize(dict));
                 DiskLog?.Add("sessions.json");
@@ -1397,6 +1400,14 @@ namespace CcDash
                 if (p != null) return (p.Sid, "fork");
             }
             return (null, null);
+        }
+
+        /// <summary>Records which session started this one, or null for none. Saved with the next scan. False when the store does not know the session yet.</summary>
+        public bool SetHelperOf(string sid, string owner)
+        {
+            if (!Sessions.TryGetValue(sid, out var m)) return false;
+            if (m.HelperOf != owner) { m.HelperOf = owner; _sessionsDirty = true; Changes++; }
+            return true;
         }
 
         /// <summary>The first session of the chain this one belongs to (itself when it has no parent).</summary>

@@ -16,7 +16,12 @@ namespace CcDash
     {
         public int Pid;
         public string Sid, Name, Cwd, Status, Kind, Entry;
+        /// <summary>The live session whose program started this one, or null. See Analytics.FindOwners.</summary>
+        public string Owner;
         public long StartedAt, UpdatedAt, StatusUpdatedAt;
+        internal long ProcStart;
+        /// <summary>The user gave the session its name.</summary>
+        internal bool NamedByUser;
     }
 
     public sealed class Analytics
@@ -47,27 +52,83 @@ namespace CcDash
                     {
                         Pid = (int)J.Num(r, "pid"), Sid = J.Str(r, "sessionId"), Name = Redact(J.Str(r, "name")), Cwd = J.Str(r, "cwd"),
                         Status = J.Str(r, "status") ?? "unknown", Kind = J.Str(r, "kind"), Entry = J.Str(r, "entrypoint"),
-                        StartedAt = J.Num(r, "startedAt"), UpdatedAt = J.Num(r, "updatedAt"), StatusUpdatedAt = J.Num(r, "statusUpdatedAt")
+                        StartedAt = J.Num(r, "startedAt"), UpdatedAt = J.Num(r, "updatedAt"), StatusUpdatedAt = J.Num(r, "statusUpdatedAt"),
+                        NamedByUser = J.Str(r, "nameSource") == "user"
                     };
-                    if (ls.Pid <= 0 || string.IsNullOrEmpty(ls.Sid) || !Alive(ls.Pid, ls.StartedAt)) continue;
+                    if (ls.Pid <= 0 || string.IsNullOrEmpty(ls.Sid) || !Alive(ls.Pid, ls.StartedAt, out ls.ProcStart)) continue;
                     if (S.IsPlanReadingCwd(ls.Cwd)) continue; // the plan reading task's /usage command (or an older version's session)
                     if (S.IsPluginDataCwd(ls.Cwd)) continue; // a plugin's own background run
                     list.Add(ls);
                 }
                 catch (Exception) { /* file being rewritten or not a session file */ }
             }
+            FindOwners(list);
             return list;
         }
 
-        /// <summary>True if the PID runs and was started before the session (so a reused PID does not count).</summary>
-        static bool Alive(int pid, long sessionStartedAt)
+        // ---------- helpers: sessions that another session started ----------
+
+        /// <summary>The programs above a live session, nearest first. Read once per process: they can end before it does.</summary>
+        sealed class Lineage { public long Start; public List<ProcInfo> Above; public string Owner; }
+        readonly Dictionary<int, Lineage> _lineage = new Dictionary<int, Lineage>();
+        /// <summary>Owners of sessions that the store does not know yet (no transcript read so far).</summary>
+        readonly Dictionary<string, (string owner, long at)> _ownerOf = new Dictionary<string, (string, long)>();
+
+        /// <summary>
+        /// Sets Owner: the live session whose program started this one, for example through a script that runs Claude Code.
+        /// A fork, a background session and a session that the user named have none, whatever started them.
+        /// The store keeps the answer, for when the session has ended.
+        /// </summary>
+        void FindOwners(List<LiveSession> live)
         {
+            foreach (var pid in _lineage.Keys.Except(live.Select(l => l.Pid)).ToList()) _lineage.Remove(pid);
+            // Sessions of one process: the one that was used last.
+            var byPid = live.GroupBy(l => l.Pid).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.UpdatedAt).First());
+            Dictionary<int, ProcInfo> table = null;
+            var own = new HashSet<string>(); // not helpers, whatever a scan found before
+            foreach (var l in live)
+            {
+                if (!_lineage.TryGetValue(l.Pid, out var line) || line.Start != l.ProcStart)
+                {
+                    table ??= ProcessTree.Read();
+                    _lineage[l.Pid] = line = new Lineage { Start = l.ProcStart, Above = ProcessTree.Above(l.Pid, l.ProcStart, table) };
+                }
+                if (l.NamedByUser || !(string.IsNullOrEmpty(l.Kind) || l.Kind == "interactive") || S.ParentOf(l.Sid).Item2 == "fork") { own.Add(l.Sid); continue; }
+                foreach (var p in line.Above)
+                {
+                    if (byPid.TryGetValue(p.Pid, out var o) && o.ProcStart == p.Start) { if (o.Sid != l.Sid) line.Owner = l.Owner = o.Sid; break; }
+                    // The user resumed it there. Not when it had an owner in this same process: that one has ended.
+                    if (ProcessTree.StartsOwnSessions(p.Name)) { if (line.Owner == null) own.Add(l.Sid); break; }
+                }
+            }
+            foreach (var l in live) if (own.Contains(l.Sid)) l.Owner = null; // also when it runs twice and only one of them is a helper
+            foreach (var g in live.GroupBy(l => l.Sid))
+            {
+                // No owner found is no reason to forget one: it can end first, or the program between the two.
+                var owner = own.Contains(g.Key) ? null : g.Select(l => l.Owner).FirstOrDefault(x => x != null);
+                if (owner == null && !own.Contains(g.Key)) continue;
+                // An owner with no transcript is gone when it ends. The one that started it stays.
+                var seen = new HashSet<string> { g.Key };
+                while (owner != null && !S.Sessions.ContainsKey(owner) && seen.Add(owner) && live.FirstOrDefault(l => l.Sid == owner)?.Owner is string up && !seen.Contains(up)) owner = up;
+                if (S.SetHelperOf(g.Key, owner)) _ownerOf.Remove(g.Key);
+                else if (owner != null) _ownerOf[g.Key] = (owner, Now());
+                else _ownerOf.Remove(g.Key);
+            }
+            long old = Now() - Math.Max(10, 2 * C.BackgroundScanMinutes) * 60_000L;
+            foreach (var x in _ownerOf.ToList())
+                if (S.SetHelperOf(x.Key, x.Value.owner) || x.Value.at < old) _ownerOf.Remove(x.Key);
+        }
+
+        /// <summary>True if the PID runs and was started before the session (so a reused PID does not count).</summary>
+        static bool Alive(int pid, long sessionStartedAt, out long procStart)
+        {
+            procStart = 0;
             try
             {
                 using var p = Process.GetProcessById(pid);
                 if (p.HasExited) return false;
                 if (sessionStartedAt <= 0) return true;
-                long procStart = new DateTimeOffset(p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
+                procStart = new DateTimeOffset(p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
                 return procStart <= sessionStartedAt + 10_000;
             }
             catch (Exception) { return false; }
@@ -727,7 +788,7 @@ namespace CcDash
             x.AddRange(pins);
             x.Add(live.Count);
             foreach (var l in live)
-                x.AddRange(new object[] { l.Pid, l.Sid, l.Name, l.Cwd, l.Status, l.Kind, l.Entry, l.StartedAt, l.UpdatedAt, l.StatusUpdatedAt });
+                x.AddRange(new object[] { l.Pid, l.Sid, l.Name, l.Cwd, l.Status, l.Kind, l.Entry, l.StartedAt, l.UpdatedAt, l.StatusUpdatedAt, l.Owner });
             var excluded = S.ExcludedSids();
             x.Add(excluded.Count); x.AddRange(excluded);
             // These two are kept until the file has another time.
@@ -870,15 +931,49 @@ namespace CcDash
                 }
                 return top;
             }
-            var forksOf = new Dictionary<string, List<string>>();
-            var folded = new HashSet<string>();
+            // A helper (see FindOwners) folds into the card of the session that started it, running or ended. One that waits for
+            // the user, or is pinned, keeps its own card.
+            var host = new Dictionary<string, (string sid, bool helper)>();
+            bool SameList(string x, string y) => excluded.Contains(x) == excluded.Contains(y);
+            foreach (var l in liveBySid.Values)
+                if (l.Owner != null && liveBySid.ContainsKey(l.Owner) && !pinsBySid.ContainsKey(l.Sid) && StatusGroup(l.Status) != "waiting" && SameList(l.Sid, l.Owner))
+                    host[l.Sid] = (l.Owner, true);
             foreach (var m in ended)
             {
                 if (pinsBySid.ContainsKey(m.Sid) || continued.Contains(m.Sid)) continue;
                 var target = ForkTarget(m.Sid);
-                if (target == null) continue;
-                if (!forksOf.TryGetValue(target, out var list)) { list = new List<string>(); forksOf[target] = list; }
-                list.Add(m.Sid); folded.Add(m.Sid);
+                bool helper = target == null && (target = HelperTarget(m.Sid)) != null;
+                if (target != null) host[m.Sid] = (target, helper);
+            }
+            // The nearest session with a card above an ended helper, or above what came from one. The sessions between them can be too old for a card.
+            string HelperTarget(string sid)
+            {
+                bool helper = false;
+                var seen = new HashSet<string>();
+                for (var cur = sid; cur != null && seen.Add(cur);)
+                {
+                    var up = S.Sessions.TryGetValue(cur, out var m) ? m.HelperOf : null;
+                    if (up != null) helper = true; else up = S.ParentOf(cur).Item1;
+                    cur = up;
+                    var card = cur == null ? null : NewestOf(cur);
+                    if (helper && card != null && card != sid && visible.Contains(card)) return SameList(sid, card) ? card : null;
+                }
+                return null;
+            }
+            // The card that a session ends up in: a helper can have forks and helpers of its own.
+            var forksOf = new Dictionary<string, List<string>>();
+            var folded = new HashSet<string>();
+            var helpers = new HashSet<string>();
+            foreach (var sid in liveBySid.Keys.Concat(ended.Select(x => x.Sid)).Where(host.ContainsKey))
+            {
+                var seen = new HashSet<string>();
+                bool helper = false;
+                var card = sid;
+                while (seen.Add(card) && host.TryGetValue(card, out var h)) { helper |= h.helper; card = h.sid; }
+                if (host.ContainsKey(card)) continue; // a circle
+                if (!forksOf.TryGetValue(card, out var list)) { list = new List<string>(); forksOf[card] = list; }
+                list.Add(sid); folded.Add(sid);
+                if (helper) helpers.Add(sid);
             }
             (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) CardTotals(string sid, out int parts, out int forks)
             {
@@ -889,17 +984,33 @@ namespace CcDash
                 {
                     var fa = Combined(f, out _);
                     a.raw += fa.raw; a.value += fa.value; a.steps += fa.steps;
-                    forks++;
+                    if (liveBySid.ContainsKey(f)) a.outLast5 += fa.outLast5;
+                    if (!helpers.Contains(f)) forks++;
                 }
                 return a;
             }
-            foreach (var l in liveBySid.Values.OrderByDescending(x => x.UpdatedAt))
+            // The helpers in a card. keys: what the page needs to see whether one of them is incognito.
+            object HelpersOf(string card)
+            {
+                var all = forksOf.TryGetValue(card, out var list) ? list.Where(helpers.Contains).ToList() : new List<string>();
+                if (all.Count == 0) return null;
+                var running = all.Where(liveBySid.ContainsKey).Select(x => liveBySid[x]).OrderBy(x => x.StartedAt).ToList();
+                string CwdOf(string sid) => liveBySid.TryGetValue(sid, out var l) && l.Cwd != null ? l.Cwd : S.Sessions.TryGetValue(sid, out var m) ? m.Cwd : null;
+                return new
+                {
+                    live = running.Count, working = running.Count(x => StatusGroup(x.Status) == "working"), ended = all.Count - running.Count,
+                    list = running.Take(20).Select(x => new { name = string.IsNullOrEmpty(x.Name) ? "(untitled)" : x.Name, group = StatusGroup(x.Status) }).ToList(),
+                    keys = all.Select(x => (root: S.RootOf(x), projectKey: Store.ProjectKey(S.ProjCwd(x, CwdOf(x))), cwdKey: Store.ProjectKey(CwdOf(x)))).Distinct()
+                        .Select(x => new { x.root, x.projectKey, x.cwdKey }).ToList()
+                };
+            }
+            foreach (var l in liveBySid.Values.Where(x => !folded.Contains(x.Sid)).OrderByDescending(x => x.UpdatedAt))
             {
                 var a = CardTotals(l.Sid, out var lparts, out var lforks);
                 S.Sessions.TryGetValue(l.Sid, out var m);
                 sessions.Add(SessionRow(l.Sid, true, l.Name ?? m?.Name, l.Cwd ?? m?.Cwd, l.Status, StatusGroup(l.Status), l.Kind, l.Entry ?? m?.Entry,
                     m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, S.LastPrompt(l.Sid), l.Pid, Cache(l.Sid), Mix(l.Sid),
-                    lparts, ForkLabel(l.Sid), PinsOf(l.Sid), lforks));
+                    lparts, ForkLabel(l.Sid), PinsOf(l.Sid), lforks, HelpersOf(l.Sid)));
                 shown.Add(l.Sid);
             }
             // A card is as recent as its latest fork, so a fork's use does not drop out of the list with an older main session.
@@ -914,7 +1025,7 @@ namespace CcDash
             {
                 var a = CardTotals(m.Sid, out var eparts, out var eforks);
                 sessions.Add(SessionRow(m.Sid, false, m.Name, m.Cwd, "ended", "ended", null, m.Entry, m.Branch, m.First, m.Last, a,
-                    S.LastPrompt(m.Sid), 0, Cache(m.Sid), Mix(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks));
+                    S.LastPrompt(m.Sid), 0, Cache(m.Sid), Mix(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks, HelpersOf(m.Sid)));
             }
 
             // Token heat: output and cache-read tokens per minute for the last hour.
@@ -953,7 +1064,7 @@ namespace CcDash
             var mem = Memory();
             var five = CurrentFiveHourWindow(now, plan?.Five?.ResetsAt ?? 0);
             var week = CurrentWeek(now);
-            var groups = live.GroupBy(l => StatusGroup(l.Status)).ToDictionary(g => g.Key, g => g.Count());
+            var groups = live.Where(l => !folded.Contains(l.Sid)).GroupBy(l => StatusGroup(l.Status)).ToDictionary(g => g.Key, g => g.Count());
 
             return new
             {
@@ -1007,7 +1118,7 @@ namespace CcDash
 
         object SessionRow(string sid, bool live, string name, string cwd, string status, string group, string kind, string entry, string branch,
             long started, long last, (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) a, long lastPrompt, int pid,
-            CacheInfo cache, long[] mix, int parts, object forkOf, List<string> pins, int forks)
+            CacheInfo cache, long[] mix, int parts, object forkOf, List<string> pins, int forks, object helpers)
         {
             bool git = InGitRepo(cwd);
             return new
@@ -1017,7 +1128,7 @@ namespace CcDash
                 raw = a.raw, valueUsd = Math.Round(a.value, 4), steps = a.steps, outPerMin = Math.Round(a.outLast5 / 5.0), model = a.model, context = a.ctx,
                 mix = new { cacheRead = mix[0], cacheWrite = mix[1], input = mix[2], output = mix[3] },
                 cache = cache.ToJson(),
-                parts, forkOf, pins, forks, excluded = S.IsExcluded(sid),
+                parts, forkOf, pins, forks, helpers, excluded = S.IsExcluded(sid),
                 // Shared by a chat and all its forks and continuations.
                 root = S.RootOf(sid)
             };
@@ -3816,7 +3927,16 @@ namespace CcDash
                 double v = 0; foreach (var s in S.StepList) if (s.Sid == other) v += S.Value(s);
                 children.Add(new { sid = other, name = Name(other), projectKey = Proj(other), cwdKey = Store.ProjectKey(Cwd(other)), kind = cp.Item2, valueUsd = Math.Round(v, 4) });
             }
-            return new { parent = p.Item1 == null ? null : new { sid = p.Item1, name = Name(p.Item1), projectKey = Proj(p.Item1), cwdKey = Store.ProjectKey(Cwd(p.Item1)), kind = p.Item2 }, children };
+            // The helpers that run now, and theirs. An ended one is in the reports as a session of its own.
+            var live = ReadLiveSessions();
+            var above = new HashSet<string> { sid };
+            for (int n = 0; n < above.Count;) { n = above.Count; foreach (var l in live) if (l.Owner != null && above.Contains(l.Owner)) above.Add(l.Sid); }
+            foreach (var l in live.Where(x => x.Sid != sid && above.Contains(x.Sid)))
+                children.Add(new { sid = l.Sid, root = S.RootOf(l.Sid), name = string.IsNullOrEmpty(l.Name) ? null : l.Name, projectKey = Store.ProjectKey(S.ProjCwd(l.Sid, l.Cwd)), cwdKey = Store.ProjectKey(l.Cwd), kind = "helper", valueUsd = Math.Round(Totals(l.Sid)?.Value ?? 0, 4) });
+            var owner = p.Item1 == null && S.Sessions.TryGetValue(sid, out var own) ? own.HelperOf : null;
+            if (owner != null)
+                return new { parent = (object)new { sid = owner, root = S.RootOf(owner), name = live.FirstOrDefault(x => x.Sid == owner)?.Name ?? Name(owner), projectKey = Proj(owner), cwdKey = Store.ProjectKey(Cwd(owner)), kind = "helper" }, children };
+            return new { parent = p.Item1 == null ? (object)null : new { sid = p.Item1, name = Name(p.Item1), projectKey = Proj(p.Item1), cwdKey = Store.ProjectKey(Cwd(p.Item1)), kind = p.Item2 }, children };
         }
 
         // ---------- /api/session ----------

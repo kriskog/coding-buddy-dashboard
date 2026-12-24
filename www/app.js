@@ -291,11 +291,18 @@
     if (!showsReal(e, 'project') || (inReport && (e.hideProject || rowHidden(x)))) x.project = e.project || 'Private';
     if (!showsReal(e, 'folder')) { x.cwd = ''; x.branch = null; x.git = false; }
     x.projectKey = null; x.cwdKey = null; x.forkOf = null; x.links = null;
+    if (x.helpers) x.helpers.list = [];
     x.incognito = { folder: e.folder || '', desc: e.desc || '', realFolder: showsReal(e, 'folder') };
     if (showsReal(e, 'cost') || (inReport && e.reportCost)) return false;
     x.valueUsd = e.cost || HIDDEN;
     if (x.cache) { x.cache.coldNextUsd = HIDDEN; x.cache.warmNextUsd = HIDDEN; x.cache.recacheUsd = HIDDEN; }
     return true;
+  }
+  /** A card with an incognito helper: its amount includes the helper's, and the list has the helper's name. */
+  function maskHelpers(x) {
+    if (!x.helpers || !(x.helpers.keys || []).some(function (k) { return incognito(k.root) || rowHidden(k); })) return;
+    x.helpers.list = [];
+    if (isNum(x.valueUsd)) x.valueUsd = HIDDEN;
   }
   function maskDetail(d, e) {
     d.tools = [];
@@ -321,6 +328,7 @@
         if (e) maskSession(x, e);
         else if (rowHidden(x)) maskByProject(x, maskSession);
         else if (x.forkOf && (incognito(x.root, x.forkOf.sid) || rowHidden(x.forkOf))) x.forkOf = null;
+        maskHelpers(x);
       });
       d.touched = (d.touched || []).filter(function (f) {
         return !rowHidden(f) && !fileHidden(f) && !(f.roots || []).some(function (r) { return incognito(r); });
@@ -341,8 +349,9 @@
       if (e) maskDetail(d, e);
       else if (rowHidden(d)) maskByProject(d, maskDetail);
       else if (d.links) {
-        if (d.links.parent && rowHidden(d.links.parent)) d.links.parent = null;
-        d.links.children = (d.links.children || []).filter(projOk);
+        var linkOk = function (l) { return projOk(l) && !(l.kind === 'helper' && incognito(l.root, l.sid)); };
+        if (d.links.parent && !linkOk(d.links.parent)) d.links.parent = null;
+        d.links.children = (d.links.children || []).filter(linkOk);
       }
     } else if (path === '/api/projects') {
       d.projects = (d.projects || []).filter(projOk);
@@ -938,6 +947,7 @@
       h('div', { class: 's-top' }, r.name, r.status, r.val),
       h('div', { class: 's-meta' }, r.where, r.model),
       r.folder = h('div', { class: 's-folder' }),
+      r.helpers = h('div', { class: 's-folder s-helpers', hidden: true }),
       r.mix,
       h('div', { class: 's-stats' },
         h('span', null, term('ctx', 'ctx'), ' ', r.ctx),
@@ -949,6 +959,20 @@
     r.pin = h('button', { type: 'button', class: 'text-btn s-pin', 'aria-pressed': 'false' }, 'Pin');
     r.el = h('div', { class: 's-card', 'data-sid': sid }, r.main, h('div', { class: 's-actions' }, r.pin, r.diff));
     return r;
+  }
+
+  /** "3 helpers working, 12 ended": the sessions that this one started, which have no card of their own. */
+  function helpersText(hp) {
+    if (!hp || !(num(hp.live) + num(hp.ended))) return '';
+    var n = num(hp.live), w = num(hp.working);
+    if (!n) return fmtInt(hp.ended) + (hp.ended === 1 ? ' ended helper' : ' ended helpers');
+    return fmtInt(n) + (n === 1 ? ' helper' : ' helpers') + (w === n ? ' working' : w ? ', ' + fmtInt(w) + ' working' : ' idle') +
+      (hp.ended ? ', ' + fmtInt(hp.ended) + ' ended' : '');
+  }
+  function helpersTitle(hp) {
+    var names = (hp.list || []).map(function (x) { return x.name + ' (' + groupLabel(x.group).toLowerCase() + ')'; });
+    if (names.length && hp.live > names.length) names.push('and ' + fmtInt(hp.live - names.length) + ' more');
+    return 'Sessions that this one started. Value and steps include them.' + (names.length ? '\n' + names.join('\n') : '');
   }
 
   function updateCard(r, x) {
@@ -974,6 +998,10 @@
       (link ? '. This session is a fork; its value covers only its own steps.' : '') +
       (parts ? '. The chat went on in a new transcript; value and steps include the older ' + (num(x.parts) > 2 ? 'ones' : 'one') + '.' : '') +
       (forks ? '. Value and steps include its ended forks.' : ''));
+    var hp = helpersText(x.helpers);
+    r.helpers.hidden = !hp;
+    setText(r.helpers, hp);
+    setTitle(r.helpers, hp ? helpersTitle(x.helpers) : '');
     r.diff.hidden = !!inc;
     var pinned = isSessionPinned(x);
     r.pin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
@@ -1026,13 +1054,14 @@
     sessionsCache = list;
     var sel = effectiveSid();
     var seen = new Set();
-    var liveEls = [], recentEls = [], excludedEls = [], liveCount = 0;
+    var liveEls = [], recentEls = [], excludedEls = [], liveCount = 0, helperCount = 0;
     list.forEach(function (x) {
       var r = cards.get(x.sid);
       if (!r) { r = createCard(x.sid); cards.set(x.sid, r); }
       updateCard(r, x);
       seen.add(x.sid);
       if (x.live) liveCount++;
+      if (x.helpers) helperCount += num(x.helpers.live);
       (x.live || isSessionPinned(x) ? liveEls : x.excluded ? excludedEls : recentEls).push(r.el);
     });
     cards.forEach(function (r, sid) { if (!seen.has(sid)) cards.delete(sid); });
@@ -1049,7 +1078,7 @@
     setText($('excluded-head'), exLabel + ' in the last 7 days: ' + fmtInt(exCount) + (masked ? '' : ', ' + fmtUsd(excluded.valueUsd)) +
       (exCount > excludedEls.length ? ' (latest ' + excludedEls.length + ' listed)' : ''));
     var endedCount = list.length - liveCount - excludedEls.length;
-    setText($('sessions-meta'), liveCount + ' live' + (endedCount > 0 ? ', ' + endedCount + ' ended' : '') +
+    setText($('sessions-meta'), liveCount + ' live' + (helperCount > 0 ? ', ' + fmtInt(helperCount) + (helperCount === 1 ? ' helper' : ' helpers') : '') + (endedCount > 0 ? ', ' + endedCount + ' ended' : '') +
       (exCount > 0 ? ', ' + fmtInt(exCount) + ' ' + exLabel.toLowerCase() : ''));
     markSelected();
     if (sel !== prevSel) { lastDiffSig = ''; diffPoller.kick(); }
@@ -1818,11 +1847,11 @@
       factsRow(D.facts, 'Session id', h('span', { class: 'mono', text: String(m.sid).slice(0, 8) }), m.sid);
       var lk = m.lk || {};
       if (lk.parent) {
-        factsRow(D.facts, lk.parent.kind === 'fork' ? 'Fork of' : 'Continues', lk.parent.name || String(lk.parent.sid).slice(0, 8),
-          lk.parent.kind === 'fork' ? 'This session started as a fork of that one.' : 'The chat went on in this transcript after that one.');
+        factsRow(D.facts, lk.parent.kind === 'fork' ? 'Fork of' : lk.parent.kind === 'helper' ? 'Started by' : 'Continues', lk.parent.name || String(lk.parent.sid).slice(0, 8),
+          lk.parent.kind === 'fork' ? 'This session started as a fork of that one.' : lk.parent.kind === 'helper' ? 'A program of that session started this one.' : 'The chat went on in this transcript after that one.');
       }
       (lk.children || []).forEach(function (c) {
-        factsRow(D.facts, c.kind === 'fork' ? 'Fork' : 'Continued in', (c.name || String(c.sid).slice(0, 8)) + ', ' + fmtUsd(c.valueUsd));
+        factsRow(D.facts, c.kind === 'fork' ? 'Fork' : c.kind === 'helper' ? 'Helper' : 'Continued in', (c.name || String(c.sid).slice(0, 8)) + ', ' + fmtUsd(c.valueUsd));
       });
     });
 

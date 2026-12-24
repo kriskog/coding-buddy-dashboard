@@ -170,11 +170,12 @@ function Get-DeadPid {
     while ($used -contains $p) { $p++ }
     $p
 }
-function Write-LiveSession($TestEnv, [string]$FileName, [int]$ProcId, [string]$Sid, [string]$Status, [string]$Name = '', [string]$Cwd = 'C:\work\alpha') {
+function Write-LiveSession($TestEnv, [string]$FileName, [int]$ProcId, [string]$Sid, [string]$Status, [string]$Name = '', [string]$Cwd = 'C:\work\alpha', [string]$NameSource = '', [string]$Kind = 'interactive') {
     $dir = Join-Path $TestEnv.ClaudeDir 'sessions'
     [void][IO.Directory]::CreateDirectory($dir)
     $now = Get-NowMs
-    $o = [ordered]@{ pid = $ProcId; sessionId = $Sid; cwd = $Cwd; name = $Name; status = $Status; kind = 'interactive'; entrypoint = 'cli'; startedAt = $now; updatedAt = $now }
+    $o = [ordered]@{ pid = $ProcId; sessionId = $Sid; cwd = $Cwd; name = $Name; status = $Status; kind = $Kind; entrypoint = 'cli'; startedAt = $now; updatedAt = $now }
+    if ($NameSource) { $o.nameSource = $NameSource }
     [IO.File]::WriteAllText((Join-Path $dir $FileName), ($o | ConvertTo-Json -Compress), $Utf8)
 }
 
@@ -5080,6 +5081,201 @@ function Start-Headless([string[]]$PwshArgs) {
 }
 function Stop-Tree([int]$Id) { & taskkill.exe /T /F /PID $Id 2>&1 | Out-Null }
 
+Test-Case 'helpers: the programs above a process, and where the search stops' {
+    $table = [Collections.Generic.Dictionary[int, CcDash.ProcInfo]]::new()
+    $add = { param($Id, $Parent, $Start) $table[$Id] = [CcDash.ProcInfo]@{ Pid = $Id; Parent = $Parent; Name = "p$Id"; Start = $Start } }
+    & $add 10 1 100; & $add 11 10 200; & $add 12 11 300
+    Assert-Equal (([CcDash.ProcessTree]::Above(12, 300, $table)).Pid -join ',') '11,10' 'nearest first'
+    & $add 11 10 350
+    Assert-Equal ([CcDash.ProcessTree]::Above(12, 300, $table)).Count 0 'a parent that started later has the number of the real one'
+    & $add 11 10 200; & $add 10 12 100
+    Assert-Equal ([CcDash.ProcessTree]::Above(12, 300, $table)).Count 2 'a circle ends'
+    Assert-Equal ([CcDash.ProcessTree]::Above(99, 300, $table)).Count 0 'an unknown process'
+    Assert-Equal ([CcDash.ProcessTree]::Read())[$PID].Name (Get-Process -Id $PID).ProcessName 'the real list has this process'
+    Assert-True ([CcDash.ProcessTree]::StartsOwnSessions('Claude') -and [CcDash.ProcessTree]::StartsOwnSessions('Code')) 'the app and an editor'
+    Assert-True (-not [CcDash.ProcessTree]::StartsOwnSessions('node') -and -not [CcDash.ProcessTree]::StartsOwnSessions('pwsh')) 'a script runner'
+}
+Test-Case 'helpers: a session that another one started is counted on its card, running and ended' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    foreach ($x in 'MAIN', 'HELP') { Add-Lines (Get-TranscriptPath $e $x) @((New-UserLine -Sid $x -Uuid "u$x" -Ts ($now - $MS_MIN)), (New-StdStepLine -Sid $x -Ts ($now - $MS_MIN + 1000) -MsgId "m$x")) }
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $live = { param($Pins = @()) ConvertTo-Plain $an.Live([string[]]$Pins) }
+    $sids = { param($R) @($R.sessions | ForEach-Object sid) }
+    $runner = Start-Headless '-NoProfile', '-Command', '"Start-Sleep 60"'
+    try {
+        Write-LiveSession $e 'main.json' $PID 'MAIN' 'idle' 'Main'
+        $value = (@((& $live).sessions) | Where-Object sid -eq 'MAIN').valueUsd
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'play-1a' -NameSource 'derived'
+        # One with no transcript.
+        Write-LiveSession $e 'bare.json' $runner.Id 'BARE' 'idle' 'play-2b' -NameSource 'derived'
+        $r = & $live
+        Assert-SetEqual (& $sids $r) @('MAIN') 'one card'
+        $h = $r.sessions[0].helpers
+        Assert-Equal "$($h.live) $($h.working) $($h.ended)" '2 1 0' 'its helpers'
+        Assert-SetEqual @($h.list | ForEach-Object name) @('play-1a', 'play-2b') 'their names'
+        Assert-Near $r.sessions[0].valueUsd (2 * $value) 'the value includes the helper' 1e-6
+        Assert-Equal $r.sessions[0].forks 0 'a helper is no fork'
+        Assert-Equal "$($r.counts.working) $($r.counts.idle)" '0 1' 'the counts are about cards'
+        $links = (ConvertTo-Plain $an.Session('MAIN')).links
+        Assert-SetEqual @($links.children | ForEach-Object { "$($_.kind) $($_.name)" }) @('helper play-1a', 'helper play-2b') 'the session panel lists them'
+        $parent = (ConvertTo-Plain $an.Session('HELP')).links.parent
+        Assert-Equal "$($parent.kind) $($parent.name)" 'helper Main' 'and the other way'
+
+        # Own card: it waits, it is pinned, the user named it, or it runs in the background service.
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'waiting' 'play-1a' -NameSource 'derived'
+        Assert-SetEqual (& $sids (& $live)) @('MAIN', 'HELP') 'waits for the user'
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'play-1a' -NameSource 'derived'
+        Assert-SetEqual (& $sids (& $live @('HELP'))) @('MAIN', 'HELP') 'pinned'
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'Mine' -NameSource 'user'
+        Assert-SetEqual (& $sids (& $live)) @('MAIN', 'HELP') 'named by the user'
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'play-1a' -Kind 'bg'
+        Assert-SetEqual (& $sids (& $live)) @('MAIN', 'HELP') 'a background session'
+        Assert-Equal $s.Sessions['HELP'].HelperOf $null 'not kept as a helper'
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'play-1a' -NameSource 'derived'
+        Assert-SetEqual (& $sids (& $live)) @('MAIN') 'a helper again'
+        # The session that started it ends first.
+        Write-LiveSession $e 'main.json' (Get-DeadPid) 'MAIN' 'idle' 'Main'
+        Assert-SetEqual (& $sids (& $live)) @('MAIN', 'HELP', 'BARE') 'own cards while they run without it'
+        Write-LiveSession $e 'main.json' $PID 'MAIN' 'idle' 'Main'
+        [void](& $live)
+    }
+    finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
+    $r = & $live
+    Assert-SetEqual (& $sids $r) @('MAIN') 'ended: still on that card'
+    Assert-Equal "$($r.sessions[0].helpers.live) $($r.sessions[0].helpers.ended)" '0 1' 'the one with a transcript'
+    Assert-Near $r.sessions[0].valueUsd (2 * $value) 'the value stays' 1e-6
+    # After a restart of the dashboard.
+    [void]$s.Scan($null); $s.Flush()
+    $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+    Assert-SetEqual (& $sids (& $live)) @('MAIN') 'after a restart'
+    Assert-SetEqual (& $sids (& $live @('HELP'))) @('MAIN', 'HELP') 'pinned after it ended'
+}
+Test-Case 'helpers: running forks of one session keep their own cards, whatever started them' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'MF') @((New-UserLine -Sid MF -Uuid mfu -Ts ($now - $MS_HOUR)), (New-StdStepLine -Sid MF -Ts ($now - 1000) -MsgId mfm))
+    foreach ($f in 'FA', 'FB', 'FC') { Add-Lines (Get-TranscriptPath $e $f) @((New-UserLine -Sid MF -Uuid mfu -Ts ($now - $MS_HOUR)), (New-UserLine -Sid $f -Uuid "u$f" -Ts ($now - 3000)), (New-TitleLine $f "Ideas $f (fork)")) }
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    foreach ($f in 'FA', 'FB', 'FC') { $s.Sessions[$f].ForkOf = 'MF' }
+    $runner = Start-Headless '-NoProfile', '-Command', '"Start-Sleep 60"'
+    try {
+        Write-LiveSession $e 'mf.json' $PID 'MF' 'idle' 'Ideas'
+        # From the same app as the main session, and from a program of the main session.
+        Write-LiveSession $e 'fa.json' $PID 'FA' 'busy' 'Game one'; Write-LiveSession $e 'fb.json' $PID 'FB' 'idle' 'Game two'
+        Write-LiveSession $e 'fc.json' $runner.Id 'FC' 'busy' 'Game three'
+        $r = ConvertTo-Plain ([CcDash.Analytics]::new($s)).Live()
+        Assert-SetEqual @($r.sessions | ForEach-Object sid) @('MF', 'FA', 'FB', 'FC') 'four cards'
+        Assert-Equal @($r.sessions | Where-Object { $_.helpers }).Count 0 'no helpers'
+    }
+    finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
+}
+Test-Case 'helpers: a session in an app that the session opened is not its helper, and a listed one keeps its card' {
+    $e = New-TestEnv
+    # A copy of cmd.exe with the name of the app.
+    $app = Join-Path (New-TempDir) 'claude.exe'
+    [IO.File]::Copy((Join-Path $env:SystemRoot 'System32\cmd.exe'), $app)
+    $runner = Start-Process $Conhost -ArgumentList "--headless `"$app`" /c ping.exe -n 60 127.0.0.1" -WindowStyle Hidden -PassThru
+    try {
+        $opened = $inner = $null
+        for ($i = 0; $i -lt 100 -and -not $inner; $i++) {
+            Start-Sleep -Milliseconds 100
+            $opened = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($runner.Id) AND Name = 'claude.exe'"
+            if ($opened) { $inner = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($opened.ProcessId) AND Name = 'PING.EXE'" }
+        }
+        Assert-True ($null -ne $inner) 'the program in the app runs'
+        Write-LiveSession $e 'main.json' $PID 'MAIN' 'idle' 'Main'
+        Write-LiveSession $e 'inner.json' $inner.ProcessId 'INNER' 'busy' 'inner'
+        $an = [CcDash.Analytics]::new((New-LoadedStore $e))
+        Assert-Equal @((ConvertTo-Plain $an.Live()).sessions).Count 2 'two cards'
+        # The app itself has a session: then that one started the inner one, and it is a helper of the main session.
+        Write-LiveSession $e 'app.json' $opened.ProcessId 'APP' 'busy' 'app'
+        $r = ConvertTo-Plain $an.Live()
+        Assert-Equal @($r.sessions).Count 1 'a helper of a helper goes to the first session'
+        Assert-Equal $r.sessions[0].helpers.live 2 'both'
+        # An excluded session is not in the gauges, so it does not share a card.
+        $list = Join-Path $e.Root 'excluded.txt'; [IO.File]::WriteAllText($list, "APP`n", $Utf8)
+        $s = New-LoadedStore $e; $s.Cfg.ExcludedSessionsPath = $list
+        Assert-Equal @((ConvertTo-Plain ([CcDash.Analytics]::new($s)).Live()).sessions).Count 3 'nor does what it started'
+    }
+    finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
+}
+Test-Case 'helpers: a link is kept until the user opens the session, and old sessions between two do not break it' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $add = { param($Sid, $Ts) Add-Lines (Get-TranscriptPath $e $Sid) @((New-UserLine -Sid $Sid -Uuid "u$Sid" -Ts $Ts), (New-StdStepLine -Sid $Sid -Ts ($Ts + 1000) -MsgId "m$Sid")) }
+    & $add 'MAIN' ($now - $MS_MIN); & $add 'H1' ($now - 9 * $MS_DAY); & $add 'H2' ($now - 8 * $MS_DAY); & $add 'H3' ($now - $MS_HOUR)
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    [void]$s.SetHelperOf('H1', 'MAIN'); [void]$s.SetHelperOf('H2', 'H1'); [void]$s.SetHelperOf('H3', 'H2')
+    $an = [CcDash.Analytics]::new($s)
+    $r = ConvertTo-Plain $an.Live([string[]]@('MAIN'))
+    Assert-Equal @($r.sessions).Count 1 'one card'; Assert-Equal $r.sessions[0].helpers.ended 3 'all three'; Assert-Equal $r.sessions[0].steps 4 'all steps'
+    # A circle in the links: nothing disappears.
+    [void]$s.SetHelperOf('MAIN', 'H3')
+    Assert-Equal @((ConvertTo-Plain $an.Live()).sessions).Count 2 'the two recent ones'
+    [void]$s.SetHelperOf('MAIN', $null)
+    # The dashboard starts again while the helper runs, and what started it is gone.
+    $idFile = Join-Path $e.Root 'id.txt'
+    $between = Start-Headless '-NoProfile', '-Command', "`"(Start-Process ping.exe '-n 60 127.0.0.1' -NoNewWindow -PassThru).Id | Set-Content '$idFile'`""
+    for ($i = 0; $i -lt 200 -and -not ((Test-Path $idFile) -and (Get-Content $idFile)); $i++) { Start-Sleep -Milliseconds 100 }
+    $orphan = [int](Get-Content $idFile)
+    try {
+        for ($i = 0; $i -lt 100 -and (Get-CimInstance Win32_Process -Filter "ParentProcessId = $($between.Id) AND Name = 'pwsh.exe'"); $i++) { Start-Sleep -Milliseconds 100 }
+        Write-LiveSession $e 'h3.json' $orphan 'H3' 'busy' 'play'
+        $an = [CcDash.Analytics]::new($s); [void]$an.ReadLiveSessions()
+        Assert-Equal $s.Sessions['H3'].HelperOf 'H2' 'kept'
+        # In two programs at once, one of them opened by the user: one steady answer.
+        Write-LiveSession $e 'main.json' $PID 'MAIN' 'idle' 'Main'
+        Write-LiveSession $e 'h3b.json' $PID 'H3' 'idle' 'Mine' -NameSource 'user'
+        Assert-Equal @($an.ReadLiveSessions() | Where-Object Owner).Count 0 'no helper'
+        $changes = $s.Changes; [void]$an.ReadLiveSessions(); [void]$an.ReadLiveSessions()
+        Assert-Equal $s.Changes $changes 'no change at each read'
+        Assert-Equal $s.Sessions['H3'].HelperOf $null 'the user has it open'
+    }
+    finally { Stop-Tree $orphan; Stop-Tree $between.Id }
+}
+Test-Case 'helpers: the server records them with no page open, also before the transcript is read' {
+    $e = New-TestEnv
+    $s = New-LoadedStore $e
+    $srv = [CcDash.Server]::new($s, [CcDash.Analytics]::new($s))
+    $runner = Start-Headless '-NoProfile', '-Command', '"Start-Sleep 60"'
+    try {
+        Write-LiveSession $e 'main.json' $PID 'MAIN' 'idle' 'Main'; Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'play'
+        $srv.NoteHelpers()
+    }
+    finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
+    Add-Lines (Get-TranscriptPath $e 'HELP') @((New-StdStepLine -Sid HELP -Ts (Get-NowMs) -MsgId mh)); [void]$s.Scan($null)
+    $srv.NoteHelpers()
+    Assert-Equal $s.Sessions['HELP'].HelperOf 'MAIN' 'recorded after it ended'
+}
+Test-Case 'helpers: what the card says, and nothing of an incognito helper' {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
+    $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
+    $mask = [regex]::Match($js, '(?s)  function privacyEntry\(root, sid\).*?(?=  /\*\* Shows a change at once)').Value
+    $text = [regex]::Match($js, '(?s)  function helpersText\(hp\).*?(?=\r?\n  function updateCard)').Value
+    $script = Join-Path (New-TempDir) 'helpers.js'
+    [IO.File]::WriteAllText($script, @"
+function num(v) { return typeof v === 'number' && isFinite(v) ? v : 0; }
+function isNum(v) { return typeof v === 'number'; }
+function fmtInt(v) { return String(v); }
+function groupLabel(g) { return g; }
+var HIDDEN = '-', privacy = {};
+$mask
+$text
+[[3, 3, 0], [1, 1, 0], [3, 1, 2], [2, 0, 0], [0, 0, 1], [0, 0, 0]].forEach(function (x) { console.log(helpersText({ live: x[0], working: x[1], ended: x[2] })); });
+console.log(helpersText(null) + '|' + helpersTitle({ live: 3, list: [{ name: 'a', group: 'idle' }] }).split('\n').slice(1).join('/'));
+function row() { return { sessions: [{ sid: 'M', root: 'M', valueUsd: 5, projectKey: 'c:\\work\\a', helpers: { live: 1, list: [{ name: 'secret plan' }], keys: [{ root: 'H', projectKey: 'c:\\work\\b' }] } }] }; }
+[{}, { H: { on: true } }, { X: { on: true, hideProject: true, projectKey: 'c:\\work\\b' } }, { M: { on: true, real: { cost: true } } }].forEach(function (p) {
+  privacy = p; var x = applyPrivacy('/api/live', row()).sessions[0]; console.log(x.valueUsd + ' ' + x.helpers.list.length);
+});
+privacy = { H0: { on: true } };
+console.log(applyPrivacy('/api/session', { root: 'M', sid: 'M', projectKey: 'k', links: { children: [{ sid: 'H', root: 'H0', kind: 'helper', projectKey: 'k' }, { sid: 'I', kind: 'helper', projectKey: 'k' }] } }).links.children.length);
+"@, $Utf8)
+    $out = @(node $script 2>&1) -join "`n"
+    Assert-Equal $out (@('3 helpers working', '1 helper working', '3 helpers, 1 working, 2 ended', '2 helpers idle', '1 ended helper', '', '|a (idle)/and 2 more', '5 1', '- 0', '- 0', '5 0', '1') -join "`n") 'texts and masking'
+}
+
 . (Join-Path $RepoRoot 'tools\lib\Plan-Reading.ps1')
 
 # UsageCommand: a stand-in for /usage. 'exit' (no output) by default, so no test runs the real claude.
@@ -5562,7 +5758,8 @@ Test-Case 'live: nothing new gives a short answer, and each input gives the whol
     Assert-Equal @((& $changed 'a process that ended').sessions).Count 1 'one session'
     $runner = Start-Headless '-NoProfile', '-Command', '"Start-Sleep 60"'
     try {
-        Write-LiveSession $e 'other.json' $runner.Id 'S2' 'idle' 'Second'
+        # Named by the user, so it is not a helper of the session of this process.
+        Write-LiveSession $e 'other.json' $runner.Id 'S2' 'idle' 'Second' -NameSource 'user'
         Assert-Equal @((& $changed 'a running process').sessions).Count 2 'two again'
     }
     finally { Stop-Tree $runner.Id; $runner.WaitForExit() }

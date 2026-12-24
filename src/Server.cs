@@ -129,6 +129,8 @@ namespace CcDash
             {
                 var period = TimeSpan.FromMinutes(_cfg.BackgroundScanMinutes);
                 _bgTimer = new Timer(_ => BackgroundScan(), null, period, period);
+                // Often, also with no page open: a helper can end after a few seconds, and then nothing shows what started it.
+                _helperTimer = new Timer(_ => NoteHelpers(), null, 10_000, 10_000);
             }
             // The files that may wait get their write also when the page is closed and no background scan runs.
             if (_store.SaveEveryMs > 0) _saveTimer = new Timer(_ => SaveIfDue(), null, _store.SaveEveryMs, _store.SaveEveryMs);
@@ -158,6 +160,7 @@ namespace CcDash
         {
             _stopping = true;
             try { _bgTimer?.Dispose(); } catch { }
+            try { _helperTimer?.Dispose(); } catch { }
             try { _saveTimer?.Dispose(); } catch { }
             try { _trimTimer?.Dispose(); } catch { }
             try { _listener?.Stop(); } catch { }
@@ -192,7 +195,16 @@ namespace CcDash
             finally { Monitor.Exit(_gate); }
         }
 
-        Timer _bgTimer, _saveTimer, _trimTimer;
+        Timer _bgTimer, _helperTimer, _saveTimer, _trimTimer;
+
+        /// <summary>Records which live session started which. Skips when a request holds the store lock.</summary>
+        public void NoteHelpers()
+        {
+            if (_stopping || !Monitor.TryEnter(_gate)) return;
+            try { _an.ReadLiveSessions(); }
+            catch (Exception) { /* next time */ }
+            finally { Monitor.Exit(_gate); }
+        }
 
         /// <summary>One background ingest pass. Skips when a request holds the store lock (it scans anyway). Returns true when it scanned.</summary>
         public bool BackgroundScan()
