@@ -16,6 +16,16 @@ Everything stays on the machine. The dashboard reads the transcripts Claude Code
 
 In memory only, the server keeps the masked feed texts of the sessions in the feed (dropped 10 minutes after the last feed request) and what the changes panel read: the text of all edits in the sessions that you looked at, not only of the files you opened, and the Git diffs. This text is kept as it is in the transcript and masked when it is sent to the page. It is dropped after about 10 minutes without use.
 
+Masking covers common secret formats in prompts, replies, tool calls, edits, Git diffs and session titles. It looks for known token shapes, private keys, passwords in URLs and command lines, and the values of keys with a secret name (`password`, `token`, `api_key` and similar). After such a key it masks every quoted text in the rest of the statement, and all values below it in YAML, so some harmless text is masked too.
+
+It is best effort. It does not find:
+
+- A secret in plain words, such as "the password is …".
+- An unquoted password in SQL.
+- Some values of a YAML block or a list in a very long change, when their own names are not secret names.
+
+Folder names, branch names and project names are shown as they are.
+
 It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port, and the HTTPS setting with the certificate's thumbprint, in the dashboard's own `config.local.json`.
 
 ## Privacy checks

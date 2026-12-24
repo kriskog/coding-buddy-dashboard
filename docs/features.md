@@ -44,7 +44,7 @@ The panel shows the files that Claude changed in the session with its edit tools
 - Each edit is shown as it was made. A later edit can have changed the same lines again.
 - Failed edits are left out. The line counts are the same as in the session's details.
 - The panel lists the 50 latest files. Only open files show lines: the latest 300 per file, and 2,000 for all open files together, so fold a file to make room for others. When the latest change alone is larger than that, its first lines are shown. **Show all lines** shows one file whole, up to 20,000 lines or 2 million characters, and does not count toward the 2,000; up to five files can be whole at the same time, with 5 million characters for all of them. Text that could not be checked for secrets is hidden, and the file says so. The counts cover everything, except files of a hidden project (see "Incognito sessions" above).
-- Common secret formats are masked, as in the activity feed, also in file names. The text is not kept in the store.
+- Common secret formats are masked, as in the activity feed, also in file names and in the Git diff. See [what masking does not find](privacy-and-security.md). The text is not kept in the store.
 - Claude Code deletes old transcripts. The panel then says that the transcript is gone.
 
 For folders you trust, the panel can show the Git diff of the folder and its untracked files instead. List them in `config.local.json`, with full paths, and restart the dashboard:
