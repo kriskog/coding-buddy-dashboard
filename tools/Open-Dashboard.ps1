@@ -36,8 +36,8 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
 }
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot 'Browser.ps1')
-. (Join-Path $PSScriptRoot 'Instance.ps1')
+. (Join-Path $PSScriptRoot 'lib\Browser.ps1')
+. (Join-Path $PSScriptRoot 'lib\Instance.ps1')
 
 $cfg = @{}
 foreach ($name in 'config.json', 'config.local.json') {

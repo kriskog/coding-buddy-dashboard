@@ -12,7 +12,7 @@
 [CmdletBinding()]
 param()
 
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $failed = $false
 
 if (Get-Module -ListAvailable PSScriptAnalyzer) {

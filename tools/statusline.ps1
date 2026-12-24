@@ -6,7 +6,7 @@
     that JSON holds rate_limits.five_hour and rate_limits.seven_day (used_percentage, resets_at).
     The script writes them to <dataDir>\ratelimits.json, adds each new reading to <dataDir>\ratelimits-history.jsonl,
     and prints one short status line. tools\Update-PlanReading.ps1 writes the same file; the rule that mixes the two is in
-    tools\Plan-Reading.ps1.
+    tools\lib\Plan-Reading.ps1.
     It makes no network calls and reads no credentials.
 
     settings.json:
@@ -19,7 +19,7 @@ param([string]$DataDir)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot 'Plan-Reading.ps1')
+. (Join-Path $PSScriptRoot 'lib\Plan-Reading.ps1')
 
 function Get-DataDir {
     if ($DataDir) { return [IO.Path]::GetFullPath($DataDir, $root) }

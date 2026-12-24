@@ -47,4 +47,4 @@ jobs:
           Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
           npm install -g --ignore-scripts eslint@10.16.0
       - name: Run the linters
-        run: ./tools/Lint.ps1
+        run: ./tools/dev/Lint.ps1

@@ -1,5 +1,5 @@
 // ESLint flat config for www/app.js (vanilla browser script, no build step, no npm dependencies).
-// Run: pwsh -NoProfile -File tools\Lint.ps1
+// Run: pwsh -NoProfile -File tools\dev\Lint.ps1
 const browser = [
   'window', 'document', 'localStorage', 'sessionStorage', 'fetch', 'console', 'setTimeout', 'clearTimeout',
   'setInterval', 'clearInterval', 'location', 'navigator', 'Intl', 'URLSearchParams', 'Blob', 'URL',

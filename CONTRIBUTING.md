@@ -22,7 +22,7 @@ Clone the repository and work in that folder. You do not need to run `Setup.ps1`
 To see the dashboard with made-up data, without touching your own sessions:
 
 ```powershell
-pwsh -File .\tools\Start-Demo.ps1
+pwsh -File .\tools\dev\Start-Demo.ps1
 ```
 
 ### If you also use the dashboard: keep two copies
@@ -50,13 +50,13 @@ pwsh -NoProfile -File .\tests\Run-Tests.ps1
 ```
 
 ```powershell
-pwsh -NoProfile -File .\tools\Lint.ps1
+pwsh -NoProfile -File .\tools\dev\Lint.ps1
 ```
 
 - The tests need no extra tools. They work on throwaway copies in your temp folder, each with a free port of its own, and do not change your own setup. The full run takes a few minutes; `-Filter 'setup:*'` runs one group.
 - Run the tests in a normal PowerShell, not an elevated one. With administrator rights, a mistake in a test or in the code under test can change the computer. The only run that needs an elevated PowerShell is the HTTPS group, `-Filter 'https:*'`: never run the whole suite or another group elevated.
 - One test is the exception, and it does not run unless you ask for it: the HTTPS end-to-end test. It runs only in an elevated PowerShell with the environment variable `CBD_TEST_HTTPS` set to `1`. It makes a certificate for `localhost` in the computer's personal store and trusted roots, binds it to a free port, reserves the three addresses of that port, moves all of it to a second and a third port, and removes it again. It leaves the HTTPS parts of a dashboard that you set up on other ports alone. If the run is stopped half way, these parts stay on the computer. To remove them, first find the ports: `netsh http show sslcert` lists the bindings (the dashboard's have the application ID `{b7c1d7f4-5a0e-4b0f-9d53-6c1a2e8f4a31}`), and `netsh http show urlacl` the reservations. Leave out the port of your own dashboard. For each port that is left, write `{ "port": <port>, "https": true }` to `config.local.json` in a copy of the dashboard, and run `pwsh -File .\Setup.ps1 -Uninstall` in that copy: a config that names no HTTPS removes nothing. It asks for administrator rights, and also removes certificates of this feature that no port uses. Do not use `-RemoveHttpsLeftovers` for this: it also removes the HTTPS parts of your own dashboard when that runs under the same account. GitHub runs this test on its throwaway runner. To run it yourself: `$env:CBD_TEST_HTTPS = '1'; pwsh -NoProfile -File .\tests\Run-Tests.ps1 -Filter 'https:*'`
-- The linters are PSScriptAnalyzer and ESLint. `tools\Lint.ps1` says how to install them.
+- The linters are PSScriptAnalyzer and ESLint. `tools\dev\Lint.ps1` says how to install them.
 - Add a test for what you change. The tests are in `tests\Run-Tests.ps1`, one `Test-Case` per behaviour.
 - Fix what the linters report in the code you changed. Do not reformat code you did not change.
 
@@ -64,7 +64,7 @@ GitHub runs the same tests and linters on every pull request. For a pull request
 
 ## Reviewing a pull request
 
-The tests and the linters run the code of the pull request as you, with your rights. That is not only `src\` and the scripts: it is also `tests\`, `tools\` (`tools\Lint.ps1` is a script), `eslint.config.mjs`, `PSScriptAnalyzerSettings.psd1` and the workflow in `.github\workflows\`.
+The tests and the linters run the code of the pull request as you, with your rights. That is not only `src\` and the scripts: it is also `tests\`, `tools\` (`tools\dev\Lint.ps1` is a script), `eslint.config.mjs`, `PSScriptAnalyzerSettings.psd1` and the workflow in `.github\workflows\`.
 
 - Read the whole diff first, these files included, before you run anything from the branch.
 - Never run it in an elevated PowerShell, also not the HTTPS group. GitHub's throwaway runner does that part.

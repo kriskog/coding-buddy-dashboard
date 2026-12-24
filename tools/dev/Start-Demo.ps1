@@ -25,7 +25,7 @@ param(
     [int]$Seed = 7
 )
 $ErrorActionPreference = 'Stop'
-$repo = Split-Path -Parent $PSScriptRoot
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $repo 'src\Load-Core.ps1')
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'The demo needs git on PATH.' }
@@ -45,7 +45,7 @@ if (Test-Path -LiteralPath $Root) {
     foreach ($d in $claude, $data, $repos) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
 }
 New-Item -ItemType Directory -Force -Path $Root, $claude, $data, $repos | Out-Null
-Set-Content -LiteralPath $marker -Value 'Made by tools\Start-Demo.ps1. Safe to delete.'
+Set-Content -LiteralPath $marker -Value 'Made by tools\dev\Start-Demo.ps1. Safe to delete.'
 
 $rnd = [Random]::new($Seed)
 $utf8 = [Text.UTF8Encoding]::new($false)

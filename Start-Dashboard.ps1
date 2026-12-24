@@ -54,7 +54,7 @@ if ($cfg.excludedSessionsPath) {
 
 # With HTTPS (Setup.ps1 -Https), the port must have the certificate that setup saved, and only this account may listen
 # there. Otherwise no start: the browser could not tell the dashboard from another program on the port.
-. (Join-Path $root 'tools\Https.ps1')
+. (Join-Path $root 'tools\lib\Https.ps1')
 $cfg.https = Get-HttpsSetting $cfg   # true or false; any other value is refused, here and in the C# core
 if ($cfg.https) {
     $httpsPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
@@ -70,7 +70,7 @@ if ($cfg.https) {
 New-Item -ItemType Directory -Force -Path $cfg.dataDir | Out-Null
 
 # One dashboard per data directory: two writers would corrupt the store.
-. (Join-Path $root 'tools\Instance.ps1')
+. (Join-Path $root 'tools\lib\Instance.ps1')
 $mutex = [Threading.Mutex]::new($false, (Get-InstanceMutexName $cfg.dataDir))
 if (-not $mutex.WaitOne(0)) {
     throw "Another dashboard already uses $($cfg.dataDir). Stop it first, or set another dataDir in config.local.json."
@@ -78,7 +78,7 @@ if (-not $mutex.WaitOne(0)) {
 
 # The store and the access token are private: only this user, SYSTEM and Administrators, whatever rules or owner the
 # folder had. A token that another account put there, or could read, is not kept. No start when this fails: the token would be readable.
-. (Join-Path $root 'tools\Folder-Access.ps1')
+. (Join-Path $root 'tools\lib\Folder-Access.ps1')
 $tokenPath = Join-Path $cfg.dataDir 'token'
 if ((Test-Path -LiteralPath $tokenPath) -and (Get-Acl -LiteralPath $tokenPath).GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @(Get-TrustedSid)) {
     Remove-Item -LiteralPath $tokenPath -Force
@@ -119,7 +119,7 @@ catch {
 }
 $listening = [Threading.Mutex]::new($false, (Get-InstanceMutexName $cfg.dataDir $config.Port))   # tells the open and setup scripts that the port is ours
 if (-not $NoBrowser -and $cfg.openBrowser -ne $false) {
-    . (Join-Path $root 'tools\Browser.ps1')
+    . (Join-Path $root 'tools\lib\Browser.ps1')
     try { Open-Url -Url $server.Url -Browser ([string]$cfg.browser) }
     catch { Write-Warning "$($_.Exception.Message) Opening the default browser."; Start-Process $server.Url }
 }

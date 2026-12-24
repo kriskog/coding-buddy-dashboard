@@ -36,7 +36,7 @@ namespace CcDash
             ["/app.js"] = ("app.js", "text/javascript; charset=utf-8"),
             ["/style.css"] = ("style.css", "text/css; charset=utf-8"),
             ["/favicon.svg"] = ("favicon.svg", "image/svg+xml"),
-            // Bookmarks and pinned tiles often look for an ICO or a large PNG (tools/Build-Icons.ps1).
+            // Bookmarks and pinned tiles often look for an ICO or a large PNG (tools/dev/Build-Icons.ps1).
             ["/favicon.ico"] = ("favicon.ico", "image/x-icon"),
             ["/icon-192.png"] = ("icon-192.png", "image/png"),
         };

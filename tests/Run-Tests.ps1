@@ -4062,7 +4062,7 @@ function Start-Headless([string[]]$PwshArgs) {
 }
 function Stop-Tree([int]$Id) { & taskkill.exe /T /F /PID $Id 2>&1 | Out-Null }
 
-. (Join-Path $RepoRoot 'tools\Plan-Reading.ps1')
+. (Join-Path $RepoRoot 'tools\lib\Plan-Reading.ps1')
 
 # UsageCommand: a stand-in for /usage. 'exit' (no output) by default, so no test runs the real claude.
 function Invoke-PlanReading([string]$DataDir, [string]$UsageCommand = 'exit', [int]$Timeout = 20) {
@@ -4382,7 +4382,7 @@ Test-Case 'live: plan reading job shows as unreadable after two unreadable runs 
 
 # ---------------------------------------------------------------- browser choice
 
-. (Join-Path $RepoRoot 'tools\Browser.ps1')
+. (Join-Path $RepoRoot 'tools\lib\Browser.ps1')
 
 Test-Case 'browser: empty or default means the system default browser' {
     Assert-Equal (Resolve-Browser '') $null 'empty'
@@ -5213,7 +5213,7 @@ Test-Case 'setup: another program on the port is refused, and never taken for th
 Test-Case 'setup: a dashboard started by hand with a relative path is seen, and it does not print its token' {
     $dir = New-TempDir; $app = New-AppCopy @{ port = (Get-FreePort) }
     # A data folder that someone made before, with its own rules for others, and one open file in it.
-    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1'); $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data)
+    . (Join-Path $RepoRoot 'tools\lib\Folder-Access.ps1'); $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data)
     $acl = [Security.AccessControl.DirectorySecurity]::new(); $acl.SetAccessRuleProtection($true, $false)
     foreach ($s in [Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-11') { $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($s), $(if ($s -eq 'S-1-5-11') { 'Read' } else { 'FullControl' }), 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }
     [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($data), $acl)
@@ -5275,7 +5275,7 @@ function Invoke-SetupQuestions([string]$App, [string]$ClaudeDir, [hashtable]$Ans
     $work = New-TempDir; $log = Join-Path $work 'log.txt'; $run = Join-Path $work 'run.ps1'; $done = Join-Path $App 'done.txt'
     [IO.File]::WriteAllText((Join-Path $App 'tools\Register-StartupTask.ps1'), "[IO.File]::AppendAllText('$done', `"start `$args;`")", $Utf8)
     [IO.File]::WriteAllText((Join-Path $App 'tools\Register-PlanReadingTask.ps1'), "[IO.File]::AppendAllText('$done', `"plan;`")", $Utf8)
-    [IO.File]::AppendAllText((Join-Path $App 'tools\Instance.ps1'), "`nfunction Test-InstanceRunning { Test-Path -LiteralPath '$done' }`n")
+    [IO.File]::AppendAllText((Join-Path $App 'tools\lib\Instance.ps1'), "`nfunction Test-InstanceRunning { Test-Path -LiteralPath '$done' }`n")
     $list = ($Answers.Keys | ForEach-Object { "'$_' = '$($Answers[$_])'" }) -join '; '
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$ClaudeDir'
@@ -5315,7 +5315,7 @@ Test-Case 'setup: when HTTPS is refused after the questions, the other answers s
     $port = Get-FreePort; $dir = New-TempDir; $app = New-AppCopy @{ port = $port }; $done = Join-Path $app 'done.txt'
     [IO.File]::WriteAllText($done, '')
     $action = "-File `"$(Join-Path $app 'Start-Dashboard.ps1')`""
-    [IO.File]::AppendAllText((Join-Path $app 'tools\Instance.ps1'), "`nfunction Get-ScheduledTask([string]`$TaskName) { if (`$TaskName -eq 'ccdash-test-none') { @{ Actions = @(@{ Arguments = '$action' }) } } }`n")
+    [IO.File]::AppendAllText((Join-Path $app 'tools\lib\Instance.ps1'), "`nfunction Get-ScheduledTask([string]`$TaskName) { if (`$TaskName -eq 'ccdash-test-none') { @{ Actions = @(@{ Arguments = '$action' }) } } }`n")
     $yes['Port for'] = "$port"
     $r = Invoke-SetupQuestions $app $dir $yes
     Assert-Equal $r.code 1 "exit code: $($r.text)"
@@ -5381,7 +5381,7 @@ Test-Case 'start: -Rebuild deletes the store also in a folder with square bracke
 }
 Test-Case 'setup: -ProtectFolder removes the access of other accounts, also from single files, and keeps the rest' {
     $dir = New-TempDir; $app = New-AppCopy; $line = Join-Path $app 'tools\statusline.ps1'
-    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Folder-Access.ps1')
     $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OK No other account can change the scripts*') "private: $($r.text)"
     # One file with rules of its own: the folder looks fine.
     Add-Access $line 'S-1-5-32-545' 'Modify'
@@ -5399,7 +5399,7 @@ Test-Case 'setup: -ProtectFolder removes the access of other accounts, also from
     $r = Invoke-Setup $app $dir @('-ProtectFolder'); Assert-True ($r.code -eq 0 -and $r.text -like '*can change the scripts already*') "again: $($r.text)"
 }
 Test-Case 'setup: files in .plan-reading are checked, and a file that only a group could use stays usable' {
-    $app = New-AppCopy; . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    $app = New-AppCopy; . (Join-Path $RepoRoot 'tools\lib\Folder-Access.ps1')
     $deep = Join-Path $app '.plan-reading\.claude'; [void][IO.Directory]::CreateDirectory($deep)
     $planted = Join-Path $deep 'settings.json'; [IO.File]::WriteAllText($planted, '{}'); Add-Access $planted 'S-1-5-32-545' 'Modify'
     Assert-Equal (@(Get-OpenPath $app) -join ';') $planted 'found'
@@ -5415,7 +5415,7 @@ Test-Case 'setup: files in .plan-reading are checked, and a file that only a gro
     Assert-True ($me -in (Get-Acl -LiteralPath $f).GetAccessRules($true, $true, $sid).IdentityReference.Value) 'a rule for this user'
 }
 Test-Case 'setup: links are followed for the check, and what they lead to is never changed' {
-    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Folder-Access.ps1')
     $app = New-AppCopy; $out = New-TempDir; $of = Join-Path $out 'o.txt'; [IO.File]::WriteAllText($of, 'x')
     $before = (Get-Acl -LiteralPath $out).Sddl; $beforeFile = (Get-Acl -LiteralPath $of).Sddl
     [void](New-Item -ItemType Junction -Path (Join-Path $app 'src\link') -Target $out)
@@ -5433,7 +5433,7 @@ Test-Case 'setup: links are followed for the check, and what they lead to is nev
     Protect-Folder $via; Assert-Equal @(Get-OpenPath $app2).Count 0 'target closed'
 }
 Test-Case 'setup: permissions that cannot be read or changed give a clear message' {
-    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Folder-Access.ps1')
     Assert-Equal (Get-OtherWriter (Join-Path (New-TempDir) 'gone') 2) '?' 'not readable'
     $dir = New-TempDir; $app = New-AppCopy; Add-Access $app 'S-1-5-11' 'Modify'
     # OWNER RIGHTS without the right to change permissions: as in a folder that an administrator made.
@@ -5444,7 +5444,7 @@ Test-Case 'setup: permissions that cannot be read or changed give a clear messag
 }
 Test-Case 'setup: a parent folder that others can rename is named' {
     $dir = New-TempDir; $top = New-TempDir; $app = Join-Path $top 'app'; Move-Item (New-AppCopy) $app
-    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Folder-Access.ps1')
     Assert-True ($null -eq (Get-OpenParent $app)) "private parents: $(Get-OpenParent $app)"
     Add-Access $top 'S-1-5-11' 'Modify'
     Assert-Equal (Get-OpenParent $app) $top 'parent'
@@ -5453,7 +5453,7 @@ Test-Case 'setup: a parent folder that others can rename is named' {
 }
 Test-Case 'setup: the questions offer to protect an open folder, and Enter means yes' {
     $dir = New-TempDir; $app = New-AppCopy; $log = Join-Path $dir 'log.txt'; $run = Join-Path $dir 'run.ps1'
-    . (Join-Path $RepoRoot 'tools\Folder-Access.ps1'); Add-Access $app 'S-1-5-11' 'Modify'
+    . (Join-Path $RepoRoot 'tools\lib\Folder-Access.ps1'); Add-Access $app 'S-1-5-11' 'Modify'
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$dir'
 `$global:a = [Collections.Queue]@('', '$(Get-FreePort)', 'n', 'n', 'n', 'n', 'n')
@@ -5469,7 +5469,7 @@ function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
     Assert-Equal @(Get-OpenPath $app).Count 0 'closed'
 }
 Test-Case 'setup: task names are per user, an older task keeps its name, and a changed task is noticed' {
-    . (Join-Path $RepoRoot 'tools\Instance.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Instance.ps1')
     $script = 'C:\made-up\dash\Start-Dashboard.ps1'; $me = [Environment]::UserName
     # A stand-in for the task list, so the tasks of this computer do not count.
     $script:fakeTask = $null; $script:owner = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -5547,7 +5547,7 @@ Test-Case 'open: the sign-in link is not opened when no dashboard runs' {
     Assert-True ($LASTEXITCODE -ne 0) 'exit code'
     Assert-True ($out -match 'does not run' -and $out -notmatch 'made-up|Opened') $out
     # Still reading transcripts: the lock is held, but the port is not ours yet.
-    . (Join-Path $app 'tools\Instance.ps1')
+    . (Join-Path $app 'tools\lib\Instance.ps1')
     $m = [Threading.Mutex]::new($false, (Get-InstanceMutexName $data))
     try {
         $out = & pwsh -NoProfile -File (Join-Path $app 'tools\Open-Dashboard.ps1') -Browser "$env:SystemRoot\System32\where.exe" 2>&1 | Out-String
@@ -5582,9 +5582,9 @@ function Get-ReservationText([string]$Url, [string]$Sid) {
     "    Reserved URL            : $Url`n        User: EXAMPLE-PC\someone`n            Listen: Yes`n            Delegate: No`n            SDDL: D:(A;;GX;;;$Sid)`n`n"
 }
 # Makes a copy of the dashboard read stand-in lists instead of the bindings, reservations and certificate stores of
-# this computer. Its tools\Https.ps1 gets two functions at the end, which replace the real ones.
+# this computer. Its tools\lib\Https.ps1 gets two functions at the end, which replace the real ones.
 function Set-HttpsStandIn([string]$App, [string]$Bindings, [string]$Reservations, [object[]]$Certs = @()) {
-    $dir = Join-Path $App 'stand-in'; $https = Join-Path $App 'tools\Https.ps1'; $mark = '# --- stand-in ---'
+    $dir = Join-Path $App 'stand-in'; $https = Join-Path $App 'tools\lib\Https.ps1'; $mark = '# --- stand-in ---'
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse }
     [void][IO.Directory]::CreateDirectory($dir)
     [IO.File]::WriteAllText((Join-Path $dir 'sslcert.txt'), "`nSSL Certificate bindings:`n-------------------------`n`n$Bindings", $Utf8)
@@ -5601,7 +5601,7 @@ function Get-HttpsStoreCert { Get-ChildItem -LiteralPath '$dir' -Filter *.cer | 
     }
 }
 Test-Case 'https: the elevated command is exactly the checked values plus fixed text, and bad input is refused' {
-    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; $thumb = 'ab' * 20
     $fixed = ($script:HttpsShared + "`n" + $script:HttpsElevatedBody) -replace "`r`n", "`n"
     $names = "`$subject = 'CN=Coding Buddy Dashboard localhost'`n`$appId = '{b7c1d7f4-5a0e-4b0f-9d53-6c1a2e8f4a31}'`n"
@@ -5669,7 +5669,7 @@ Test-Case 'https: the elevated command is exactly the checked values plus fixed 
     }
 }
 Test-Case 'https: a certificate that any port still uses is not removed' {
-    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $theirs = 'AB' * 20; $ours = 'CD' * 20
     # The saved thumbprint came from a copied config: port 8787 of another account still has that certificate.
     $text = Get-BindingText 8787 $theirs
@@ -5693,7 +5693,7 @@ function Remove-Item([string]$LiteralPath, [switch]$DeleteKey) { "$LiteralPath k
     Assert-Equal @(& ([scriptblock]::Create($code + "`nRemove-DashCert @('$ours', '$theirs') ''")) "The parameter is incorrect.`n" $script:HttpsSubject 1).Count 0 'nothing goes when netsh failed'
 }
 Test-Case 'https: the binding, the reservation and the state are read from stand-in inputs' {
-    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'; $thumb = 'AB' * 20; $app = $script:HttpsAppId
     # As netsh prints them. The labels differ with the language of Windows; the values do not.
     $bindings = @"
@@ -5925,7 +5925,7 @@ Test-Case 'https: the address, the origin check and the config follow the settin
     $open = Get-Content -Raw (Join-Path $RepoRoot 'tools\Open-Dashboard.ps1')
     Assert-True ($open -match '\$\{scheme\}://localhost:\$port/#t=\$token' -and $open -notmatch '"http://localhost') 'Open-Dashboard.ps1 follows the setting'
     Assert-True ($open -match '\$cfg\.https -is \[bool\]' -and $open -notmatch '\$cfg\.https -eq') 'and takes only a JSON true: "true" -eq $true is true in PowerShell'
-    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'tools\Start-Demo.ps1')) -notmatch '(?i)https') 'the demo stays on plain HTTP'
+    Assert-True ((Get-Content -Raw (Join-Path $RepoRoot 'tools\dev\Start-Demo.ps1')) -notmatch '(?i)https') 'the demo stays on plain HTTP'
 }
 Test-Case 'https: the dashboard does not start without the certificate binding, and names the repair command' {
     $dir = New-TempDir; $port = Get-FreePort
@@ -6003,7 +6003,7 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     # The text that runs as administrator comes from a file in this folder: not while another account can change it.
     Add-Access $app 'S-1-5-11' 'Modify'
     $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 1 $r.text
-    Assert-True ($r.text -like '*-Https was not started*tools\Https.ps1*-ProtectFolder first*does not undo a change*read the command*' -and $r.text -notlike '*New-SelfSignedCertificate*') $r.text
+    Assert-True ($r.text -like '*-Https was not started*tools\lib\Https.ps1*-ProtectFolder first*does not undo a change*read the command*' -and $r.text -notlike '*New-SelfSignedCertificate*') $r.text
     $r = Invoke-Setup $app $dir @('-Https', '-ProtectFolder'); Assert-Equal $r.code 0 $r.text
     Assert-True ($r.text -like '*Only you, SYSTEM*New-SelfSignedCertificate*HTTPS was not set up*') "with the folder closed first, setup goes on: $($r.text)"
 }
@@ -6011,7 +6011,7 @@ Test-Case 'https: check and uninstall name every part that is there, from stand-
     if (Test-Elevated) { Skip-Test 'this process has administrator rights: setup would run the command, not print it' }
     $dir = New-TempDir; $port = 8791; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'
-    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $cert = New-TestCert; $cert2 = New-TestCert; $saved = $cert.Thumbprint; $second = $cert2.Thumbprint
     $all = { param([int]$P, [string]$Sid) (Get-DashUrl $P | ForEach-Object { Get-ReservationText $_ $Sid }) -join '' }
     $has = { param($R, [string[]]$Parts) foreach ($x in $Parts) { Assert-True $R.text.Contains($x) "has '$x': $($R.text)" } }
@@ -6073,7 +6073,7 @@ Test-Case 'https: check and uninstall name every part that is there, from stand-
     Assert-SetEqual (Get-Content -Raw $f | ConvertFrom-Json).PSObject.Properties.Name @('port') 'nothing of HTTPS in the config'
 }
 Test-Case 'startup task: with HTTPS not complete, -Restart and -Start start nothing and say what to do' {
-    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $port = 8791; $cert = New-TestCert; $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $app = New-AppCopy @{ port = $port; https = $true; httpsThumbprint = $cert.Thumbprint }; $f = Join-Path $app 'config.local.json'
     $task = "ccdash-test-$([guid]::NewGuid().ToString('N'))"
@@ -6125,7 +6125,7 @@ Test-Case 'https: end to end with administrator rights: setup, the dashboard ove
     # reservation, which a killed run leaves behind. So it runs only when it is asked for (CONTRIBUTING.md).
     if ($env:CBD_TEST_HTTPS -ne '1') { Skip-Test 'changes the computer: set CBD_TEST_HTTPS=1 in an elevated PowerShell to run it' }
     if (-not (Test-Elevated)) { Skip-Test 'needs administrator rights' }
-    . (Join-Path $RepoRoot 'tools\Https.ps1')
+    . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
     $dir = New-TempDir; $port = Get-FreePort; $port2 = Get-FreePort; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
     if ($port2 -eq $port) { $port2 = Get-FreePort }
     $port1 = $port; $port3 = Get-FreePort
@@ -6248,13 +6248,13 @@ Test-Case 'https: end to end with administrator rights: setup, the dashboard ove
 Test-Case 'demo: a folder that is not a demo folder is refused and left alone' {
     $dir = Join-Path (New-TempDir) 'work[1]'; [void][IO.Directory]::CreateDirectory($dir)
     [IO.File]::WriteAllText((Join-Path $dir 'mine.txt'), 'x')
-    $out = (pwsh -NoProfile -File (Join-Path $RepoRoot 'tools\Start-Demo.ps1') -Root $dir -Port (Get-FreePort) -NoBrowser *>&1 | Out-String)
+    $out = (pwsh -NoProfile -File (Join-Path $RepoRoot 'tools\dev\Start-Demo.ps1') -Root $dir -Port (Get-FreePort) -NoBrowser *>&1 | Out-String)
     Assert-True ($out -like '*not a demo folder*') $out
     Assert-Equal ([IO.Directory]::GetFileSystemEntries($dir).Count) 1 'nothing added or removed'
 }
 Test-Case 'demo: no two edits of a session are the same' {
     # Only the parts of the script that make a session: no server, no Git.
-    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\Start-Demo.ps1'), [ref]$null, [ref]$null)
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tools\dev\Start-Demo.ps1'), [ref]$null, [ref]$null)
     $need = '$rnd', '$utf8', '$projects', '$changes', '$tweaks', '$tools', '$prompts', '$replies'
     $parts = $ast.EndBlock.Statements | Where-Object {
         $_ -is [Management.Automation.Language.FunctionDefinitionAst] -or ($_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in $need)
@@ -6277,7 +6277,7 @@ foreach ($p in $projects) { $p.dir = 'C:\work\' + $p.name; [void](Write-Session 
 
 Test-Case 'icons: Build-Icons writes a valid ICO and PNG, and index.html links them' {
     $out = New-TempDir
-    & (Join-Path $RepoRoot 'tools\Build-Icons.ps1') -OutDir $out | Out-Null
+    & (Join-Path $RepoRoot 'tools\dev\Build-Icons.ps1') -OutDir $out | Out-Null
     $ico = [IO.File]::ReadAllBytes((Join-Path $out 'favicon.ico'))
     Assert-Equal ([BitConverter]::ToUInt16($ico, 2)) 1 'ICO type'
     Assert-Equal ([BitConverter]::ToUInt16($ico, 4)) 3 'ICO entry count'

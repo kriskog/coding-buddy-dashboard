@@ -10,7 +10,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$OutDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'www')
+    [string]$OutDir = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'www')
 )
 
 $ErrorActionPreference = 'Stop'

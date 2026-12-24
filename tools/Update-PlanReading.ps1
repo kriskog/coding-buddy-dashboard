@@ -9,7 +9,7 @@
     uses no plan quota. This script never reads credentials. It starts no interactive session.
 
     The 5-hour window and the week go to <dataDir>\ratelimits.json, the same file that the status line writes
-    (tools\statusline.ps1). The rule that mixes the two is in tools\Plan-Reading.ps1. A new reading also goes to
+    (tools\statusline.ps1). The rule that mixes the two is in tools\lib\Plan-Reading.ps1. A new reading also goes to
     ratelimits-history.jsonl. The weeks per model go to ratelimits-models.json.
 
     Every run reads, also when Claude Code was not used since the last one. A run costs no quota and does not start a
@@ -45,7 +45,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-. (Join-Path $PSScriptRoot 'Plan-Reading.ps1')
+. (Join-Path $PSScriptRoot 'lib\Plan-Reading.ps1')
 
 function Get-DataDir {
     if ($DataDir) { return [IO.Path]::GetFullPath($DataDir, $root) }

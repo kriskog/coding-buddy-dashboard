@@ -40,8 +40,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $script = if ($DashboardScript) { [IO.Path]::GetFullPath($DashboardScript) } else { Join-Path $root 'Start-Dashboard.ps1' }
-. (Join-Path $PSScriptRoot 'Instance.ps1')
-. (Join-Path $PSScriptRoot 'Https.ps1')
+. (Join-Path $PSScriptRoot 'lib\Instance.ps1')
+. (Join-Path $PSScriptRoot 'lib\Https.ps1')
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $script }
 
 # Stop-ScheduledTask is not enough: the task runs conhost --headless, and the pwsh it starts survives the stop.

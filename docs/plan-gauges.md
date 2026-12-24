@@ -9,7 +9,7 @@ The plan reading task ([setup step 5](manual-setup.md#setup-by-hand)) runs Claud
 
 The Claude Code CLI also sends the plan's own 5-hour and weekly percentages to a status line command (on a subscription, after the first reply in a session). The desktop app does not run status line commands. `tools/statusline.ps1` writes the percentages to the same `data/ratelimits.json` and prints a short status line. Each new reading also goes to `data/ratelimits-history.jsonl`, one JSON line with the same fields (`capturedAt`, `fiveHour`, `sevenDay`; `usedPct`, `resetsAt` and the window's own `capturedAt`, which stays at the time of a kept older reading; times in Unix ms), so the % at a past time can be looked up later. Past about 4 MB the older half is dropped. The status line script makes no network calls and reads no credentials.
 
-The two sources mix like this, for the 5-hour window and the week separately (the code is in `tools/Plan-Reading.ps1`):
+The two sources mix like this, for the 5-hour window and the week separately (the code is in `tools/lib/Plan-Reading.ps1`):
 
 - A later window replaces an earlier one. Two reset times at most 90 minutes apart are the same window, because `/usage` prints the time as text. The stored reset time stays, as it can be the exact one from the status line.
 - In the same window, the status line only raises the %. An idle session repeats its old reading, so a lower % from it means nothing.

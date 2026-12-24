@@ -364,7 +364,7 @@ namespace CcDash
         /// <summary>/usage prints the reset to the minute in a named zone, the status line exactly: the same window within this.</summary>
         const long SameWindowMs = 90 * 60_000L;
 
-        /// <summary>The reading to use: ratelimits.json, which the status line and /usage both write (tools/Plan-Reading.ps1 has
+        /// <summary>The reading to use: ratelimits.json, which the status line and /usage both write (tools/lib/Plan-Reading.ps1 has
         /// the rule). After a limit reset it has the lower % of /usage. That one is used once a reset between it and the
         /// reading before it is recorded, because the use from before the reset would give a far too high budget.
         /// Until then the reading from before the fall stays, and drop says what fell.</summary>

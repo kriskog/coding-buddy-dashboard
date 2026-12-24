@@ -1,4 +1,4 @@
-# PSScriptAnalyzer settings for tools\Lint.ps1.
+# PSScriptAnalyzer settings for tools\dev\Lint.ps1.
 @{
     Severity     = @('Error', 'Warning')
     ExcludeRules = @(

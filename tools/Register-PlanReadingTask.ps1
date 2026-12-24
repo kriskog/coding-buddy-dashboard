@@ -31,7 +31,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $script = Join-Path $root 'tools\Update-PlanReading.ps1'
-. (Join-Path $PSScriptRoot 'Instance.ps1')
+. (Join-Path $PSScriptRoot 'lib\Instance.ps1')
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $script ' - plan reading' }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

@@ -83,9 +83,9 @@ $root = $PSScriptRoot
 $startScript = Join-Path $root 'Start-Dashboard.ps1'
 $planScript = Join-Path $root 'tools\Update-PlanReading.ps1'
 $statusScript = Join-Path $root 'tools\statusline.ps1'
-. (Join-Path $root 'tools\Instance.ps1')
-. (Join-Path $root 'tools\Folder-Access.ps1')
-. (Join-Path $root 'tools\Https.ps1')
+. (Join-Path $root 'tools\lib\Instance.ps1')
+. (Join-Path $root 'tools\lib\Folder-Access.ps1')
+. (Join-Path $root 'tools\lib\Https.ps1')
 $planTaskName = if ($TaskName) { "$TaskName - plan reading" } else { Get-DashboardTaskName $planScript ' - plan reading' }
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $startScript }
 $ruleName = 'Coding Buddy Dashboard - block inbound'
@@ -235,7 +235,7 @@ function Test-PortInUse { [bool](Get-NetTCPConnection -LocalPort $activePort -St
 
 # Files from a downloaded zip carry a mark that makes PowerShell refuse to run them.
 function Get-BlockedFile {
-    Get-ChildItem -LiteralPath $root, (Join-Path $root 'src'), (Join-Path $root 'tools') -File -Filter *.ps1 |
+    Get-ChildItem -LiteralPath $root, (Join-Path $root 'src'), (Join-Path $root 'tools'), (Join-Path $root 'tools\lib'), (Join-Path $root 'tools\dev') -File -Filter *.ps1 -ErrorAction SilentlyContinue |
         Where-Object { Get-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue }
 }
 
@@ -263,7 +263,7 @@ function Get-FirewallState {
 }
 
 function Test-Admin { [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-# Runs a command text of tools\Https.ps1 as administrator: here when this process has the rights, else in one elevated
+# Runs a command text of tools\lib\Https.ps1 as administrator: here when this process has the rights, else in one elevated
 # PowerShell that Windows asks the user for. The text goes inline, so the elevated part runs no file of this folder.
 # When it cannot ask, it does nothing. The caller checks the result itself.
 function Invoke-Elevated([string]$Text) {
@@ -277,7 +277,7 @@ function Write-ElevatedCommand([string]$Text) {
     Write-Host 'Read this, then run it in a PowerShell window that you opened as administrator (all lines):'
     Write-Host ''; Write-Host $Text; Write-Host ''
 }
-# The text of the elevated command comes from tools\Https.ps1 in this folder. When another account can change the files
+# The text of the elevated command comes from tools\lib\Https.ps1 in this folder. When another account can change the files
 # here, or put another folder in this place, it could change what runs as administrator. Text, or nothing.
 function Get-FolderRisk {
     if (Test-OthersCanWrite) { return "$othersText Run Setup.ps1 -ProtectFolder first." }
@@ -581,7 +581,7 @@ $parentText = Get-ParentText
 if ($parentText) { Write-Warning $parentText }
 if ($httpsTodo -eq 'make') {
     $risk = Get-FolderRisk
-    if ($risk) { Stop-Https "-Https was not started. The command that runs as administrator is made from tools\Https.ps1 in this folder. $risk $riskNote" }
+    if ($risk) { Stop-Https "-Https was not started. The command that runs as administrator is made from tools\lib\Https.ps1 in this folder. $risk $riskNote" }
 }
 
 function Set-FirewallRule {

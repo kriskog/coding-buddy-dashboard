@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-# Optional HTTPS for the dashboard (Setup.ps1 -Https). Dot-source it: . .\tools\Https.ps1
+# Optional HTTPS for the dashboard (Setup.ps1 -Https). Dot-source it: . .\tools\lib\Https.ps1
 # A localhost port has no owner: while the dashboard does not run, another account can listen on it. With HTTPS the
 # browser can tell the two apart, because only SYSTEM and Administrators can use the private key of the certificate.
 # Three things on the computer belong to this feature, and need administrator rights to make or remove:

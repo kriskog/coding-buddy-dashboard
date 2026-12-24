@@ -21,7 +21,7 @@ It does not read your Claude login. Only `Setup.ps1` changes your Claude Code se
 ## Privacy checks
 
 ```powershell
-pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
+pwsh -File .\tools\dev\Test-NoEgress.ps1 -Watch 30
 ```
 
 - HTTP (or HTTPS, see [HTTPS](#https)) is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys (with HTTPS on, the dashboard also holds the addresses `127.0.0.1` and `[::1]`, and a request with one of those as `Host` gets 403 from the dashboard), and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
@@ -32,7 +32,7 @@ pwsh -File .\tools\Test-NoEgress.ps1 -Watch 30
 - `data/` gets a private ACL (your user, SYSTEM and Administrators) at start-up, because the store holds the access token, project paths and file names. This replaces all permissions of the folder and of the files in it, also when you point `dataDir` to a folder of your own: use one that holds nothing else. If that fails, the dashboard does not start. A token that another account owned or could read is replaced, so you sign in again with `tools\Open-Dashboard.ps1`.
 - Only one dashboard can run per data directory (named mutex).
 - Every response has a CSP with `connect-src 'self'` and `default-src 'none'`, so the page cannot load or send anything off-host.
-- The server code opens no outbound sockets. By default it starts no child process either. `Test-NoEgress.ps1 -Watch` checks the connections at runtime (it looks once a second, so it can miss a very short one).
+- The server code opens no outbound sockets. By default it starts no child process either. `tools\dev\Test-NoEgress.ps1 -Watch` checks the connections at runtime (it looks once a second, so it can miss a very short one).
 - Only for folders in `gitDiffFolders`, the server starts local `git` (`rev-parse`, `diff`, `ls-files`, `config`). None of those commands touch a remote. For a repository whose Git config includes other files or names a network path, it runs no `git diff` at all.
 - The optional plan reading task (`tools/Update-PlanReading.ps1`) is separate from the server and does reach the network: once an hour it runs Claude Code's `/usage` command, which asks Anthropic for your plan limits. It sends no prompt to a model, and nothing about your sessions from this dashboard. It reads no credentials itself; Claude Code uses its own login. Leave the task unregistered (or run `Register-PlanReadingTask.ps1 -Unregister`) to keep the setup fully offline.
 
@@ -46,7 +46,7 @@ What is tested: setup, the dashboard over HTTPS, a port change, the repair of a 
 pwsh -File .\Setup.ps1 -Https
 ```
 
-Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. When you answered the questions and HTTPS cannot be set up, setup still does the other steps, says how to do HTTPS later, and ends with exit code 1. The part that runs as administrator is a fixed text with six values in front of it: the port, your account's SID, the old port (after a port change), the old certificate's thumbprint, whether to make or to remove, and whether to remove the parts on all other ports too (`-RemoveHttpsLeftovers`). It runs no file from the dashboard folder. The fixed text itself comes from `tools\Https.ps1`, so setup refuses `-Https` while another account can change the files of the dashboard folder (run `Setup.ps1 -ProtectFolder` first) or can put another folder in its place (move the folder). That does not undo a change that someone already made: read the command that setup prints before you run it by hand. The dashboard must not run during this step. Setup stops the one that its logon task started, and starts it again afterwards. It does this, in this order:
+Setup without switches asks about it. It needs administrator rights once: Windows asks for them. When it cannot ask, setup prints the command for you to run as administrator; then run `Setup.ps1 -Https` again. When you answered the questions and HTTPS cannot be set up, setup still does the other steps, says how to do HTTPS later, and ends with exit code 1. The part that runs as administrator is a fixed text with six values in front of it: the port, your account's SID, the old port (after a port change), the old certificate's thumbprint, whether to make or to remove, and whether to remove the parts on all other ports too (`-RemoveHttpsLeftovers`). It runs no file from the dashboard folder. The fixed text itself comes from `tools\lib\Https.ps1`, so setup refuses `-Https` while another account can change the files of the dashboard folder (run `Setup.ps1 -ProtectFolder` first) or can put another folder in its place (move the folder). That does not undo a change that someone already made: read the command that setup prints before you run it by hand. The dashboard must not run during this step. Setup stops the one that its logon task started, and starts it again afterwards. It does this, in this order:
 
 - It refuses when the port has any other address reservation, for `http` or `https`, with any host name (also `+` and `*`) or path: the account that such a reservation names could listen behind the certificate. The dashboard checks the same before each start, and `Setup.ps1 -Check` too. `netsh http show urlacl` shows the reservations.
 - It reserves three addresses for your account (`netsh http add urlacl`), unless they are reserved for you already: `https://localhost:<port>/`, `https://127.0.0.1:<port>/` and `https://[::1]:<port>/`. So the dashboard can listen there without administrator rights, and other accounts cannot. The two loopback addresses are part of it because Windows lets every account listen on a loopback address that has no reservation, and a reservation for the name does not cover them. It refuses when one of the three is reserved for another account. If a later step fails, it removes the reservations that it made.
@@ -81,7 +81,7 @@ Removal goes by owner, not only by port:
 - Other parts of the dashboard under your account can belong to a second copy of the dashboard, or to a setup that was not finished. `Setup.ps1 -Check` and `Setup.ps1 -Uninstall` report these: bindings on all ports, reservations without a binding on the port of this folder, and certificates that no port uses. They do not look for reservations without a binding on other ports: `netsh http show urlacl` lists those, and `netsh http delete urlacl url=…` removes one, as administrator.
 - `pwsh -File .\Setup.ps1 -Uninstall -RemoveHttpsLeftovers` removes the parts that are reported. It is a full uninstall of this folder too. `Setup.ps1 -Https -RemoveHttpsLeftovers` keeps HTTPS for this folder, and removes the bindings on all other ports with their reservations and certificates, but not certificates that no port uses. With both, a second copy under your account loses its HTTPS.
 
-The demo (`tools\Start-Demo.ps1`) always uses plain HTTP.
+The demo (`tools\dev\Start-Demo.ps1`) always uses plain HTTP.
 
 ## Close the port to the network
 
@@ -104,23 +104,23 @@ To check it, run `Get-NetFirewallRule -DisplayName 'Coding Buddy Dashboard - blo
 | `pricing.json` | List prices per model |
 | `data/` | Derived store: `steps.tsv`, `events.tsv`, `sessions.json`, `state.json`, `ratelimits.json` and `plan-memory.json` (plan readings, and the plan rate ranges the budgets were learned with), `ratelimits-history.jsonl` (every reading, one JSON line each, up to about 4 MB), `ratelimits-models.json` (per-model weekly limits from `/usage`, and the reading from before a % fell), `plan-resets.json` (recorded limit resets; a damaged one is kept as `plan-resets.json.bad`), `plan-reading.json` and `plan-reading.log` (plan reading task), and the access `token` (git-ignored, private ACL) |
 | `Setup.ps1`, `SETUP.md` | Setup, check and uninstall; the steps for people and agents |
-| `tools/Start-Demo.ps1` | Runs the dashboard on made-up data (needs Git) |
-| `tools/Instance.ps1` | The one-dashboard-per-data-folder lock, shared by the start, setup and open scripts |
+| `tools/dev/Start-Demo.ps1` | Runs the dashboard on made-up data (needs Git) |
+| `tools/lib/Instance.ps1` | The one-dashboard-per-data-folder lock, shared by the start, setup and open scripts |
 | `src/` | C# core (ingest, analytics, server) and `Load-Core.ps1` |
 | `www/` | UI (vanilla JS, inline SVG charts) |
 | `tests/Run-Tests.ps1` | Test suite on synthetic fixtures |
-| `tools/Test-NoEgress.ps1` | Checks for external URLs and connections |
+| `tools/dev/Test-NoEgress.ps1` | Checks for external URLs and connections |
 | `tools/Register-StartupTask.ps1` | Registers or removes the logon task; `-Stop` and `-Restart` stop or restart the dashboard |
 | `tools/Open-Dashboard.ps1` | Opens the dashboard signed in, in the browser you pick |
 | `tools/Sign-In.cmd` | Runs `Open-Dashboard.ps1` with a double-click, and keeps the window open on an error |
-| `tools/Browser.ps1` | Browser lookup shared by the start and open scripts |
-| `tools/Https.ps1` | The optional HTTPS: the command that runs as administrator, and the check of its parts (used by `Setup.ps1` and `Start-Dashboard.ps1`) |
+| `tools/lib/Browser.ps1` | Browser lookup shared by the start and open scripts |
+| `tools/lib/Https.ps1` | The optional HTTPS: the command that runs as administrator, and the check of its parts (used by `Setup.ps1` and `Start-Dashboard.ps1`) |
 | `tools/statusline.ps1` | Status line command that records the plan percentages |
-| `tools/Folder-Access.ps1` | Finds and removes the access of other accounts to this folder (used by `Setup.ps1`) |
+| `tools/lib/Folder-Access.ps1` | Finds and removes the access of other accounts to this folder (used by `Setup.ps1`) |
 | `tools/Update-PlanReading.ps1` | Gets a plan reading from Claude Code's `/usage` command |
-| `tools/Plan-Reading.ps1` | Reads the `/usage` text and mixes it with the status line's readings (used by the two scripts) |
+| `tools/lib/Plan-Reading.ps1` | Reads the `/usage` text and mixes it with the status line's readings (used by the two scripts) |
 | `tools/Register-PlanReadingTask.ps1` | Registers or removes the hourly plan reading task |
 | `.plan-reading/` | Empty working folder of the plan reading task (git-ignored) |
-| `tools/Lint.ps1` | Runs PSScriptAnalyzer and ESLint (settings in the repo root) |
+| `tools/dev/Lint.ps1` | Runs PSScriptAnalyzer and ESLint (settings in the repo root) |
 
 The store keeps token counts, timestamps, model names, project paths, tool names and edited file paths. For each session it also keeps the title, the Git branch, the path of the transcript and the links to forks and continued chats. It does not keep prompt or reply text, but a title can say what a session was about. Claude Code deletes transcripts after 30 days by default (`cleanupPeriodDays`), but the derived store keeps its counts after that.

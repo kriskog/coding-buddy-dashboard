@@ -39,7 +39,7 @@ Setup asks for the port and about each optional part, and changes only what you 
   Set up the dashboard from https://github.com/kriskog/coding-buddy-dashboard on this computer. Read SETUP.md in that repository, follow its steps, and ask me before each optional part.
   ```
 
-- **Only want a look?** `pwsh -File .\tools\Start-Demo.ps1` runs it on made-up data and touches nothing of yours (needs Git).
+- **Only want a look?** `pwsh -File .\tools\dev\Start-Demo.ps1` runs it on made-up data and touches nothing of yours (needs Git).
 
 ## Good to know
 

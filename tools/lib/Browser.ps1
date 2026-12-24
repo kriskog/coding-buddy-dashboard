@@ -1,4 +1,4 @@
-# Browser choice for opening the dashboard. Dot-source it: . .\tools\Browser.ps1
+# Browser choice for opening the dashboard. Dot-source it: . .\tools\lib\Browser.ps1
 # A browser is 'default' (or empty) for the system default, a name such as edge, chrome, firefox or waterfox,
 # or the full path to the browser's .exe.
 

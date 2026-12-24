@@ -13,7 +13,7 @@
 #>
 [CmdletBinding()]
 param([int]$Watch = 0)
-$root = Split-Path $PSScriptRoot -Parent
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $problems = 0
 
 Write-Host '== Static check: URLs in source' -ForegroundColor Cyan
@@ -22,7 +22,7 @@ $files = @(Get-ChildItem -Path (Join-Path $root 'src'), (Join-Path $root 'www'),
     @(Get-ChildItem -Path $root -File -Filter *.ps1)
 $hits = $files | Select-String -Pattern '(?:https?|wss?)://[^\s"''<>)`]+' -AllMatches |
     ForEach-Object { foreach ($m in $_.Matches) { [pscustomobject]@{ File = $_.Path.Substring($root.Length + 1); Line = $_.LineNumber; Url = $m.Value } } } |
-    Where-Object { $_.Url -notmatch $allowed -and $_.File -ne 'tools\Test-NoEgress.ps1' }
+    Where-Object { $_.Url -notmatch $allowed -and $_.File -ne 'tools\dev\Test-NoEgress.ps1' }
 if ($hits) { $hits | Format-Table -AutoSize; $problems++ } else { Write-Host 'No external URLs found.' -ForegroundColor Green }
 
 Write-Host "`n== Static check: network APIs in the server code" -ForegroundColor Cyan

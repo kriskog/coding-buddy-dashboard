@@ -67,7 +67,7 @@ git pull
 pwsh -File .\tools\Register-StartupTask.ps1 -Restart
 ```
 
-With a zip: unblock it as in step 2 and extract it to a temporary folder. Stop the dashboard (`pwsh -File .\tools\Register-StartupTask.ps1 -Stop`), copy the contents of the zip's top folder over the dashboard folder, and run the restart command above. Your `data\` folder and `config.local.json` are not in the zip, so they stay.
+With a zip: unblock it as in step 2 and extract it to a temporary folder. Stop the dashboard (`pwsh -File .\tools\Register-StartupTask.ps1 -Stop`), copy the contents of the zip's top folder over the dashboard folder, and run the restart command above. Your `data\` folder and `config.local.json` are not in the zip, so they stay. An update from 1.2.1 or older leaves old copies of nine scripts in `tools\`, because they moved to `tools\lib\` and `tools\dev\`. Nothing uses the old copies, and you can delete them: `Browser.ps1`, `Folder-Access.ps1`, `Https.ps1`, `Instance.ps1`, `Plan-Reading.ps1`, `Build-Icons.ps1`, `Lint.ps1`, `Start-Demo.ps1` and `Test-NoEgress.ps1`.
 
 Without the logon task there is nothing to restart: press Ctrl+C in the dashboard's window, and start it by hand again.
 
