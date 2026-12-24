@@ -4,32 +4,47 @@
     Checks that the dashboard does not talk to anything off this machine.
 .DESCRIPTION
     1. Static check: lists every URL in the scripts, src/ and www/ that is not localhost or an XML namespace.
+       Lines of .cs, .js and .ps1 files that are a comment as a whole do not count. No files to scan = not clean.
     2. Runtime check: lists TCP connections and UDP endpoints owned by the running dashboard
        process and all its descendants (re-read on every pass, so short-lived git runs are seen
        if they are open during a pass) whose remote address is not loopback.
     Exit code 0 = clean, 1 = something to look at, 2 = static checks clean but the dashboard is not running.
 .PARAMETER Watch
     Repeats the runtime check every second for the given number of seconds.
+.PARAMETER StaticOnly
+    Does only the static checks. Exit code 0 = clean, 1 = something to look at.
 #>
 [CmdletBinding()]
-param([int]$Watch = 0)
+param([int]$Watch = 0, [switch]$StaticOnly)
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $problems = 0
 
 Write-Host '== Static check: URLs in source' -ForegroundColor Cyan
 $allowed = '^((https?|wss?)://(localhost|127\.0\.0\.1|\[::1\])([:/]|$)|http://www\.w3\.org/)'
-$files = @(Get-ChildItem -Path (Join-Path $root 'src'), (Join-Path $root 'www'), (Join-Path $root 'tools') -Recurse -File -Include *.cs, *.js, *.html, *.css, *.svg, *.ps1) +
-    @(Get-ChildItem -Path $root -File -Filter *.ps1)
-$hits = $files | Select-String -Pattern '(?:https?|wss?)://[^\s"''<>)`]+' -AllMatches |
-    ForEach-Object { foreach ($m in $_.Matches) { [pscustomobject]@{ File = $_.Path.Substring($root.Length + 1); Line = $_.LineNumber; Url = $m.Value } } } |
-    Where-Object { $_.Url -notmatch $allowed -and $_.File -ne 'tools\dev\Test-NoEgress.ps1' }
-if ($hits) { $hits | Format-Table -AutoSize; $problems++ } else { Write-Host 'No external URLs found.' -ForegroundColor Green }
+# -LiteralPath: a folder name can have [ ] in it.
+$files = @(Get-ChildItem -LiteralPath (Join-Path $root 'src'), (Join-Path $root 'www'), (Join-Path $root 'tools') -Recurse -File |
+        Where-Object Extension -In '.cs', '.js', '.html', '.css', '.svg', '.ps1') +
+    @(Get-ChildItem -LiteralPath $root -File -Filter *.ps1) | Where-Object FullName -NE $PSCommandPath
+$comment = @{ '.cs' = '^\s*//'; '.js' = '^\s*//'; '.ps1' = '^\s*#' }
+$hits = foreach ($f in $files) {
+    $skip = $comment[$f.Extension]
+    foreach ($line in Select-String -LiteralPath $f.FullName -Pattern '(?:https?|wss?)://[^\s"''<>)`]+' -AllMatches) {
+        if ($skip -and $line.Line -match $skip) { continue }
+        foreach ($m in $line.Matches) { if ($m.Value -notmatch $allowed) { [pscustomobject]@{ File = $f.FullName.Substring($root.Length + 1); Line = $line.LineNumber; Url = $m.Value } } }
+    }
+}
+if (-not $files) { Write-Host "No source files found in $root, so nothing was checked." -ForegroundColor Red; $problems++ }
+elseif ($hits) { $hits | Format-Table -AutoSize; $problems++ }
+else { Write-Host "No external URLs found ($(@($files).Count) files)." -ForegroundColor Green }
 
 Write-Host "`n== Static check: network APIs in the server code" -ForegroundColor Cyan
-$api = Get-ChildItem -Path (Join-Path $root 'src') -File -Filter *.cs |
-    Select-String -Pattern '\b(HttpClient|WebClient|WebRequest|TcpClient|UdpClient|Socket|Dns\.|SmtpClient|ClientWebSocket)\b' |
+$core = @($files | Where-Object { $_.Extension -eq '.cs' })
+$api = $core | ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern '\b(HttpClient|WebClient|WebRequest|TcpClient|UdpClient|Socket|Dns\.|SmtpClient|ClientWebSocket)\b' } |
     ForEach-Object { [pscustomobject]@{ File = $_.Path.Substring($root.Length + 1); Line = $_.LineNumber; Text = $_.Line.Trim() } }
-if ($api) { $api | Format-Table -AutoSize -Wrap; $problems++ } else { Write-Host 'No outbound network APIs found in src\*.cs.' -ForegroundColor Green }
+if (-not $core) { Write-Host "No source files found in $(Join-Path $root 'src'), so nothing was checked." -ForegroundColor Red; $problems++ }
+elseif ($api) { $api | Format-Table -AutoSize -Wrap; $problems++ }
+else { Write-Host 'No outbound network APIs found in src\*.cs.' -ForegroundColor Green }
+if ($StaticOnly) { exit [int]($problems -gt 0) }
 
 Write-Host "`n== Runtime check: connections of the dashboard process tree" -ForegroundColor Cyan
 $proc = Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe'" | Where-Object CommandLine -match 'Start-Dashboard\.ps1'

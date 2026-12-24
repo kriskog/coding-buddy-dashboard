@@ -6,7 +6,8 @@
     The task runs as the current user, only while that user is logged on (it needs the Claude Code login).
     No admin rights are needed. Each run starts Claude Code for some seconds to read your plan percentages with its
     /usage command. It talks to Anthropic, but sends no prompt to a model and uses no plan quota.
-    If the task exists already, it is replaced.
+    If the task exists already, it is replaced. A task with the same name that runs the script of another folder is left
+    alone: the script then changes nothing and ends with an error.
 .PARAMETER EveryMinutes
     Interval between runs. Default: 60.
 .PARAMETER Unregister
@@ -35,6 +36,7 @@ $script = Join-Path $root 'tools\Update-PlanReading.ps1'
 if (-not $TaskName) { $TaskName = Get-DashboardTaskName $script ' - plan reading' }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ((Get-TaskState $TaskName $script) -eq 'other') { throw (Get-OtherTaskText $TaskName) }
 if ($Unregister) {
     if (-not $existing) { Write-Host "No task named '$TaskName'."; return }
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

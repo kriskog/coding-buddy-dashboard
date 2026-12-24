@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [int]$Port,
+    [ValidateRange(0, 65535)][int]$Port,
     [switch]$NoBrowser,
     [switch]$Rebuild
 )
@@ -31,15 +31,18 @@ if (Test-Path -LiteralPath $localPath) {
     $local = Get-Content -Raw -LiteralPath $localPath | ConvertFrom-Json -AsHashtable
     foreach ($k in $local.Keys) { if ($k -notlike '_*') { $cfg[$k] = $local[$k] } }
 }
-$savedPort = if ($cfg.port) { "$($cfg.port)" } else { '8787' }
+. (Join-Path $root 'tools\lib\Config.ps1')
+$savedPort = "$($cfg.port)"
 if ($Port) { $cfg.port = $Port }
+$cfg.port = Get-ConfigPort $cfg $root
+if (-not $savedPort) { $savedPort = '8787' }
 # ConvertFrom-Json turns ISO date strings into DateTime; keep the anchor as an exact UTC ISO string.
 # A value with no Z or offset is UTC, as the name of the key says.
 if ($cfg.weeklyResetAnchorUtc -is [datetime]) {
     if ($cfg.weeklyResetAnchorUtc.Kind -eq 'Unspecified') { $cfg.weeklyResetAnchorUtc = [datetime]::SpecifyKind($cfg.weeklyResetAnchorUtc, 'Utc') }
     $cfg.weeklyResetAnchorUtc = $cfg.weeklyResetAnchorUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)
 }
-if (-not $cfg.claudeDir) { $cfg.claudeDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' } }
+$cfg.claudeDir = if ($cfg.claudeDir) { Resolve-ClaudeDir $cfg.claudeDir $root } elseif ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
 if (-not $cfg.dataDir) { $cfg.dataDir = Join-Path $root 'data' }
 # A relative dataDir is relative to the dashboard folder (the status line script does the same).
 $cfg.dataDir = [IO.Path]::GetFullPath($cfg.dataDir, $root)
@@ -57,7 +60,7 @@ if ($cfg.excludedSessionsPath) {
 . (Join-Path $root 'tools\lib\Https.ps1')
 $cfg.https = Get-HttpsSetting $cfg   # true or false; any other value is refused, here and in the C# core
 if ($cfg.https) {
-    $httpsPort = if ($cfg.port) { [int]$cfg.port } else { 8787 }
+    $httpsPort = $cfg.port
     # The certificate belongs to the saved port: for another one, setup must move it.
     $repair = "pwsh -File `"$(Join-Path $root 'Setup.ps1')`" -Https$(if ("$httpsPort" -ne $savedPort) { " -Port $httpsPort" })"
     $https = Get-HttpsState $httpsPort ([string]$cfg.httpsThumbprint)
@@ -118,6 +121,8 @@ catch {
     if (-not $cfg.https) { throw }
     throw "Windows did not let the dashboard listen on $($server.BaseUrl) ($($_.Exception.Message)). To repair it, run: $repair"
 }
+$portPath = Join-Path $cfg.dataDir 'port'
+[IO.File]::WriteAllText($portPath, "$($config.Port)")   # Open-Dashboard.ps1 reads it: -Port is not in the config
 $listening = [Threading.Mutex]::new($false, (Get-InstanceMutexName $cfg.dataDir $config.Port))   # tells the open and setup scripts that the port is ours
 if (-not $NoBrowser -and $cfg.openBrowser -ne $false) {
     . (Join-Path $root 'tools\lib\Browser.ps1')
@@ -125,4 +130,4 @@ if (-not $NoBrowser -and $cfg.openBrowser -ne $false) {
     catch { Write-Warning "$($_.Exception.Message) Opening the default browser."; Start-Process $server.Url }
 }
 try { $server.Run() }
-finally { $listening.Dispose(); $mutex.ReleaseMutex(); $mutex.Dispose() }
+finally { Remove-Item -LiteralPath $portPath -Force -ErrorAction SilentlyContinue; $listening.Dispose(); $mutex.ReleaseMutex(); $mutex.Dispose() }

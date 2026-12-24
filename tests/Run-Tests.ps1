@@ -5593,7 +5593,7 @@ function global:Read-Host { param([string]`$Prompt) `$global:a.Dequeue() }
 # Runs setup with its questions, in a hidden console. $Answers: a part of the question = the answer; any other question gets
 # 'n'. Windows is never asked for administrator rights: the stand-in for Start-Process says no, as a user can. The scripts
 # that register the tasks are stand-ins too: they write a line, and the dashboard then counts as running.
-function Invoke-SetupQuestions([string]$App, [string]$ClaudeDir, [hashtable]$Answers) {
+function Invoke-SetupQuestions([string]$App, [string]$ClaudeDir, [hashtable]$Answers, [switch]$NoClaude) {
     $work = New-TempDir; $log = Join-Path $work 'log.txt'; $run = Join-Path $work 'run.ps1'; $done = Join-Path $App 'done.txt'
     [IO.File]::WriteAllText((Join-Path $App 'tools\Register-StartupTask.ps1'), "[IO.File]::AppendAllText('$done', `"start `$args;`")", $Utf8)
     [IO.File]::WriteAllText((Join-Path $App 'tools\Register-PlanReadingTask.ps1'), "[IO.File]::AppendAllText('$done', `"plan;`")", $Utf8)
@@ -5602,10 +5602,10 @@ function Invoke-SetupQuestions([string]$App, [string]$ClaudeDir, [hashtable]$Ans
     [IO.File]::WriteAllText($run, @"
 `$env:CLAUDE_CONFIG_DIR = '$ClaudeDir'
 `$global:answers = @{ $list }
-function global:Read-Host { param([string]`$Prompt) foreach (`$k in `$global:answers.Keys) { if (`$Prompt.Contains(`$k)) { return `$global:answers[`$k] } }; 'n' }
+function global:Read-Host { param([string]`$Prompt) Write-Host "asked: `$Prompt"; foreach (`$k in `$global:answers.Keys) { if (`$Prompt.Contains(`$k)) { return `$global:answers[`$k] } }; 'n' }
 function global:Start-Process { Write-Host 'asked for rights'; throw 'The operation was canceled by the user.' }
 function global:Invoke-WebRequest { @{ Content = [IO.File]::ReadAllText('$(Join-Path $App 'www\index.html')') } }
-function global:claude { }
+$(if ($NoClaude) { "`$env:Path = '$PSHOME;$env:SystemRoot\System32'" } else { 'function global:claude { }' })
 & '$(Join-Path $App 'Setup.ps1')' -NoBrowser -TaskName ccdash-test-none *> '$log'
 exit `$LASTEXITCODE
 "@, $Utf8)
@@ -5668,6 +5668,95 @@ Test-Case 'setup: a declined administrator prompt after the questions leaves onl
     Assert-True ($r.text -like "*asked for rights*so the port was not changed*The dashboard runs: https://localhost:$old/*To do it later, run: pwsh -File .\Setup.ps1 -Https -Port $new*") $r.text
     Assert-True ($r.done -like 'start *-Start*;plan;' -and (Test-Path (Join-Path $dir 'settings.json'))) "the rest: $($r.done)"
     Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
+}
+Test-Case 'setup: a part that cannot be done is not asked about, and the other answers still count' {
+    $yes = @{ 'Port for' = ''; 'every logon' = 'y'; 'status line' = 'y'; 'every hour' = 'y' }
+    # Three parts that cannot be done: no claude command, a dashboard that was started by hand, and settings.json with a comment.
+    $dir = New-TempDir; $app = New-AppCopy; $settings = Join-Path $dir 'settings.json'; $done = Join-Path $app 'done.txt'
+    [IO.File]::WriteAllText($settings, "{ // mine`n}", $Utf8); [IO.File]::WriteAllText($done, '')
+    $port = Get-FreePort; $yes['Port for'] = "$port"
+    $r = Invoke-SetupQuestions $app $dir $yes -NoClaude
+    Assert-Equal $r.code 0 "what was not asked is not a failure: $($r.text)"
+    Assert-True ($r.text -like '*Not asked: the start at logon.*started by hand*Not asked: the status line.*not plain JSON*Not asked: the hourly plan reading.*claude command*') $r.text
+    Assert-True ($r.text -notlike '*asked: Start the*' -and $r.text -notlike '*asked: Record your*' -and $r.text -notlike '*asked: Read your*') "no such questions: $($r.text)"
+    Assert-Equal (Get-Content -Raw (Join-Path $app 'config.local.json') | ConvertFrom-Json).port $port 'the port is saved'
+    Assert-Equal $r.done '' 'no task'; Assert-Equal ([IO.File]::ReadAllText($settings)) "{ // mine`n}" 'settings.json is unchanged'
+    # The settings of the dashboard have a comment: no port and no HTTPS can be saved, and the rest is done.
+    $dir = New-TempDir; $app = New-AppCopy; $f = Join-Path $app 'config.local.json'; $text = "{ // mine`n `"port`": $(Get-FreePort) }"
+    [IO.File]::WriteAllText($f, $text, $Utf8)
+    $yes['over HTTPS'] = 'y'
+    $r = Invoke-SetupQuestions $app $dir $yes
+    Assert-Equal $r.code 0 $r.text
+    Assert-True ($r.text -like '*Not asked: the port and HTTPS.*config.local.json is not plain JSON*' -and $r.text -notlike '*asked: Port for*' -and $r.text -notlike '*asked: Serve the*') $r.text
+    Assert-True ($r.done -like 'start *-Start*;plan;' -and (Test-Path -LiteralPath (Join-Path $dir 'settings.json'))) "the rest: $($r.done)"
+    Assert-Equal ([IO.File]::ReadAllText($f)) $text 'config.local.json is unchanged'
+    # The task is there, the dashboard was started by hand, and the port changes: the port is saved, and only the restart is left to the user.
+    $dir = New-TempDir; $app = New-AppCopy; [IO.File]::WriteAllText((Join-Path $app 'done.txt'), ''); $yes.Remove('over HTTPS')
+    $action = "-File `"$(Join-Path $app 'Start-Dashboard.ps1')`""; $yes['Port for'] = "$port"
+    [IO.File]::AppendAllText((Join-Path $app 'tools\lib\Instance.ps1'), "`nfunction Get-ScheduledTask([string]`$TaskName) { if (`$TaskName -eq 'ccdash-test-none') { @{ Actions = @(@{ Arguments = '$action' }) } } }`n")
+    $r = Invoke-SetupQuestions $app $dir $yes
+    Assert-Equal $r.code 1 $r.text; Assert-Equal $r.done 'plan;' $r.text
+    Assert-True ($r.text -like '*started by hand*Saved port*still runs on the old port*Not done: the start of the dashboard*') $r.text
+    Assert-Equal (Get-Content -Raw (Join-Path $app 'config.local.json') | ConvertFrom-Json).port $port 'the port is saved'
+}
+Test-Case 'setup: with switches, a start or a browser that fails does not stop the other steps, and the exit code is 1' {
+    # The scripts that register the tasks are stand-ins. The browser does not exist, so nothing opens.
+    $new = { param([string]$Start, [hashtable]$Config)
+        $app = New-AppCopy $Config; $done = Join-Path $app 'done.txt'
+        [IO.File]::WriteAllText((Join-Path $app 'tools\Register-StartupTask.ps1'), "[IO.File]::AppendAllText('$done', 'start;')`n$Start", $Utf8)
+        [IO.File]::WriteAllText((Join-Path $app 'tools\Register-PlanReadingTask.ps1'), "[IO.File]::AppendAllText('$done', 'plan;')", $Utf8)
+        [IO.File]::AppendAllText((Join-Path $app 'tools\lib\Instance.ps1'), "`nfunction Test-InstanceRunning { Test-Path -LiteralPath '$done' }`nfunction claude { }`nfunction Invoke-WebRequest { @{ Content = [IO.File]::ReadAllText('$(Join-Path $app 'www\index.html')') } }`n")
+        $app }
+    $all = '-StartAtLogon', '-StatusLine', '-PlanReading'
+    foreach ($bad in 'exit 1', "throw 'made-up reason'") {
+        $app = & $new $bad @{}; $dir = New-TempDir
+        $r = Invoke-Setup $app $dir $all
+        Assert-Equal $r.code 1 "$bad : $($r.text)"
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $app 'done.txt'))) 'start;plan;' "$bad : the plan reading task is made"
+        Assert-True (Test-Path -LiteralPath (Join-Path $dir 'settings.json')) "$bad : the status line"
+        Assert-True ($r.text -like '*Not done: the start of the dashboard.*' -and $r.text -notlike '*does not answer*') $r.text
+    }
+    Assert-True ($r.text -like '*made-up reason*') "the reason shows: $($r.text)"
+    $app = & $new '' @{ browser = 'no-such-browser' }
+    $r = Invoke-Setup $app (New-TempDir) $all
+    Assert-Equal $r.code 1 $r.text
+    Assert-Equal ([IO.File]::ReadAllText((Join-Path $app 'done.txt'))) 'start;plan;' 'the plan reading task is made'
+    Assert-True ($r.text -like "*The dashboard runs: http*no-such-browser*not found*Not done: opening the browser.*") $r.text
+}
+Test-Case 'setup: a port that is not a usable number is named with its file and value, and -Port repairs it' {
+    foreach ($bad in 'auto', 70000, 0, 8787.5) {
+        $app = New-AppCopy @{ port = $bad }; $dir = New-TempDir; $want = "*`"port`" in *config.local.json must be a whole number from 1 to 65535, not '$bad'*"
+        $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.code -eq 1 -and $r.text -like "*MISSING $($want.Substring(1))") "check: $($r.text)"
+        $r = Invoke-Setup $app $dir @('-StatusLine'); Assert-True ($r.code -eq 1 -and $r.text -like $want) "setup: $($r.text)"
+        Assert-Equal @(Get-ChildItem $dir).Count 0 'nothing was changed'
+    }
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-True ($r.code -eq 0 -and $r.text -like $want -and $r.text -like '*Done.*') "uninstall goes on: $($r.text)"
+    # The other scripts say the same.
+    $flat = { param($Out) ($Out | Out-String) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' ' }
+    $out = & $flat (pwsh -NoProfile -File (Join-Path $app 'tools\Register-StartupTask.ps1') -Restart -TaskName ccdash-test-none *>&1)
+    Assert-True ($LASTEXITCODE -eq 1 -and $out -like $want) "restart: $out"
+    $data = Join-Path $app 'data'; [void][IO.Directory]::CreateDirectory($data); [IO.File]::WriteAllText((Join-Path $data 'token'), 'made-up')
+    $out = & $flat (pwsh -NoProfile -File (Join-Path $app 'tools\Open-Dashboard.ps1') -Browser default *>&1)
+    Assert-True ($LASTEXITCODE -eq 1 -and $out -like $want) "open: $out"
+    $out = & $flat (pwsh -NoProfile -File (Join-Path $app 'Start-Dashboard.ps1') -NoBrowser *>&1)
+    Assert-True ($LASTEXITCODE -eq 1 -and $out -like $want) "start: $out"
+    $port = Get-FreePort
+    $r = Invoke-Setup $app $dir @('-Port', "$port"); Assert-Equal $r.code 0 $r.text
+    Assert-Equal (Get-Content -Raw (Join-Path $app 'config.local.json') | ConvertFrom-Json).port $port 'repaired'
+    # Not set, or a number in quotes: as the dashboard itself takes it.
+    . (Join-Path $RepoRoot 'tools\lib\Config.ps1')
+    foreach ($x in @($null, 8787), @('', 8787), @('8790', 8790), @(1, 1), @(65535, 65535)) { Assert-Equal (Get-ConfigPort @{ port = $x[0] } $app) $x[1] "port '$($x[0])'" }
+}
+Test-Case 'setup: a ~ in claudeDir is the home folder, for setup and for the dashboard' {
+    . (Join-Path $RepoRoot 'tools\lib\Config.ps1')
+    $name = "no-such-folder-$([guid]::NewGuid().ToString('N'))"; $root = 'C:\made-up\dash'
+    foreach ($x in "~/$name", "~\$name") { Assert-Equal (Resolve-ClaudeDir $x $root) (Join-Path $HOME $name) $x }
+    Assert-Equal (Resolve-ClaudeDir '~' $root) ([IO.Path]::GetFullPath($HOME)) 'the home folder itself'
+    Assert-Equal (Resolve-ClaudeDir '~other\x' $root) "$root\~other\x" 'only a ~ on its own'
+    Assert-Equal (Resolve-ClaudeDir 'C:/work/claude' $root) 'C:\work\claude' 'a full path stays'
+    $r = Invoke-Setup (New-AppCopy @{ claudeDir = "~/$name" }) (New-TempDir) @('-Check')
+    Assert-True $r.text.Contains("MISSING Claude Code folder: $(Join-Path $HOME $name).") $r.text
+    # The dashboard side: the test 'open: ... another port' starts one with such a folder.
 }
 # One statement of a script, found by a text that only it has. It runs here without the rest of the script.
 function Get-ScriptPart([string]$File, [string]$Type, [string]$Text) {
@@ -5817,6 +5906,115 @@ Test-Case 'setup: task names are per user, an older task keeps its name, and a c
     $r = Invoke-Setup (New-AppCopy @{ port = (Get-FreePort) }) (New-TempDir) @('-Check')
     Assert-True ($r.text -match 'firewall rule') "the check names the firewall rule: $($r.text)"
 }
+# Makes a copy of the dashboard use stand-ins for the scheduled tasks and the processes of this computer. Every task name
+# has a task that runs $Script (none when empty). One process runs the dashboard of the copy. Returns the log of what was done.
+function Set-TaskStandIn([string]$App, [string]$Script) {
+    $lib = Join-Path $App 'tools\lib\Instance.ps1'; $log = Join-Path $App 'tasks.txt'; $mark = '# --- stand-in ---'
+    $text = ([IO.File]::ReadAllText($lib) -split [regex]::Escape($mark))[0] + "$mark`n"
+    $text += "function Get-ScheduledTask { if ('$Script') { [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = '--headless `"pwsh.exe`" -NoProfile -WindowStyle Hidden -File `"$Script`"' }) } } }`n"
+    foreach ($verb in 'Stop', 'Start', 'Unregister', 'Register') { $text += "function $verb-ScheduledTask { [IO.File]::AppendAllText('$log', '$verb;') }`n" }
+    # Every command of the module that the scripts use: one that is missing here loads the module, and its commands then
+    # take the place of these. The task would be made on this computer.
+    foreach ($kind in 'Action', 'SettingsSet', 'Principal') { $text += "function New-ScheduledTask$kind { [pscustomobject]@{ } }`n" }
+    $text += "function New-ScheduledTaskTrigger { [pscustomobject]@{ Delay = '' } }`n"
+    $text += "function Get-CimInstance { [pscustomobject]@{ ProcessId = 0; Name = 'pwsh.exe'; CommandLine = 'pwsh -File `"$(Join-Path $App 'Start-Dashboard.ps1')`"' } }`n"
+    $text += "function Stop-Process { [IO.File]::AppendAllText('$log', 'kill;') }`nfunction Wait-Process { }`n"
+    [IO.File]::WriteAllText($lib, $text, $Utf8); [IO.File]::WriteAllText($log, '')
+    $log
+}
+function Invoke-TaskScript([string]$App, [string]$Name, [string[]]$Arguments) {
+    $out = (pwsh -NoProfile -File (Join-Path $App "tools\$Name.ps1") -TaskName ccdash-test-none @Arguments *>&1 | Out-String) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' '
+    @{ code = $LASTEXITCODE; text = $out }
+}
+Test-Case 'setup: -Restart without a logon task does not stop a dashboard that was started by hand' {
+    $app = New-AppCopy; $log = Set-TaskStandIn $app ''
+    $r = Invoke-TaskScript $app 'Register-StartupTask' @('-Restart')
+    Assert-True ($r.code -eq 1 -and $r.text -like '*No task named*Nothing was stopped*') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($log)) '' 'nothing was stopped'
+    $log = Set-TaskStandIn $app (Join-Path $app 'Start-Dashboard.ps1')
+    $r = Invoke-TaskScript $app 'Register-StartupTask' @('-Restart'); Assert-Equal $r.code 0 $r.text
+    Assert-Equal ([IO.File]::ReadAllText($log)) 'Stop;kill;Start;' 'with the task: stop, then start'
+}
+Test-Case 'setup: the register scripts leave the task of a dashboard in another folder alone' {
+    $app = New-AppCopy; $other = New-TempDir; [void][IO.Directory]::CreateDirectory((Join-Path $other 'tools'))
+    foreach ($x in @('Register-StartupTask', 'Start-Dashboard.ps1', @('-Unregister', '-Start', '-Restart', '')), @('Register-PlanReadingTask', 'tools\Update-PlanReading.ps1', @('-Unregister', '-Start', ''))) {
+        $theirs = Join-Path $other $x[1]; [IO.File]::WriteAllText($theirs, '')
+        $log = Set-TaskStandIn $app $theirs
+        foreach ($switch in $x[2]) {
+            $r = Invoke-TaskScript $app $x[0] @($switch | Where-Object { $_ })
+            Assert-True ($r.code -eq 1 -and $r.text -like '*belongs to a dashboard in another folder*Nothing was changed*-TaskName*' -and $r.text.Contains($theirs)) "$($x[0]) $switch : $($r.text)"
+            Assert-Equal ([IO.File]::ReadAllText($log)) '' "$($x[0]) $switch does nothing"
+        }
+        # The task of this folder, and one whose folder is gone, are replaced and removed as before.
+        foreach ($mine in (Join-Path $app $x[1]), "C:\no-such-folder\$($x[1])") {
+            $log = Set-TaskStandIn $app $mine
+            $r = Invoke-TaskScript $app $x[0] @('-Unregister'); Assert-Equal $r.code 0 $r.text
+            Assert-True ([IO.File]::ReadAllText($log) -like 'Stop;*Unregister;') "$mine : $([IO.File]::ReadAllText($log))"
+            $log = Set-TaskStandIn $app $mine
+            $r = Invoke-TaskScript $app $x[0] @(); Assert-Equal $r.code 0 $r.text
+            Assert-True ([IO.File]::ReadAllText($log) -like '*Unregister;Register;') "$mine : $([IO.File]::ReadAllText($log))"
+        }
+    }
+    # -Stop is for the dashboard of this folder: it stops that one, and not the task of the other.
+    $log = Set-TaskStandIn $app (Join-Path $other 'Start-Dashboard.ps1')
+    $r = Invoke-TaskScript $app 'Register-StartupTask' @('-Stop'); Assert-Equal $r.code 0 $r.text
+    Assert-Equal ([IO.File]::ReadAllText($log)) 'kill;' 'only the process of this folder'
+}
+Test-Case 'setup: the firewall rule is for one port, and the rules for other ports stay' {
+    $ruleName = 'Coding Buddy Dashboard - block inbound'
+    . (Get-ScriptPart 'Setup.ps1' 'FunctionDefinitionAst' 'function Get-FirewallCommand')
+    $text = Get-FirewallCommand 8791
+    Assert-True (-not $text.Contains('"')) "no double quotes: the text goes on a command line ($ruleName)"
+    # The text itself, with stand-ins for the firewall commands.
+    $script:rules = @(
+        @{ DisplayName = $ruleName; Port = '8787' }, @{ DisplayName = $ruleName; Port = '8791' }, @{ DisplayName = $ruleName; Port = '8791', '8792' }
+        @{ DisplayName = "$ruleName (port 8787)"; Port = '8787' }, @{ DisplayName = "$ruleName (port 8791)"; Port = '8791' }) | ForEach-Object { [pscustomobject]$_ }
+    $script:gone = @(); $script:made = @()
+    function Get-NetFirewallRule([string[]]$DisplayName) { $script:rules | Where-Object DisplayName -In $DisplayName }
+    function Get-NetFirewallPortFilter($AssociatedNetFirewallRule) { [pscustomobject]@{ LocalPort = $AssociatedNetFirewallRule.Port } }
+    function Remove-NetFirewallRule { param([Parameter(ValueFromPipeline)]$Rule) process { $script:gone += "$($Rule.DisplayName): $($Rule.Port)" } }
+    function New-NetFirewallRule($DisplayName, $Direction, $Protocol, $LocalPort, $Action) { $script:made += "$DisplayName $Direction $Protocol $LocalPort $Action" }
+    & ([scriptblock]::Create($text))
+    Assert-SetEqual $script:gone @("${ruleName}: 8791", "$ruleName (port 8791): 8791") 'only rules for this port alone are replaced'
+    Assert-SetEqual $script:made @("$ruleName (port 8791) Inbound TCP 8791 Block") 'the new rule has the port in its name'
+    # The state counts a rule under either name.
+    . (Get-ScriptPart 'Setup.ps1' 'FunctionDefinitionAst' 'function Get-FirewallState')
+    $script:list = @(); Set-Item function:New-Object { [pscustomobject]@{ Rules = $script:list } }
+    $rule = { param($Name, $Ports, $On = $true) [pscustomobject]@{ Name = $Name; LocalPorts = $Ports; Enabled = $On; Direction = 1; Action = 0; Protocol = 6 } }
+    foreach ($x in @('none', @()), @('ok', @(& $rule $ruleName '8791')), @('ok', @((& $rule "$ruleName (port 8787)" '8787'), (& $rule "$ruleName (port 8791)" '8791'))),
+        @('port', @(& $rule "$ruleName (port 8787)" '8787')), @('port', @(& $rule $ruleName '8791' $false)), @('none', @(& $rule 'Another rule' '8791'))) {
+        $activePort = 8791; $script:list = $x[1]
+        Assert-Equal (Get-FirewallState) $x[0] "state on port $activePort with: $(@($x[1] | ForEach-Object Name) -join ', ')"
+    }
+    if (Test-Elevated) { return }   # setup would make the rule
+    $r = Invoke-Setup (New-AppCopy) (New-TempDir) @('-Firewall')
+    Assert-Equal $r.code 1 "a rule that was not made: $($r.text)"
+    Assert-True ($r.text -like '*The firewall rule was not made*as administrator*New-NetFirewallRule*Not done: the firewall rule.*') $r.text
+}
+Test-Case 'egress: the static check passes on this repository, scans a folder with square brackets, and fails when it finds no files' {
+    $run = { param([string]$Root) $out = (pwsh -NoProfile -File (Join-Path $Root 'tools\dev\Test-NoEgress.ps1') -StaticOnly *>&1 | Out-String) -replace '\x1b\[[0-9;]*m'; @{ code = $LASTEXITCODE; text = $out } }
+    $r = & $run $RepoRoot
+    Assert-Equal $r.code 0 $r.text
+    Assert-True ($r.text -like '*No external URLs found*No outbound network APIs found*' -and $r.text -notlike '*Runtime check*') $r.text
+    $top = Join-Path (New-TempDir) 'dash [1]'
+    foreach ($d in 'src', 'www', 'tools\dev') { [void][IO.Directory]::CreateDirectory((Join-Path $top $d)) }
+    [IO.File]::Copy((Join-Path $RepoRoot 'tools\dev\Test-NoEgress.ps1'), (Join-Path $top 'tools\dev\Test-NoEgress.ps1'))
+    $r = & $run $top
+    Assert-True ($r.code -eq 1 -and $r.text -like '*No source files*' -and $r.text -notlike '*No external URLs found*') "nothing scanned is not clean: $($r.text)"
+    # Only a line that is a comment as a whole is left out.
+    $bad = 'https' + '://example.com/a'
+    [IO.File]::WriteAllText((Join-Path $top 'src\A.cs'), "// $bad`nvar a = 1;`n", $Utf8); [IO.File]::WriteAllText((Join-Path $top 'www\a.js'), "  // $bad`n", $Utf8)
+    [IO.File]::WriteAllText((Join-Path $top 'Setup.ps1'), "# $bad`n", $Utf8)
+    $r = & $run $top; Assert-Equal $r.code 0 "comments: $($r.text)"
+    foreach ($x in @('src\A.cs', "var a = `"$bad`"; // x"), @('www\a.js', "var a = '$bad';"), @('Setup.ps1', "irm $bad # x"), @('www\a.html', "// $bad"), @('www\a.css', "#a { background: url($bad) }")) {
+        $f = Join-Path $top $x[0]; $old = if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllText($f) } else { '' }
+        [IO.File]::WriteAllText($f, $x[1], $Utf8)
+        $r = & $run $top; Assert-True ($r.code -eq 1 -and $r.text -like '*example.com*') "$($x[0]): $($r.text)"
+        [IO.File]::WriteAllText($f, $old, $Utf8)
+    }
+    [IO.File]::WriteAllText((Join-Path $top 'src\A.cs'), "var c = new HttpClient();", $Utf8)
+    $r = & $run $top; Assert-True ($r.code -eq 1 -and $r.text -like '*HttpClient*' -and $r.text -notlike '*No outbound network APIs*') $r.text
+}
 Test-Case 'open: from Explorer the sign-in script goes on in PowerShell 7, and the launcher keeps the window on an error' {
     # No dashboard runs for this copy, so nothing opens: -ResolveOnly ends well, and a plain run fails with a message.
     $app = New-AppCopy; $tools = Join-Path $app 'tools'
@@ -5879,6 +6077,45 @@ Test-Case 'open: the sign-in link is not opened when no dashboard runs' {
         Assert-True (Test-InstanceRunning $data) 'lock'; Assert-True (-not (Test-InstanceRunning $data $port)) 'port signal'
     }
     finally { $m.Dispose() }
+}
+Test-Case 'open: a dashboard that was started on another port is found, and a config that is not valid JSON is named' {
+    $folder = "no-such-folder-$([guid]::NewGuid().ToString('N'))"
+    $app = New-AppCopy @{ claudeDir = "~/$folder" }; $dir = New-TempDir; $data = Join-Path $app 'data'; $f = Join-Path $app 'config.local.json'
+    $saved = (Get-Content -Raw $f | ConvertFrom-Json).port; $port = Get-FreePort; while ($port -eq $saved) { $port = Get-FreePort }
+    # Opens nothing: a stand-in writes the address, without the token.
+    [IO.File]::AppendAllText((Join-Path $app 'tools\lib\Browser.ps1'), "`nfunction Open-Url([string]`$Url) { Write-Host ('address ' + (`$Url -replace '#.*')) }`n")
+    $open = { $out = (pwsh -NoProfile -File (Join-Path $app 'tools\Open-Dashboard.ps1') -Browser default *>&1 | Out-String) -replace '\x1b\[[0-9;]*m' -replace '[\s|]+', ' '; @{ code = $LASTEXITCODE; text = $out } }
+    $p = Start-AppScript $app $dir @('.\Start-Dashboard.ps1', '-NoBrowser', '-Port', "$port"); $log = $p.StandardOutput.ReadToEndAsync()
+    try {
+        for ($n = 0; $n -lt 60; $n++) { $r = & $open; if ($r.code -eq 0) { break }; Start-Sleep -Milliseconds 500 }
+        Assert-True ($r.code -eq 0 -and $r.text -like "*address http://localhost:$port/ *") $r.text
+    }
+    finally { Stop-Tree $p.Id }
+    Assert-True $log.Result.Contains("Reading transcripts from $(Join-Path $HOME $folder)\projects") "the ~ in claudeDir is the home folder: $($log.Result)"
+    # The killed dashboard left its port in the data folder. Nothing owns that port now, so it does not count.
+    $p.WaitForExit(10000) | Out-Null
+    $r = & $open; Assert-True ($r.code -eq 1 -and $r.text -like "*does not run on port $saved*" -and $r.text -notlike '*address*') $r.text
+    [IO.File]::WriteAllText($f, '{ "port": 1', $Utf8)
+    $r = & $open; Assert-True ($r.code -eq 1 -and $r.text -like '*config.local.json is not valid JSON*') $r.text
+    Assert-True (Test-Path -LiteralPath (Join-Path $data 'token')) 'the control: the token was there'
+}
+Test-Case 'sign-in: the launcher does not run a program from the current folder' {
+    $app = New-AppCopy; $here = New-TempDir; $cmd = Join-Path $app 'tools\Sign-In.cmd'
+    foreach ($n in 'pwsh.cmd', 'where.cmd') { [IO.File]::WriteAllText((Join-Path $here $n), "@echo planted`r`n@exit /b 0`r`n") }
+    $run = { param([string]$Line, [string]$SearchPath)
+        $psi = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::SystemDirectory) 'cmd.exe'), "/d /s /c `"$Line`""); $psi.WorkingDirectory = $here
+        [void]$psi.Environment.Remove('NoDefaultCurrentDirectoryInExePath')   # some programs set it for what they start
+        if ($SearchPath) { $psi.Environment['PATH'] = $SearchPath }
+        $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $p = [Diagnostics.Process]::Start($psi); $p.StandardInput.Close(); $err = $p.StandardError.ReadToEndAsync(); $out = $p.StandardOutput.ReadToEnd()
+        if (-not $p.WaitForExit(60000)) { $p.Kill($true); throw 'the launcher did not end' }
+        @{ code = $p.ExitCode; text = $out + $err.Result } }
+    Assert-True ((& $run 'pwsh').text -like '*planted*') 'the control: cmd runs a program from the current folder'
+    $r = & $run "`"$cmd`" -ResolveOnly"; Assert-True ($r.code -eq 0 -and $r.text -notlike '*planted*' -and $r.text.Trim()) "it runs the real one: $($r.text)"
+    $r = & $run "`"$cmd`""; Assert-True ($r.code -eq 1 -and $r.text -like '*No access token*') "exit code and message: $($r.text)"
+    $r = & $run "`"$cmd`"" ([Environment]::SystemDirectory); Assert-True ($r.code -eq 1 -and $r.text -like '*needs PowerShell 7*' -and $r.text -notlike '*planted*') "a planted pwsh does not count as installed: $($r.text)"
+    # In a command window, the setting ends with the launcher.
+    $r = & $run "call `"$cmd`" -ResolveOnly >nul & set NoDefault"; Assert-True ($r.text -notlike '*InExePath=1*') "not left behind: $($r.text)"
 }
 # A certificate in memory only: no store of the computer is touched.
 function New-TestCert {
@@ -6279,7 +6516,7 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     $token = Join-Path $app 'data\token'; [void][IO.Directory]::CreateDirectory((Split-Path $token)); [IO.File]::WriteAllText($token, 'made-up', $Utf8)
     $before = [IO.File]::ReadAllText($f)
     $r = Invoke-Setup $app $dir @('-Check'); Assert-True ($r.text -like '*OPTION The dashboard uses plain HTTP*-Https*') $r.text
-    $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 0 $r.text
+    $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 1 $r.text
     Assert-True ($r.text -like "*opened as administrator*`$port = $port `$sid = 'S-1-*New-SelfSignedCertificate*HTTPS was not set up*Setup.ps1 -Https again*") $r.text
     Assert-True ($r.text -like "*`$remove = `$false `$all = `$false *https://127.0.0.1:`$Port/*") "the printed command leaves other ports alone, and its text has the loopback addresses: $($r.text)"
     # A config that names no HTTPS: uninstall removes no HTTPS part and asks for no rights. What it finds, it only reports.
@@ -6288,7 +6525,7 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
     # The switch for those parts is explicit, and works only with -Uninstall or -Https. The test with stand-in lists covers -Uninstall.
     $r = Invoke-Setup $app $dir @('-RemoveHttpsLeftovers'); Assert-True ($r.code -eq 1 -and $r.text -like '*-RemoveHttpsLeftovers works only with -Uninstall or -Https*') $r.text
-    $r = Invoke-Setup $app $dir @('-Https', '-RemoveHttpsLeftovers'); Assert-Equal $r.code 0 $r.text
+    $r = Invoke-Setup $app $dir @('-Https', '-RemoveHttpsLeftovers'); Assert-Equal $r.code 1 $r.text
     Assert-True ($r.text -like "*`$remove = `$false `$all = `$true *HTTPS was not set up*") $r.text
     Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
     Assert-True (Test-Path $token) 'the access token stays: nothing was switched'
@@ -6313,7 +6550,7 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     Assert-SetEqual $c.PSObject.Properties.Name @('port', 'weeklyBudgetUsd') 'only the HTTPS keys are gone'
     # -Https with a new port, from plain HTTP: the port is saved, and the hint keeps -Https.
     $port3 = Get-FreePort
-    $r = Invoke-Setup $app $dir @('-Https', '-Port', "$port3"); Assert-Equal $r.code 0 $r.text
+    $r = Invoke-Setup $app $dir @('-Https', '-Port', "$port3"); Assert-Equal $r.code 1 $r.text
     Assert-True ($r.text -like "*`$port = $port3 *`$oldPort = 0 *HTTPS was not set up*stays on plain HTTP*Setup.ps1 -Https -Port $port3 again*") $r.text
     $c = Get-Content -Raw $f | ConvertFrom-Json
     Assert-Equal $c.port $port3 'the port is saved'; Assert-True ($c.PSObject.Properties.Name -notcontains 'https') 'HTTPS is not on'
@@ -6326,7 +6563,7 @@ Test-Case 'https: without administrator rights setup prints the command and chan
     Add-Access $app 'S-1-5-11' 'Modify'
     $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 1 $r.text
     Assert-True ($r.text -like '*-Https was not started*tools\lib\Https.ps1*-ProtectFolder first*does not undo a change*read the command*' -and $r.text -notlike '*New-SelfSignedCertificate*') $r.text
-    $r = Invoke-Setup $app $dir @('-Https', '-ProtectFolder'); Assert-Equal $r.code 0 $r.text
+    $r = Invoke-Setup $app $dir @('-Https', '-ProtectFolder'); Assert-Equal $r.code 1 $r.text
     Assert-True ($r.text -like '*Only you, SYSTEM*New-SelfSignedCertificate*HTTPS was not set up*') "with the folder closed first, setup goes on: $($r.text)"
 }
 Test-Case 'https: check and uninstall name every part that is there, from stand-in lists' {
@@ -6353,7 +6590,7 @@ Test-Case 'https: check and uninstall name every part that is there, from stand-
     $r = Invoke-Setup $app $dir @('-Uninstall')
     & $has $r "Not removed, because the config of this folder does not name it: the reservation for your account of https://localhost:$port/, https://127.0.0.1:$port/, https://[::1]:$port/.", $full, 'on all ports'
     & $not $r $wide, $narrow
-    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); Assert-Equal $r.code 0 $r.text
+    $r = Invoke-Setup $app $dir @('-Uninstall', '-RemoveHttpsLeftovers'); Assert-Equal $r.code 1 $r.text
     & $has $r 'HTTPS parts are still on this computer: the reservation for your account', $wide, 'Setup.ps1 -Uninstall -RemoveHttpsLeftovers again'
     & $not $r 'No HTTPS parts of the dashboard are left', 'stays on HTTPS'
     Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
@@ -6393,6 +6630,60 @@ Test-Case 'https: check and uninstall name every part that is there, from stand-
     Set-HttpsStandIn $app '' ''
     $r = Invoke-Setup $app $dir @('-Uninstall'); & $has $r 'Removed the HTTPS certificate'
     Assert-SetEqual (Get-Content -Raw $f | ConvertFrom-Json).PSObject.Properties.Name @('port') 'nothing of HTTPS in the config'
+}
+Test-Case 'setup: uninstall removes the HTTPS parts also when settings.json or config.local.json has comments' {
+    # Nothing of HTTPS is on the computer (stand-in lists), so uninstall only cleans the config and never asks for rights.
+    $app = New-AppCopy; $dir = New-TempDir; $f = Join-Path $app 'config.local.json'; $settings = Join-Path $dir 'settings.json'
+    Set-HttpsStandIn $app '' ''
+    $port = Get-FreePort; $thumb = 'AB' * 20; $on = @{ port = $port; https = $true; httpsThumbprint = $thumb } | ConvertTo-Json
+    $ours = "{ // mine`n `"statusLine`": { `"type`": `"command`", `"command`": `"pwsh -NoProfile -File \`"$((Join-Path $app 'tools\statusline.ps1').Replace('\', '/'))\`"`" },`n}"
+    [IO.File]::WriteAllText($f, $on, $Utf8); [IO.File]::WriteAllText($settings, $ours, $Utf8)
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*not plain JSON*Delete the "statusLine" entry by hand*Removed the HTTPS certificate*Not done: the status line entry.*') $r.text
+    Assert-SetEqual (Get-Content -Raw $f | ConvertFrom-Json).PSObject.Properties.Name @('port') 'HTTPS is off in the config'
+    Assert-Equal ([IO.File]::ReadAllText($settings)) $ours 'settings.json is unchanged'
+    # Comments, and no entry of ours: nothing is left to do.
+    foreach ($text in "{ // mine`n}", "{ `"statusLine`": { `"command`": `"my-line`" }, }") {
+        [IO.File]::WriteAllText($settings, $text, $Utf8)
+        $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-True ($r.code -eq 0 -and $r.text -like '*Done.*') "$text : $($r.text)"
+    }
+    # A file that is no JSON at all can hold the entry.
+    [IO.File]::WriteAllText($settings, '{ "statusLine": ', $Utf8)
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-True ($r.code -eq 1 -and $r.text -like '*Not done: the status line entry.*') $r.text
+    Remove-Item -LiteralPath $settings
+    # A comment in config.local.json: only the value of "https" changes, so the dashboard starts again and the comment stays.
+    [IO.File]::WriteAllText($f, "{ // mine`n  `"port`": $port,`n  `"https`": true,`n  `"httpsThumbprint`": `"$thumb`",`n}", $Utf8)
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 0 $r.text
+    Assert-True ($r.text -like '*Removed the HTTPS certificate*' -and $r.text -notlike '*were not removed*') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($f)) "{ // mine`n  `"port`": $port,`n  `"https`": false,`n  `"httpsThumbprint`": `"$thumb`",`n}" 'one value changed'
+    # Not clear which text is the setting: the file stays, and the message says what to delete.
+    $text = "{ // `"https`": true was my idea`n  `"port`": $port, `"https`": true }"
+    [IO.File]::WriteAllText($f, $text, $Utf8)
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*HTTPS parts are removed*config.local.json*Delete "https" and "httpsThumbprint" from it by hand*Not done: the HTTPS setting in config.local.json.*' -and $r.text -notlike '*were not removed*') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($f)) $text 'unchanged'
+}
+Test-Case 'setup: uninstall goes on when a task cannot be removed' {
+    $app = New-AppCopy; $dir = New-TempDir; $settings = Join-Path $dir 'settings.json'
+    $r = Invoke-Setup $app $dir @('-StatusLine'); Assert-Equal $r.code 0 $r.text
+    [IO.File]::AppendAllText((Join-Path $app 'tools\lib\Instance.ps1'), "`nfunction Get-ScheduledTask { @{ Actions = @(@{ Arguments = '-File `"$(Join-Path $app 'Start-Dashboard.ps1')`" -File `"$(Join-Path $app 'tools\Update-PlanReading.ps1')`"' }) } }`n")
+    foreach ($n in 'Register-StartupTask', 'Register-PlanReadingTask') { [IO.File]::WriteAllText((Join-Path $app "tools\$n.ps1"), "throw 'made-up reason $n'", $Utf8) }
+    $r = Invoke-Setup $app $dir @('-Uninstall'); Assert-Equal $r.code 1 $r.text
+    Assert-True ($r.text -like '*made-up reason Register-PlanReadingTask*made-up reason Register-StartupTask*Removed the status line entry*Not done: the task *plan reading*the task *') $r.text
+    Assert-Equal ([IO.File]::ReadAllText($settings).Trim()) '{}' 'the status line entry is gone'
+}
+Test-Case 'https: a port that cannot be used is refused before the step as administrator, with the reason' {
+    # Refused before anything is asked of Windows, so this changes nothing on any computer.
+    $dir = New-TempDir; $port = Get-FreePort; $app = New-AppCopy @{ port = $port }; $f = Join-Path $app 'config.local.json'
+    $before = [IO.File]::ReadAllText($f); $other = 'S-1-5-21-1111111111-2222222222-3333333333-1002'
+    foreach ($x in @((Get-ReservationText "https://localhost:$port/" $other), '', 'is reserved for another account'),
+        @((Get-ReservationText "https://+:$port/" $other), '', "has another address reservation: https://+:$port/"),
+        @('', (Get-BindingText $port ('CD' * 20) '{11111111-2222-3333-4444-555555555555}'), 'has a certificate binding of another program')) {
+        Set-HttpsStandIn $app $x[1] $x[0]
+        $r = Invoke-Setup $app $dir @('-Https'); Assert-Equal $r.code 1 $r.text
+        Assert-True ($r.text.Contains($x[2]) -and $r.text -like '*Choose another port*' -and $r.text -notlike '*New-SelfSignedCertificate*' -and $r.text -notlike '*opened as administrator*') $r.text
+        Assert-Equal ([IO.File]::ReadAllText($f)) $before 'the config is unchanged'
+    }
 }
 Test-Case 'startup task: with HTTPS not complete, -Restart and -Start start nothing and say what to do' {
     . (Join-Path $RepoRoot 'tools\lib\Https.ps1')
