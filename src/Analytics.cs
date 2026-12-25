@@ -257,8 +257,11 @@ namespace CcDash
 
         /// <summary>One gauge per model window. Value: this computer's steps whose model id holds the first word of the
         /// window's name (Fable: claude-fable-*), in the week before the reset. A window whose reset has passed has no
-        /// current %. One with no known reset (0: /usage text the job could not read) keeps its % but has no value.</summary>
-        List<object> ModelSummaries(long now)
+        /// current %. One with no known reset (0: /usage text the job could not read) keeps its % but has no value.
+        /// listBudgetUsd: what the whole limit is worth at list prices, from the value and the % at the reading. It needs no
+        /// Fable weight, because all use in the window is of one model. dropped: a % fell with no recorded reset (PlanDrop).
+        /// Then the value may hold use from before a reset that the % leaves out, so the worth is not known.</summary>
+        List<object> ModelSummaries(long now, bool dropped)
         {
             var m = ReadModelLimits();
             var list = new List<object>();
@@ -269,7 +272,7 @@ namespace CcDash
                 bool current = !known || w.ResetsAt > now;
                 long start = known ? w.ResetsAt - WeekMs : 0;
                 string key = w.Name.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0];
-                double value = 0, since = 0;
+                double value = 0, since = 0, planValue = 0, planAtReading = 0; // the last two at the plan rates
                 // A recorded limit reset clears this window too. After the reading, its % is from before the reset: 0 until the next one.
                 long reset = current && known ? ResetIn(start, Math.Min(now, w.ResetsAt)) : 0;
                 bool resetAfterReading = reset > m.CapturedAt;
@@ -280,12 +283,15 @@ namespace CcDash
                     {
                         if (s.Model == null || s.Model.IndexOf(key, StringComparison.OrdinalIgnoreCase) < 0) continue;
                         double v = S.Value(s);
-                        value += v;
-                        if (s.Ts >= sinceFrom) since += v;
+                        double pv = v * C.PlanRateAt(s.Ts);
+                        value += v; planValue += pv;
+                        if (s.Ts >= sinceFrom) since += v; else planAtReading += pv;
                     }
                 }
+                double budget = !dropped && !resetAfterReading && w.UsedPct >= MinPctForBudget ? planAtReading / (w.UsedPct / 100) : 0;
                 list.Add(new
                 {
+                    listBudgetUsd = budget > 0 ? Math.Round(ListBudget(budget, value, planValue, value, now, w.ResetsAt), 2) : (double?)null,
                     name = w.Name, current, resetKnown = known, start, end = w.ResetsAt, planPct = resetAfterReading ? 0 : w.UsedPct, capturedAt = m.CapturedAt,
                     valueUsd = Math.Round(value, 4), sinceUsd = Math.Round(since, 4), resetAt = reset, resetAfterReading
                 });
@@ -577,7 +583,27 @@ namespace CcDash
         /// <summary>A step's weight in the plan's % math: list value, times FableWeight for Fable, times the plan rate at
         /// its time (planRates). The plan limits count Fable faster per list-price dollar than other models. Budgets are
         /// in these weighted dollars; the page still shows the plain list value.</summary>
-        double PlanValue(Step s) => S.Value(s) * (IsFableModel(s.Model) ? C.FableWeight : 1) * C.PlanRateAt(s.Ts);
+        double PlanValue(Step s) => S.Value(s) * ModelWeight(s) * C.PlanRateAt(s.Ts);
+        double ModelWeight(Step s) => IsFableModel(s.Model) ? C.FableWeight : 1;
+
+        /// <summary>The plan rate over a time range: the average by time.</summary>
+        double AverageRate(long from, long to)
+        {
+            if (to <= from) return C.PlanRateAt(from);
+            double sum = to - from;
+            foreach (var p in C.PlanRates) sum += Math.Max(0, Math.Min(to, p.To) - Math.Max(from, p.From)) * (p.Rate - 1);
+            return sum / (to - from);
+        }
+
+        /// <summary>What a whole window is worth at list prices: the value so far, and what is left of the budget with the
+        /// same share of Fable as so far, at the plan rates of the time that is left.</summary>
+        double ListBudget(double budget, double value, double planValue, double modelValue, long now, long end)
+        {
+            // The budget is used up: there is nothing left to convert.
+            if (planValue >= budget) return value * budget / planValue;
+            double weight = value > 0 ? modelValue / value : 1;
+            return value + (budget - planValue) / (weight * AverageRate(now, end));
+        }
 
         // ---------- recorded limit resets (data/plan-resets.json, written from the page) ----------
         // A plan can offer a one-time reset that clears the five-hour and weekly use (Fable included) without moving the
@@ -708,7 +734,8 @@ namespace CcDash
             long countFrom = Math.Max(start, reset), sinceFrom = resetAfterReading ? reset : capturedAt;
 
             // value and since: plain list value, shown on the page. planValue and planSince: weighted, for the % math.
-            double value = 0, planValue = 0, weighted = 0, since = 0, planSince = 0; long raw = 0, steps = 0;
+            // modelValue: the list value with the Fable weight, without the plan rates.
+            double value = 0, planValue = 0, modelValue = 0, weighted = 0, since = 0, planSince = 0; long raw = 0, steps = 0;
             bool hasFable = false, rated = false; // what made the plan value differ from the list value, for the tooltip
             if (active)
             {
@@ -717,7 +744,7 @@ namespace CcDash
                     hasFable |= IsFableModel(s.Model);
                     rated |= C.PlanRateAt(s.Ts) != 1;
                     double v = S.Value(s), pv = PlanValue(s);
-                    value += v; planValue += pv; weighted += Store.Weighted(s); raw += s.Raw; steps++;
+                    value += v; planValue += pv; modelValue += v * ModelWeight(s); weighted += Store.Weighted(s); raw += s.Raw; steps++;
                     if (s.Ts >= sinceFrom) { since += v; planSince += pv; }
                 }
             }
@@ -737,6 +764,7 @@ namespace CcDash
             {
                 active, start, end, valueUsd = Math.Round(value, 4), planValueUsd = Math.Round(planValue, 4), weighted = Math.Round(weighted), raw, steps,
                 budgetUsd = budget.HasValue ? Math.Round(budget.Value, 2) : (double?)null,
+                listBudgetUsd = budget.HasValue ? Math.Round(ListBudget(budget.Value, value, planValue, modelValue, now, end), 2) : (double?)null,
                 budgetSource = implied.HasValue ? "plan" : budget.HasValue ? "config" : null,
                 pct = pct.HasValue ? Math.Round(pct.Value, 1) : (double?)null,
                 source = real ? "plan" : "estimate",
@@ -1081,7 +1109,7 @@ namespace CcDash
                     weekly = WindowSummary(plan?.Week, WeekMs, week.start, week.end, true, mem.WeekBudgetUsd, C.WeeklyBudgetUsd, now),
                     planDrop = drop == null ? null : new { weekly = drop.Weekly, from = drop.From, to = drop.To, fromPct = drop.FromPct, toPct = drop.ToPct, suggestedAt = drop.SuggestedAt },
                     weeklyAnchorSet = mem.WeekAnchor > 0 || J.ParseTs(C.WeeklyResetAnchorUtc) > 0 || (plan?.Week != null && plan.Week.ResetsAt > now),
-                    models = ModelSummaries(now),
+                    models = ModelSummaries(now, drop != null),
                     fableWeight = C.FableWeight,
                     // Recorded limit resets of the last 7 days, so the page can offer to remove one.
                     planResets = PlanResets().Where(t => t > now - WeekMs).ToList()

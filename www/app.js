@@ -616,16 +616,19 @@
       : 'resets ' + WDAYS[new Date(w.end).getDay()] + ' ' + hhmm(w.end);
     var real = w.source === 'plan';
     var hasBudget = isNum(w.budgetUsd);
-    // The % math counts Fable at fableWeight x its list value. The amount shown stays the plain list value, so a budget
-    // next to it would not match: it moves to the tooltip when Fable is in the window.
+    // The % math counts Fable at fableWeight x its list value, and use in a promotion at its rate. The amount shown stays
+    // the plain list value, so the budget next to it is the one at list prices ("~"). The tooltip has the weighted one.
     var weighted = isNum(w.planValueUsd) && Math.abs(w.planValueUsd - num(w.valueUsd)) >= 0.005;
     var rate = isNum(w.rate) && w.rate !== 1 ? w.rate : null;
+    var converted = hasBudget && isNum(w.listBudgetUsd) && Math.abs(w.listBudgetUsd - w.budgetUsd) >= 0.005;
+    var most = converted ? '~$' + fmtInt(w.listBudgetUsd) : hasBudget ? fmtUsd(w.budgetUsd) : '';
     var reset = num(w.resetAt) > 0;
     var tip = 'Value in this window at API list prices' + (reset ? ', from the limit reset at ' + hhmm(w.resetAt) + ' on' : '') + '.' +
       (weighted ? (w.hasFable ? ' The % counts Fable at ' + fableWeight + '\u00d7 per $ (fableWeight in config.local.json): the plan uses its limits faster for it.' : '') +
-        (w.rated ? ' The % counts use in a promotion range at its rate (planRates in config.local.json).' : '') +
-        ' Weighted value ' + fmtUsd(w.planValueUsd) + (hasBudget ? ' of a ' + fmtUsd(w.budgetUsd) + ' budget' : '') + '.' : '') +
-      (rate ? ' The plan counts use at ' + rate + '\u00d7 until ' + WDAYS[new Date(w.rateUntil).getDay()] + ' ' + hhmm(w.rateUntil) + '.' : '');
+        (w.rated ? ' The % counts use in a promotion range at its rate (planRates in config.local.json).' : '') : '') +
+      (weighted || converted ? ' Weighted value ' + fmtUsd(w.planValueUsd) + (hasBudget ? ' of a ' + fmtUsd(w.budgetUsd) + ' budget' : '') + '.' : '') +
+      (rate ? ' The plan counts use at ' + rate + '\u00d7 until ' + WDAYS[new Date(w.rateUntil).getDay()] + ' ' + hhmm(w.rateUntil) + '.' : '') +
+      (converted ? ' ' + most + ' is about what the whole window is worth at list prices' + (w.hasFable ? ', with the same share of Fable as so far.' : '.') : '');
     if (w.pct !== null && w.pct !== undefined && (hasBudget || real)) {
       var p = num(w.pct);
       var afterReset = real && w.resetAfterReading === true;
@@ -646,7 +649,7 @@
         : 'Estimate: value as a percent of ' + budgetNote + '. Real readings come from the plan reading task or the status line script (docs/plan-gauges.md).';
       return {
         pct: (real && !afterReset ? '' : '~') + fmtPct(p, p < 10 ? 1 : 0) + (capped ? '+' : ''), tone: p >= 90 ? 'danger' : p >= 75 ? 'warn' : '',
-        val: fmtUsd(w.valueUsd) + (hasBudget && !weighted ? ' / ' + fmtUsd(w.budgetUsd) : ''),
+        val: fmtUsd(w.valueUsd) + (hasBudget ? ' / ' + most : ''),
         fill: Math.min(100, Math.max(0, p)), tick: anchorOk ? Math.round(elapsed * 1000) / 10 : null,
         foot: resets + (pace ? ', ' + pace : '') + (afterReset ? ', since reset' : real ? '' : ', estimate') + (rate ? ', ' + rate + '\u00d7 rate' : ''),
         title: tip + ' ' + how +
@@ -683,16 +686,18 @@
     // An old reading (the job stopped, or /usage changed) says how old it is.
     var age = now - w.capturedAt;
     var afterReset = w.resetAfterReading === true;
+    var most = isNum(w.listBudgetUsd) ? '~$' + fmtInt(w.listBudgetUsd) : '';
     var read = afterReset ? 'reset ' + hhmm(w.resetAt) : age > 3 * 3600000 ? 'read ' + fmtDur(age) + ' ago' : 'read ' + hhmm(w.capturedAt);
     if (afterReset) {
       tip += ' You used the limit reset at ' + hhmm(w.resetAt) + ', after the last reading (' + hhmm(w.capturedAt) + '): the % shows 0 until the next one.';
     }
     return {
       label: label, pct: fmtPct(p, p < 10 ? 1 : 0), tone: p >= 90 ? 'danger' : p >= 75 ? 'warn' : '',
-      val: known ? fmtUsd(w.valueUsd) : '', fill: Math.min(100, Math.max(0, p)), tick: known ? Math.round(elapsed * 1000) / 10 : null,
+      val: known ? fmtUsd(w.valueUsd) + (most ? ' / ' + most : '') : '', fill: Math.min(100, Math.max(0, p)), tick: known ? Math.round(elapsed * 1000) / 10 : null,
       foot: (known ? 'resets ' + WDAYS[new Date(w.end).getDay()] + ' ' + hhmm(w.end) : 'reset time unknown') + ', ' + read + since,
       title: tip + (afterReset ? '' : ' The plan reported ' + fmtPct(p, 1) + ' at ' + hhmm(w.capturedAt) + '.') + ' The amount is the value of ' + w.name +
         ' steps on this computer in this window at API list prices' + (since ? '; use since the reading is not in the %.' : '.') +
+        (most ? ' ' + most + ' is about what the whole limit is worth at list prices, worked out from the last reading.' : '') +
         ' The tick marks an even pace: the share of the window that has passed.'
     };
   }

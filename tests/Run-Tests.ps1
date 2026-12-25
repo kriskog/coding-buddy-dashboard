@@ -1214,6 +1214,9 @@ Test-Case 'live: per-model weekly limits from ratelimits-models.json' {
     # All steps have the same size: f2 is the one Fable step since the reading, f1 and f2 are in the window.
     Assert-True ($m[0].sinceUsd -gt 0) 'Fable value since the reading'
     Assert-Near $m[0].valueUsd (2 * $m[0].sinceUsd) 'only Fable steps inside the window'
+    Assert-Near $m[0].listBudgetUsd (8 / 0.6) 'the whole limit: $8 at the reading of 60 %' 0.01
+    Assert-Equal $m[2].listBudgetUsd $null 'no use of the model before the reading: not known'
+    Assert-Equal $m[3].listBudgetUsd $null 'unknown reset: not known'
     Assert-Equal $m[1].current $false 'a window whose reset has passed is not current'; Assert-Equal $m[1].valueUsd 0 'no value for it'
     [IO.File]::WriteAllText((Join-Path $e.DataDir 'ratelimits-models.json'), '{', $Utf8)
     Assert-Equal @((ConvertTo-Plain $a.Live()).windows.models).Count 4 'bad JSON keeps the last good reading'
@@ -1316,6 +1319,53 @@ Test-Case 'plan rate: use in a rate range counts at that rate in the % math and 
     Assert-Near $f.rate 0.5 'current rate sent to the page'; Assert-True ($f.rateUntil -gt $now) 'with its end'
     Assert-Equal $f.rated $true 'the window holds rated use'; Assert-Equal $f.hasFable $false 'and no Fable'
 }
+Test-Case 'plan rate: the budget at list prices takes the rates of the time that is left, and the share of Fable so far' {
+    $now = Get-NowMs
+    # The window ends in 2 hours. Each case: the steps (hours ago, model), the rate ranges (hours from now, rate), the result.
+    # A step has a list value of $4, for Fable $8. The budget in the config is $100.
+    $cases = @(
+        @('no rates, no Fable', @(, @(1, 'claude-opus-5-5')), @(), 100),
+        @('Fable only', @(, @(1, 'claude-fable-5-2')), @(), 40),
+        @('half rate all the time', @(, @(1, 'claude-opus-5-5')), @(, @(-9, 9, 0.5)), 200),
+        # $4 + ($100 - $2) at the usual rate.
+        @('half rate that is over', @(, @(2, 'claude-opus-5-5')), @(, @(-9, -1, 0.5)), 102),
+        # $4 + ($100 - $2) / 0.75: half rate in the first of the last two hours.
+        @('half rate that ends in the window', @(, @(1, 'claude-opus-5-5')), @(, @(-9, 1, 0.5)), (4 + 98 / 0.75)),
+        # $12 + ($100 - $12) / (2 x 0.5): $4, and $8 for Fable at 2.5, so $24 for $12.
+        @('Fable and half rate', @(@(1, 'claude-opus-5-5'), @(1, 'claude-fable-5-2')), @(, @(-9, 9, 0.5)), 100)
+    )
+    foreach ($c in $cases) {
+        $e = New-TestEnv -FiveHourBudget 100
+        if ($c[2].Count) { Set-PlanRates $e @($c[2] | ForEach-Object { @{ from = (Get-Iso ($now + $_[0] * $MS_HOUR)); to = (Get-Iso ($now + $_[1] * $MS_HOUR)); rate = $_[2] } }) }
+        $i = 0
+        Add-Lines (Get-TranscriptPath $e 'S1') @($c[1] | ForEach-Object { $i++; New-InputStep ($now - $_[0] * $MS_HOUR) "lb$i" $_[1] })
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        # Under 5 %: the budget is the one in the config.
+        Write-PlanLimits $e ($now - $MS_MIN) @{ usedPct = 1; resetsAt = $now + 2 * $MS_HOUR } $null
+        $f = (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live())).windows.fiveHour
+        Assert-Equal $f.budgetSource 'config' "fixture: $($c[0])"
+        Assert-Near $f.listBudgetUsd $c[3] $c[0] 0.1
+    }
+}
+Test-Case 'plan rate: the maximum of a per-model gauge takes the plan rates too, and needs a reading of 5 %' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    # Half rate up to one day before the reset, which is in 3 days.
+    Set-PlanRates $e @(@{ from = (Get-Iso ($now - 9 * $MS_DAY)); to = (Get-Iso ($now + 2 * $MS_DAY)); rate = 0.5 })
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-InputStep ($now - $MS_DAY) 'pm1' 'claude-fable-5-2'), (New-InputStep ($now - $MS_MIN) 'pm2' 'claude-fable-5-2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $a = [CcDash.Analytics]::new($s)
+    $read = { param($Pct) Write-ModelLimits $e ($now - $MS_HOUR) @(, [ordered]@{ name = 'Fable'; usedPct = $Pct; resetsAt = $now + 3 * $MS_DAY }); @((ConvertTo-Plain $a.Live()).windows.models)[0] }
+    # $4 of the plan at 10 %: $40. Used: $16 at list prices, $8 of the plan. The other $32 are at 2/3 (two days of 0.5, one of 1).
+    Assert-Near (& $read 10).listBudgetUsd (16 + 32 / (2 / 3)) 'maximum' 0.01
+    Assert-Equal (& $read 4).listBudgetUsd $null 'under 5 %: too coarse'
+    # The weekly % fell, and no reset is recorded: the value holds use from before it, the 10 % does not.
+    $end = $now + 3 * $MS_DAY
+    Write-PlanLimits $e ($now - $MS_HOUR) $null @{ usedPct = 8; resetsAt = $end }
+    Write-ModelLimits $e ($now - $MS_HOUR) @(, [ordered]@{ name = 'Fable'; usedPct = 10; resetsAt = $end }) @{ sevenDay = @{ usedPct = 70; resetsAt = $end; capturedAt = $now - 3 * $MS_HOUR } }
+    $w = (ConvertTo-Plain $a.Live()).windows
+    Assert-True ($null -ne $w.planDrop) 'fixture: a fall'; Assert-Equal @($w.models)[0].listBudgetUsd $null 'not known until the reset is recorded'
+}
 Test-Case 'plan rate: a range that has not started yet keeps the learned budgets' {
     $e = New-TestEnv
     [void][IO.Directory]::CreateDirectory($e.DataDir)
@@ -1381,7 +1431,7 @@ Test-Case 'plan reset: a reset after the reading counts from it, without the rea
     Assert-Near $f.valueUsd 12 'value since the reset only'; Assert-Near $f.pct 60 '($4 + 2.5 x $8) / $40, without the 10 %'
     $mg = @($r.windows.models)[0]
     Assert-Equal $mg.planPct 0 'Fable gauge: the old % is gone'; Assert-Equal $mg.resetAfterReading $true 'flagged'
-    Assert-Near $mg.valueUsd 8 'Fable value since the reset'
+    Assert-Near $mg.valueUsd 8 'Fable value since the reset'; Assert-Equal $mg.listBudgetUsd $null 'no maximum until the next reading'
 }
 Test-Case 'plan drop: a lower /usage weekly % in the same window is a suggested reset, not a reading' {
     $e = New-TestEnv
@@ -9169,6 +9219,23 @@ assert.ok(/, estimate$/.test(five({ source: 'estimate' }).foot));
 assert.strictEqual(five({ resetAfterReading: true, resetAt: clock, pct: 5 }).pct, '~5.0%');
 assert.strictEqual(five({ pct: 100, capped: true, sinceUsd: 2 }).pct, '100%+');
 assert.strictEqual([74, 75, 89, 90].map(function (p) { return five({ pct: p }).tone; }).join(), ',warn,warn,danger');
+// The plan counts the use at another rate (promotion, Fable): the budget next to the value is at list prices too.
+m = five({ planValueUsd: 1.5, rate: 0.5, rateUntil: clock + HOUR, budgetUsd: 180, listBudgetUsd: 360, rated: true });
+assert.strictEqual(m.val, '$3.00 / ~$360');
+assert.ok(/Weighted value \$1\.50 of a \$180\.00 budget\./.test(m.title) && / ~\$360 is about what the whole window is worth/.test(m.title), m.title);
+assert.strictEqual(five({ planValueUsd: 7.5, hasFable: true, budgetUsd: 1000, listBudgetUsd: 400 }).val, '$3.00 / ~$400', 'Fable, no promotion');
+assert.ok(/with the same share of Fable as so far/.test(five({ planValueUsd: 7.5, hasFable: true, budgetUsd: 1000, listBudgetUsd: 400 }).title));
+m = five({ valueUsd: 0, planValueUsd: 0, rate: 0.5, rateUntil: clock + HOUR, budgetUsd: 180, listBudgetUsd: 360 });
+assert.ok(m.val === '$0 / ~$360' && /Weighted value \$0 of a \$180\.00 budget\./.test(m.title), 'no use yet: ' + m.title);
+assert.strictEqual(five({ listBudgetUsd: 10 }).val, '$3.00 / $10.00', 'nothing to convert');
+assert.strictEqual(five({ planValueUsd: 1.5, rate: 0.5, budgetUsd: null }).val, '$3.00', 'no budget');
+// A per-model gauge.
+function fable(more) {
+  return modelGaugeModel(Object.assign({ name: 'Fable', current: true, resetKnown: true, start: clock - DAY, end: clock + 6 * DAY, planPct: 20, capturedAt: clock, valueUsd: 80, sinceUsd: 0 }, more));
+}
+assert.strictEqual(fable({ listBudgetUsd: 400.12 }).val, '$80.00 / ~$400');
+assert.ok(/ ~\$400 is about what the whole limit is worth/.test(fable({ listBudgetUsd: 400.12 }).title));
+assert.strictEqual(fable({ listBudgetUsd: null }).val, '$80.00');
 // The time of a limit reset: the nearest day in the range, never a time after the range.
 function at(d, hh, mm) { return new Date(2026, 2, d, hh, mm).getTime(); }
 assert.strictEqual(parseTimeIn('11:00', at(8, 10, 0), at(10, 9, 0), at(9, 12, 0)), at(9, 11, 0));
