@@ -219,21 +219,21 @@ function Write-Session([string]$sid, $proj, [long]$start, [int]$steps, [string]$
     return @{ file = $file; end = $ts; ctx = $ctx }
 }
 
-# Past sessions: about two a day over 30 days, more on weekdays.
+# Past sessions: about four a day over 30 days, more on weekdays.
 for ($d = 30; $d -ge 1; $d--) {
     $dayStart = $now - $d * $DAY
-    $count = if (([DateTimeOffset]::FromUnixTimeMilliseconds($dayStart).DayOfWeek) -in 'Saturday', 'Sunday') { $rnd.Next(2) } else { 1 + $rnd.Next(3) }
+    $count = if (([DateTimeOffset]::FromUnixTimeMilliseconds($dayStart).DayOfWeek) -in 'Saturday', 'Sunday') { $rnd.Next(3) } else { 3 + $rnd.Next(4) }
     for ($k = 0; $k -lt $count; $k++) {
         $p = Get-Pick $projects
         $start = $dayStart + (8 + $rnd.Next(10)) * $HOUR + $rnd.Next(60) * $MIN
         $title = if ($rnd.Next(3) -gt 0) { Get-Pick $prompts[$p.name] } else { $null }
-        [void](Write-Session ([guid]::NewGuid().ToString()) $p $start (15 + $rnd.Next(70)) (Get-Pick $models) $title (Get-Pick @('cli', 'cli', 'claude-desktop')) ($rnd.Next(4) -eq 0))
+        [void](Write-Session ([guid]::NewGuid().ToString()) $p $start (100 + $rnd.Next(250)) (Get-Pick $models) $title (Get-Pick @('cli', 'cli', 'claude-desktop')) ($rnd.Next(4) -eq 0))
     }
 }
 # Today: a few ended sessions, then three live ones.
-foreach ($h in 7, 5, 3) {
+foreach ($h in 7, 5, 4, 3, 2) {
     $p = Get-Pick $projects
-    [void](Write-Session ([guid]::NewGuid().ToString()) $p ($now - $h * $HOUR) (20 + $rnd.Next(40)) 'claude-opus-5-6' (Get-Pick $prompts[$p.name]) 'cli' $true)
+    [void](Write-Session ([guid]::NewGuid().ToString()) $p ($now - $h * $HOUR) (100 + $rnd.Next(100)) 'claude-opus-5-6' (Get-Pick $prompts[$p.name]) 'cli' $true)
 }
 $live = @(
     @{ sid = [guid]::NewGuid().ToString(); proj = $projects[0]; status = 'busy'; title = 'Add rate limiting to the token endpoint'; ago = 70 }
@@ -247,13 +247,18 @@ foreach ($l in $live) {
 }
 
 # ---------- plan readings ----------
-$weekReset = $now + 2 * $DAY + 5 * $HOUR
-$rl = [ordered]@{ capturedAt = $now - 12 * $MIN
-    fiveHour = [ordered]@{ usedPct = 41; resetsAt = $now + 2 * $HOUR + 20 * $MIN; capturedAt = $now - 12 * $MIN }
-    sevenDay = [ordered]@{ usedPct = 58; resetsAt = $weekReset; capturedAt = $now - 12 * $MIN } }
-[IO.File]::WriteAllText((Join-Path $data 'ratelimits.json'), (ConvertTo-Line $rl), $utf8)
-$modelLimits = [ordered]@{ capturedAt = $now - 30 * $MIN; windows = @([ordered]@{ name = 'Fable'; usedPct = 27; resetsAt = $weekReset }) }
-[IO.File]::WriteAllText((Join-Path $data 'ratelimits-models.json'), (ConvertTo-Line $modelLimits), $utf8)
+# The percentages come from the made-up use and budgets of about the size of a Max plan. So the maximum on each gauge
+# is realistic on any day. Fable may take half of the week.
+function Write-PlanReading([double]$FivePct, [double]$WeekPct, [double]$FablePct) {
+    $at = $now - 12 * $MIN; $weekReset = $now + 2 * $DAY + 5 * $HOUR
+    $rl = [ordered]@{ capturedAt = $at
+        fiveHour = [ordered]@{ usedPct = $FivePct; resetsAt = $now + 2 * $HOUR + 20 * $MIN; capturedAt = $at }
+        sevenDay = [ordered]@{ usedPct = $WeekPct; resetsAt = $weekReset; capturedAt = $at } }
+    [IO.File]::WriteAllText((Join-Path $data 'ratelimits.json'), (ConvertTo-Line $rl), $utf8)
+    $modelLimits = [ordered]@{ capturedAt = $at; windows = @([ordered]@{ name = 'Fable'; usedPct = $FablePct; resetsAt = $weekReset }) }
+    [IO.File]::WriteAllText((Join-Path $data 'ratelimits-models.json'), (ConvertTo-Line $modelLimits), $utf8)
+}
+function Get-Percent([double]$Used, [double]$Budget) { [Math]::Clamp([Math]::Round(100 * $Used / $Budget), 5, 95) }
 
 # ---------- live sessions: a hidden placeholder process stands in for Claude Code ----------
 $psi = [Diagnostics.ProcessStartInfo]::new('pwsh', '-NoProfile -NonInteractive -Command Start-Sleep 86400')
@@ -281,6 +286,12 @@ try {
     $config = [CcDash.Config]::FromJson(($cfg | ConvertTo-Json -Depth 5))
     $store = [CcDash.Store]::new($config, [CcDash.Pricing]::Load($config.PricingPath))
     $store.Load(); [void]$store.Scan()
+    # A first reading of 50 %: the use up to it is then half of the budget that the dashboard works out.
+    Write-PlanReading 50 50 50
+    $w = [CcDash.Analytics]::new($store).Live().windows
+    Remove-Item -LiteralPath (Join-Path $data 'plan-memory.json') -ErrorAction SilentlyContinue
+    $fable = @($w.models)[0]
+    Write-PlanReading (Get-Percent ($w.fiveHour.budgetUsd / 2) 180) (Get-Percent ($w.weekly.budgetUsd / 2) 1250) (Get-Percent ($fable.valueUsd - $fable.sinceUsd) 250)
     $server = [CcDash.Server]::new($store, [CcDash.Analytics]::new($store))
     $server.Start()
     Write-Host "Demo dashboard on $($server.BaseUrl) (data in $Root). Ctrl+C to stop."

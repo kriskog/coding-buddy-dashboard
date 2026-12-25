@@ -11,7 +11,7 @@
 ## Highlights
 
 - **Live sessions.** Status, model, tokens per minute, context size and estimated value of each Claude Code session on the computer.
-- **Plan gauges.** The 5-hour and weekly limits in percent, read from Claude Code's own `/usage`.
+- **Plan gauges.** The 5-hour and weekly limits, and the weekly limits per model, in percent and in estimated value. The percentages come from Claude Code's own `/usage`.
 - **Changes.** What a session changed, file by file.
 - **Activity feed.** Prompts, replies and tool calls of the last 2 hours, with common secret formats masked.
 - **Reports.** One period, or two side by side, by day, model, project and tool. Export as a single HTML file.
