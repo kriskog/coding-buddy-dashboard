@@ -312,6 +312,8 @@ namespace CcDash
         public long Ts;
         public string Sid, Key, File;
         public char K;
+        /// <summary>An edit: the lines added and removed. A prompt: Add is the number of characters a person wrote, and Del is 1
+        /// when they were counted (0: a row from an older version whose transcript is gone).</summary>
         public int Add, Del;
         public bool Agent;
         /// <summary>As Step.Folder.</summary>
@@ -1041,8 +1043,8 @@ namespace CcDash
 
         /// <summary>Bump when the ingest counts something new in lines it has already read. Steps and events are keyed, so a second
         /// read only adds what is missing. Version 2: notebook edits, and edits without a patch. Version 3: edits of subagents, prompts
-        /// typed while Claude worked, and the session of copied subagent transcripts.</summary>
-        public const int StateVersion = 3;
+        /// typed while Claude worked, and the session of copied subagent transcripts. Version 4: the length of prompts.</summary>
+        public const int StateVersion = 4;
 
         /// <summary>Appends rows; if a crash left a torn last row (no newline), starts on a fresh line.</summary>
         static void AppendRows(string path, string rows)
@@ -1131,11 +1133,16 @@ namespace CcDash
             if (Events.TryGetValue(e.Key, out var old))
             {
                 bool moved = old.Sid != e.Sid && Owns(e.Sid, e.Agent, e.Folder, old.Sid, old.Agent);
-                if (!moved) return;
+                bool measured = e.K == 'p' && old.K == 'p' && e.Del > old.Del;   // a row from before version 4 of the state has no length
+                if (!moved && !measured) return;
                 // In the file, the last row of an event counts.
-                old.Sid = e.Sid;
-                if (old.Ts != e.Ts) { old.Ts = e.Ts; _evList = null; }
-                _lastPrompts = null;
+                if (measured) { old.Add = e.Add; old.Del = e.Del; }
+                if (moved)
+                {
+                    old.Sid = e.Sid;
+                    if (old.Ts != e.Ts) { old.Ts = e.Ts; _evList = null; }
+                    _lastPrompts = null;
+                }
                 _newEvents.Add(old);
                 return;
             }
@@ -1709,6 +1716,41 @@ namespace CcDash
             return found;
         }
 
+        /// <summary>
+        /// The number of characters that a person wrote or pasted in a prompt: all its text, without the notes that Claude Code adds
+        /// to it. 0 for a prompt that a program sent, such as a run of "claude -p". content: of the message or the attachment.
+        /// </summary>
+        static int TypedLength(JsonElement content, JsonElement origin, string entrypoint)
+        {
+            // Older versions of Claude Code write no origin.
+            bool person = origin.ValueKind == JsonValueKind.Object ? J.Str(origin, "kind") == "human" : !IsScript(entrypoint);
+            if (!person) return 0;
+            if (content.ValueKind == JsonValueKind.String) return LengthWithoutNotes(J.Text(content));
+            if (content.ValueKind != JsonValueKind.Array) return 0;
+            long n = 0;
+            foreach (var b in content.EnumerateArray()) if (J.Str(b, "type") == "text") n += LengthWithoutNotes(J.Str(b, "text"));
+            return (int)Math.Min(n, int.MaxValue);
+        }
+
+        /// <summary>True for the entrypoint of a run of "claude -p" or of a program that uses the SDK.</summary>
+        public static bool IsScript(string entrypoint) => entrypoint != null && entrypoint.StartsWith("sdk", StringComparison.Ordinal);
+
+        // The notes of Claude Code in a prompt: reminders, and what is open or selected in an editor.
+        static readonly Regex Note = new Regex(@"<(system-reminder|ide_[a-z_]+)(\s[^>]*)?>.*?</\1>", RegexOptions.CultureInvariant | RegexOptions.Singleline);
+
+        static int LengthWithoutNotes(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            int n = 0, at = 0;
+            for (var m = Note.Match(s); m.Success; m = m.NextMatch())
+            {
+                n += s.AsSpan(at, m.Index - at).Trim().Length;
+                at = m.Index + m.Length;
+            }
+            // What is left can be the text of a command, which nobody typed as a message.
+            return at == 0 && !IsPrompt(s) ? 0 : n + s.AsSpan(at).Trim().Length;
+        }
+
         static bool IsPrompt(string s)
         {
             if (string.IsNullOrWhiteSpace(s)) return false;
@@ -1788,7 +1830,7 @@ namespace CcDash
             {
                 // Compaction summaries are written as user lines but are not prompts.
                 if (!agent && !J.Bool(r, "isMeta") && !J.Bool(r, "isCompactSummary") && uuid != null && PromptText(umsg) != null)
-                    AddEvent(new Ev { Ts = ts, Sid = sid, K = 'p', Key = uuid, Agent = agent });
+                    AddEvent(NewPrompt(ts, sid, uuid, umsg.GetProperty("content"), r, r));
 
                 var ed = uuid == null ? null : FileEdit.Read(r) ?? (subagentFile ? CallsOf(path).Finish(r, umsg, path) : null);
                 if (ed != null) AddEvent(new Ev { Ts = ts, Sid = sid, K = 'e', Key = uuid + ":e", Add = ed.Add, Del = ed.Del, File = ed.File, Agent = agent, Folder = folder });
@@ -1797,12 +1839,20 @@ namespace CcDash
 
             if (type == "attachment")
             {
-                if (!agent && uuid != null && QueuedPrompt(r) != null) AddEvent(new Ev { Ts = ts, Sid = sid, K = 'p', Key = uuid, Agent = agent });
+                if (!agent && uuid != null && QueuedPrompt(r) != null && J.Obj(r, "attachment", out var at))
+                    AddEvent(NewPrompt(ts, sid, uuid, at.GetProperty("prompt"), at, r));
                 return;
             }
 
             if (type == "system" && J.Str(r, "subtype") == "compact_boundary" && uuid != null)
                 AddEvent(new Ev { Ts = ts, Sid = sid, K = 'c', Key = uuid, Agent = agent, Folder = folder });
+        }
+
+        /// <summary>source: the object that can have the origin. line: the whole transcript line.</summary>
+        static Ev NewPrompt(long ts, string sid, string uuid, JsonElement content, JsonElement source, JsonElement line)
+        {
+            source.TryGetProperty("origin", out var origin);
+            return new Ev { Ts = ts, Sid = sid, K = 'p', Key = uuid, Add = TypedLength(content, origin, J.Str(line, "entrypoint")), Del = 1 };
         }
 
         public static string ShortTool(string name)

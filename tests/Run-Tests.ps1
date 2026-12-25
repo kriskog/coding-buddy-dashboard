@@ -902,6 +902,7 @@ Test-Case 'report: totals without split (sums, steps, sessions, prompts, tools, 
     Assert-Equal $p.uncachedInput 100000 'uncached input'
     Assert-Equal $p.output 500000 'output'
     Assert-Equal ($p.cacheRead + $p.cacheWrite + $p.uncachedInput + $p.output) $p.raw 'categories add up to raw'
+    Assert-Equal $p.inputTotal 11100000 'total input'; Assert-Equal $p.typedMissing 0 'all prompts measured'
     Assert-Equal $p.sessions 3 'sessions'; Assert-Equal $r.sessionsTotal 3 'sessionsTotal'
     Assert-Equal $p.prompts 4 'prompts'
     Assert-Equal $p.toolCalls 8 'tool calls'
@@ -2340,6 +2341,67 @@ Test-Case 'ingest: a prompt typed while Claude works counts, and messages from p
     Assert-SetEqual ((Get-Ev $s 'p') | ForEach-Object Key) @('q-p', 'q-text', 'q-blocks') 'prompts'
     Assert-Equal $s.LastPrompt('S1') ($T0 + 2000) 'time of the last prompt'
 }
+Test-Case 'ingest: the length of a prompt is what a person wrote, and nothing for prompts of programs' {
+    $e = New-TestEnv
+    $origin = { param($Line, $Kind) $o = $Line | ConvertFrom-Json -AsHashtable; $o['origin'] = @{ kind = $Kind }; ConvertTo-JsonLine $o }
+    $note = '<system-reminder>a note of the program</system-reminder>'
+    Add-Lines (Get-TranscriptPath $e 'S1') @(
+        (New-UserLine -Uuid 'l-text' -Ts $T0 -Content '12345678'),
+        (New-UserLine -Uuid 'l-note' -Ts ($T0 + 1000) -Content "1234$note`n 56 $note"),
+        (New-UserLine -Uuid 'l-open' -Ts ($T0 + 2000) -Content 'see <system-reminder> here'),
+        (New-UserLine -Uuid 'l-blocks' -Ts ($T0 + 3000) -Content @((New-TextBlock 'look'), @{ type = 'image'; source = @{ type = 'base64'; data = 'AA==' } }, (New-TextBlock $note), (New-TextBlock 'here'))),
+        (New-UserLine -Uuid 'l-editor' -Ts ($T0 + 3500) -Content @((New-TextBlock '<ide_opened_file>The user opened a file</ide_opened_file>'), (New-TextBlock '<system-reminder id="1">note</system-reminder>hi'))),
+        (New-QueuedLine -Uuid 'l-queued' -Ts ($T0 + 4000) -Prompt 'more'),
+        (New-UserLine -Uuid 'l-script' -Ts ($T0 + 5000) -Content 'do the job' -Entry 'sdk-cli'),
+        (& $origin (New-UserLine -Uuid 'l-sdk' -Ts ($T0 + 6000) -Content 'typed' -Entry 'sdk-ts') 'human'),
+        (& $origin (New-UserLine -Uuid 'l-peer' -Ts ($T0 + 7000) -Content 'from a program') 'peer'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $got = { param($Store) (Get-Ev $Store 'p' | Sort-Object Ts | ForEach-Object { "$($_.Key) $($_.Add) $($_.Del)" }) -join ', ' }
+    $want = 'l-text 8 1, l-note 6 1, l-open 26 1, l-blocks 8 1, l-editor 2 1, l-queued 4 1, l-script 0 1, l-sdk 5 1, l-peer 0 1'
+    Assert-Equal (& $got $s) $want 'lengths'
+    Assert-Equal (& $got (New-LoadedStore $e)) $want 'saved'
+    Assert-True (-not [IO.File]::ReadAllText((Join-Path $e.DataDir 'events.tsv')).Contains('do the job')) 'no text in the store'
+}
+Test-Case 'store: after an update, prompts get their length, and those of deleted transcripts stay without one' {
+    $e = New-TestEnv; $gone = Get-TranscriptPath $e 'GONE'
+    Add-Lines (Get-TranscriptPath $e 'S1') @((New-UserLine -Uuid 'm-a' -Ts $T0 -Content '12345678'), (New-AssistantLine -Ts ($T0 + 1000) -MsgId 'm1'))
+    Add-Lines $gone @((New-UserLine -Sid 'GONE' -Uuid 'm-g' -Ts ($T0 + 2000) -Content '1234'), (New-AssistantLine -Sid 'GONE' -Ts ($T0 + 3000) -MsgId 'm2'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    # The store as version 3 left it: the prompts have no length.
+    $ev = Join-Path $e.DataDir 'events.tsv'; $st = Join-Path $e.DataDir 'state.json'
+    [IO.File]::WriteAllText($ev, ([IO.File]::ReadAllText($ev) -replace "\tm-a\t8\t1\t", "`tm-a`t0`t0`t" -replace "\tm-g\t4\t1\t", "`tm-g`t0`t0`t"), $Utf8)
+    [IO.File]::WriteAllText($st, [IO.File]::ReadAllText($st).Replace('"version":4', '"version":3'), $Utf8)
+    [IO.File]::Delete($gone)
+    $s2 = New-LoadedStore $e; Assert-Equal "$($s2.Events['m-a'].Del) $($s2.Events['m-g'].Del)" '0 0' 'fixture: no lengths'
+    [void]$s2.Scan($null)
+    foreach ($x in $s2, (New-LoadedStore $e)) {
+        Assert-Equal "$($x.Events['m-a'].Add) $($x.Events['m-a'].Del), $($x.Events['m-g'].Add) $($x.Events['m-g'].Del)" '8 1, 0 0' 'the one that is still there'
+        Assert-Equal $x.Events.Count 2 'none counted twice'
+    }
+    $an = [CcDash.Analytics]::new($s2)
+    $p = { param($From, $To) $r = (ConvertTo-Plain ($an.Report($From, $To, 0, $null, 'all'))).periods[0]; "$($r.typedTokens)/$($r.typedMissing)" }
+    Assert-Equal (& $p $T0 ($T0 + 9000)) '2/1' 'one is missing'
+    Assert-Equal (& $p $T0 ($T0 + 1500)) '2/0' 'all measured'
+    Assert-Equal (& $p ($T0 + 1500) ($T0 + 9000)) '/1' 'none measured: no number'
+    Assert-Equal (& $p ($T0 + 5000) ($T0 + 9000)) '0/0' 'no prompts'
+    $s2.Sessions['GONE'].Entry = 'sdk-cli'
+    Assert-Equal (& $p $T0 ($T0 + 9000)) '2/0' 'nothing is missing from a prompt of a script'
+}
+Test-Case 'store: after an update, a prompt that is in two transcripts gets one length, in either order' {
+    foreach ($first in 'A1', 'Z9') {
+        $e = New-TestEnv; $second = $first -eq 'A1' ? 'Z9' : 'A1'
+        foreach ($sid in $first, $second) {
+            Add-Lines (Get-TranscriptPath $e $sid) @((New-UserLine -Sid $sid -Uuid 'two' -Ts $T0 -Content '12345678'), (New-AssistantLine -Sid $sid -Ts ($T0 + 1000) -MsgId "two-$sid"))
+            [void](New-LoadedStore $e).Scan($null)
+        }
+        $ev = Join-Path $e.DataDir 'events.tsv'; $st = Join-Path $e.DataDir 'state.json'
+        [IO.File]::WriteAllText($ev, ([IO.File]::ReadAllText($ev) -replace "	two	8	1	", "`ttwo`t0`t0`t"), $Utf8)
+        [IO.File]::WriteAllText($st, [IO.File]::ReadAllText($st).Replace('"version":4', '"version":3'), $Utf8)
+        $s = New-LoadedStore $e; Assert-Equal $s.Events['two'].Del 0 'fixture: no length'; $sid = $s.Events['two'].Sid
+        [void]$s.Scan($null)
+        foreach ($x in $s, (New-LoadedStore $e)) { Assert-Equal "$(@(Get-Ev $x 'p').Count) $($x.Events['two'].Add) $($x.Events['two'].Del) $($x.Events['two'].Sid)" "1 8 1 $sid" "$first first" }
+    }
+}
 Test-Case 'ingest: edits of a subagent are counted from the call, and the changes panel agrees' {
     $e = New-TestEnv
     $sub = Get-SubagentPath $e 'S1' 'agent-a'
@@ -2418,7 +2480,7 @@ Test-Case 'ingest: a folder that was moved aside shows in the changes panel, and
     $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Diff('S1')); Assert-Equal "$($r.fileTotal) $($r.add)/$($r.del)" '1 2/0' 'panel'
     # The store of version 1.4.0: the row has the name of the folder, and all transcripts are read again.
     foreach ($n in 'steps.tsv', 'events.tsv') { $f = Join-Path $e.DataDir $n; $rows = @([IO.File]::ReadAllLines($f) | ForEach-Object { if ($_ -match 'ma2|mat|mar') { $_ -creplace '\bS1\b', 'S1.superseded-123' } else { $_ } }); [IO.File]::WriteAllText($f, ($rows -join "`n") + "`n", $Utf8) }
-    $f = Join-Path $e.DataDir 'state.json'; [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('"version":3', '"version":2'), $Utf8)
+    $f = Join-Path $e.DataDir 'state.json'; [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('"version":4', '"version":2'), $Utf8)
     $s = New-LoadedStore $e; Assert-Equal $s.Steps['ma2:req_ma2'].Sid 'S1.superseded-123' 'fixture'
     [void]$s.Scan($null)
     Assert-Equal "$($s.Steps['ma2:req_ma2'].Sid) $($s.Events['mat'].Sid) $($s.Events['mar:e'].Sid)" 'S1 S1 S1' 'after the update'
@@ -2433,7 +2495,7 @@ Test-Case 'ingest: subagent lines that two sessions hold under their own ids sta
     }
     $s = New-LoadedStore $e; [void]$s.Scan($null); $s.Flush()
     Assert-Equal "$($s.Steps['side:req_side'].Sid) $($s.Steps['both:req_both'].Sid)" 'zzOLD zzOLD' 'first read'
-    $f = Join-Path $e.DataDir 'state.json'; [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('"version":3', '"version":2'), $Utf8)
+    $f = Join-Path $e.DataDir 'state.json'; [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('"version":4', '"version":2'), $Utf8)
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     Assert-Equal "$($s.Steps['side:req_side'].Sid) $($s.Steps['both:req_both'].Sid)" 'zzOLD zzOLD' 'read again'
     # An id in other letter case is the same session.
@@ -5278,8 +5340,8 @@ Test-Case 'store: the first start after an update reads all transcripts once, an
     $forget = { [IO.File]::WriteAllLines($ev, [string[]]@([IO.File]::ReadAllLines($ev) | ForEach-Object { if ($_ -like '*up-n:e*') { '#' * $_.Length } else { $_ } }), $Utf8) }
     # The store as the older version left it: no notebook edit, but its line counts as read.
     & $forget
-    $state = [IO.File]::ReadAllText($st); Assert-True $state.Contains('"version":3') 'version now'
-    [IO.File]::WriteAllText($st, $state.Replace('"version":3', '"version":1'), $Utf8)
+    $state = [IO.File]::ReadAllText($st); Assert-True $state.Contains('"version":4') 'version now'
+    [IO.File]::WriteAllText($st, $state.Replace('"version":4', '"version":1'), $Utf8)
     [IO.File]::Delete($gone)
     $s2 = New-LoadedStore $e
     Assert-True (-not $s2.Events.ContainsKey('up-n:e')) 'not counted before'
@@ -5291,7 +5353,7 @@ Test-Case 'store: the first start after an update reads all transcripts once, an
     $d = ConvertTo-Plain ($an.Session('S1')); $r = ConvertTo-Plain ($an.Diff('S1'))
     Assert-Equal "$($d.filesEdited) $($d.linesAdded)/$($d.linesRemoved)" "$($r.fileTotal) $($r.add)/$($r.del)" 'the details and the panel agree'
     # Only once: with the new version saved, lines behind the offsets are not read again.
-    Assert-True ([IO.File]::ReadAllText($st).Contains('"version":3')) 'new version saved'
+    Assert-True ([IO.File]::ReadAllText($st).Contains('"version":4')) 'new version saved'
     & $forget
     $s3 = New-LoadedStore $e; [void]$s3.Scan($null)
     Assert-True (-not $s3.Events.ContainsKey('up-n:e')) 'no second pass'
@@ -9117,6 +9179,14 @@ assert.deepStrictEqual(el.querySelectorAll('.tile').map(function (t) { return t.
   '62.5%Cache hit rate+12.5 pt vs 50.0%', '1.0Active hours−50% vs 2.0']);
 // A share counts in its own group: tokens of the raw tokens, weighted units of the weighted units.
 assert.deepStrictEqual(rowsOf(el, 'Cache write').slice(0, 2), [['Cache write', '100', '10.0%', '100', '20.0%', '0.0%'], ['Cache write', '50', '25.0%', '10', '10.0%', '−80%']]);
+// Total input is a part of the raw tokens. Your own messages are an estimate and have no share.
+var more = function (a, b) { var r = report(); Object.assign(r.periods[0], a); Object.assign(r.periods[1], b); renderReport(r); return [rowsOf(el, 'Input, total')[0], rowsOf(el, 'Your messages, estimate')[0]]; };
+assert.deepStrictEqual(more({ inputTotal: 900, prompts: 4, typedTokens: 200, typedMissing: 0 }, { inputTotal: 400, prompts: 1, typedTokens: 100, typedMissing: 0 }),
+  [['Input, total', '900', '90.0%', '400', '80.0%', '−56%'], ['Your messages, estimate', '~200', '', '~100', '', '−50%']]);
+// With prompts that have no length, the number is too low, so there is no change to show.
+assert.deepStrictEqual(more({ prompts: 4, typedTokens: 200, typedMissing: 3 }, { prompts: 1, typedTokens: 0, typedMissing: 0 })[1], ['Your messages, estimate', 'over 200', '', '0', '', '–']);
+assert.deepStrictEqual(more({ prompts: 4, typedTokens: null, typedMissing: 4 }, { prompts: 1, typedTokens: 5, typedMissing: 0 })[1].slice(0, 4), ['Your messages, estimate', '–', '', '~5']);
+renderReport(report());
 assert.deepStrictEqual(rowsOf(el, 'one')[0], ['one', '5', '1,500', '$11.00', '$5.50', '$16.50']);
 assert.deepStrictEqual(rowsOf(el, 'Alpha')[0], ['Alpha', '1', '5', '1,500', '$11.00', '$5.50', '$16.50']);
 // The list of tools is cut, so the share is of all calls.

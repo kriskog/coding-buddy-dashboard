@@ -420,6 +420,7 @@ input[type="datetime-local"], select {
 table.r-table { font-size: 13px; }
 table.r-table tr.grp td { font-weight: 600; }
 table.r-table tr.sub td:first-child { padding-left: 20px; color: var(--fg2); }
+table.r-table tr.deep td:first-child { padding-left: 40px; }
 table.r-table tr.sec td { font-weight: 600; color: var(--muted); padding-top: 16px; border-bottom-color: var(--line2); }
 .r-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(480px, 1fr)); gap: 0 48px; }
 .r-chart { width: 100%; }

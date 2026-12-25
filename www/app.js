@@ -37,7 +37,9 @@
     cw: 'Cache write: input tokens written to the prompt cache. 5-minute entries cost 1.25 x and 1-hour entries 2 x the input price.',
     cw5: 'Cache write 5 min: input tokens written to the 5-minute prompt cache. Priced at 1.25 x the input price.',
     cw1h: 'Cache write 1 h: input tokens written to the 1-hour prompt cache. Priced at 2 x the input price.',
-    input: 'Uncached input: input tokens that were not read from or written to the cache. Priced at 1 x the input price.',
+    inputTotal: 'Input, total: everything that was sent to the model, by you or by Claude Code: cache read + cache write + uncached input. Each step sends the whole conversation again, so the same text counts many times.',
+    input: 'Uncached input: input tokens that were not read from or written to the cache. Priced at 1 x the input price. Almost nothing in Claude Code, which caches nearly the whole prompt: new text counts as cache write.',
+    typed: 'Your messages: the text that you typed or pasted, about 4 characters per token. An estimate, because Claude Code records no tokens for it. Images, slash commands and prompts from scripts (claude -p) are not in it. Each message counts once here. It is also part of the input above, once as cache write and then as cache read at every later step.',
     output: 'Output: tokens the model wrote, thinking included. Priced at 5 x the input price.',
     ctx: 'Context (ctx): prompt size of the last main-thread step: uncached input + cache read + cache write.',
     hit: 'Cache hit rate: cache read / (cache read + cache write + uncached input).',
@@ -2365,10 +2367,12 @@
     var rows = [
       { sec: 'Tokens' },
       { l: term('Raw tokens', 'raw'), k: 'raw', f: fmtN, grp: true },
-      { l: term('Cache read', 'cacheRead'), k: 'cacheRead', f: fmtN, of: 'raw', sub: true },
-      { l: term('Cache write', 'cw'), k: 'cacheWrite', f: fmtN, of: 'raw', sub: true },
-      { l: term('Uncached input', 'input'), k: 'uncachedInput', f: fmtN, of: 'raw', sub: true },
+      { l: term('Input, total', 'inputTotal'), k: 'inputTotal', f: fmtN, of: 'raw', sub: true },
+      { l: term('Cache read', 'cacheRead'), k: 'cacheRead', f: fmtN, of: 'raw', sub: true, deep: true },
+      { l: term('Cache write', 'cw'), k: 'cacheWrite', f: fmtN, of: 'raw', sub: true, deep: true },
+      { l: term('Uncached input', 'input'), k: 'uncachedInput', f: fmtN, of: 'raw', sub: true, deep: true },
       { l: term('Output', 'output'), k: 'output', f: fmtN, of: 'raw', sub: true },
+      { l: term('Your messages, estimate', 'typed'), k: 'typedTokens', f: fmtN, grp: true, est: 'typedMissing' },
       { l: term('Weighted units', 'weighted'), k: 'weighted', f: fmtN, grp: true },
       { l: 'Cache read', k: 'wCacheRead', f: fmtN, of: 'weighted', sub: true },
       { l: 'Cache write', k: 'wCacheWrite', f: fmtN, of: 'weighted', sub: true },
@@ -2413,15 +2417,19 @@
       periods.forEach(function (p) {
         var raw = p[r.k];
         if (!isNum(raw)) { cells.push(h('td', { class: 'n', text: '–', title: 'Not defined for this period' }), h('td', { class: 'n share-c' })); return; }
-        cells.push(h('td', { class: 'n', text: r.f(raw) }),
+        // Prompts with no known length: the real number is higher.
+        var missing = r.est ? num(p[r.est]) : 0;
+        cells.push(h('td', { class: 'n', text: (missing ? 'over ' : r.est && raw ? '~' : '') + r.f(raw),
+          title: missing ? fmtInt(missing) + ' of ' + fmtInt(p.prompts) + ' prompts are not in it: their transcripts were deleted before the dashboard measured them' : null }),
           h('td', { class: 'n share-c', text: r.of ? (num(p[r.of]) > 0 ? fmtPct(raw / num(p[r.of]) * 100) : '–') : '' }));
       });
       if (hasSplit) {
         var a = periods[0][r.k], b = periods[1][r.k];
-        var txt = isNum(a) && isNum(b) ? (r.pp ? ppChange(a, b) : change(a, b)) : '–';
+        var part = r.est && num(periods[0][r.est]) + num(periods[1][r.est]) > 0;
+        var txt = isNum(a) && isNum(b) && !part ? (r.pp ? ppChange(a, b) : change(a, b)) : '–';
         cells.push(h('td', { class: 'n' + (r.cost && isNum(a) && isNum(b) && b > a ? ' chg-up' : '') , text: txt }));
       }
-      return h('tr', { class: r.grp ? 'grp' : r.sub ? 'sub' : null }, h('td', null, r.l), cells);
+      return h('tr', { class: r.grp ? 'grp' : r.deep ? 'sub deep' : r.sub ? 'sub' : null }, h('td', null, r.l), cells);
     });
     var tbl = h('table', { class: 't r-table r-fig' }, h('thead', null, head), h('tbody', null, body));
     if (!hasSplit) return tbl;

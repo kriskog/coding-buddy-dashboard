@@ -34,7 +34,7 @@ The dashboard reads the transcripts from `~/.claude`, or from `$env:CLAUDE_CONFI
 
 **Report**
 - One period, or two periods split at a point in time (for example "this week vs last week").
-- Raw tokens, weighted units and estimated value, each split into cache read / cache write / uncached input / output. Also sessions, steps, active hours, prompts, tool calls, lines changed, compactions and rates. Breakdowns by day, model, project and tool.
+- Raw tokens, weighted units and estimated value, each split into cache read / cache write / uncached input / output. Also the total input, an estimate of the tokens in your own messages, sessions, steps, active hours, prompts, tool calls, lines changed, compactions and rates. Breakdowns by day, model, project and tool.
 - **Export HTML** writes a self-contained file with no scripts and a CSP that blocks all loading. It names your projects and the sessions in the report (their titles, up to 50; an untitled one has its project name), but leaves out the full folder paths and the text of prompts. Read it before you share it.
 
 ## Changes panel
@@ -65,6 +65,8 @@ The label in the panel says which one you see: "From the transcript" or "From Gi
 - **Steps** are API responses. Claude Code writes one transcript line per content block, so the lines are deduplicated on `message.id` + `requestId`.
 - **Value** = tokens × list price from `pricing.json`. Cache writes are split into 5-minute and 1-hour writes, and fast mode is priced as such. This is what the usage would cost on the API. It is not your subscription bill. Update `pricing.json` when prices change.
 - **Weighted units** use the price ratios uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.
+- **Input, total** is everything that was sent to the model: cache read, cache write and uncached input together. Each step sends the whole conversation again, so the same text counts many times. Uncached input is almost nothing, because Claude Code caches nearly the whole prompt: new text counts as cache write, at that price instead of the input price.
+- **Your messages** is an estimate of the text that you typed or pasted, at 4 characters per token. No usage number has it: cache write also holds file contents, command output, the system prompt and Claude's own earlier replies. Images, slash commands and prompts from scripts (`claude -p`) are not in it. A prompt whose transcript was deleted before the dashboard measured it has no length: the row then says "over", or shows "–" when no prompt of the period has one.
 - **Prompts**: what you typed, also while Claude worked. Slash commands, messages from programs and the tasks that Claude gives to subagents do not count.
 - **Lines changed**: from the successful calls of the edit tools. For subagents, `Edit` and `Write` count, and the numbers are close, not exact: their transcripts have only the text of the call. So all lines of a file that `Write` replaced count as added, a `replace_all` counts one place, and a change inside a line can be off by a line.
 - **Forks**: a fork starts with a copy of the history, and it can get copies of the subagent transcripts too. The copied steps count once, for the session that made them.

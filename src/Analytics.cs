@@ -3796,11 +3796,14 @@ namespace CcDash
             return new { from, to, projects = rows };
         }
 
+        /// <summary>A rough mean for English text and code.</summary>
+        const double CharsPerToken = 4;
+
         sealed class Period
         {
             public string Label;
             public long From, To;
-            public long Raw, Cr, Cw, In, Out, Steps, AgentSteps, ActiveMs, Compactions, Prompts, ToolCalls, LinesAdd, LinesDel, ColdStarts;
+            public long Raw, Cr, Cw, In, Out, Steps, AgentSteps, ActiveMs, Compactions, Prompts, TypedChars, NotMeasured, ToolCalls, LinesAdd, LinesDel, ColdStarts;
             public double Recache;
             public double Weighted, WCr, WCw, WIn, WOut, Value, VCr, VCw, VIn, VOut, AgentValue;
             public HashSet<string> Sids = new HashSet<string>();
@@ -3904,6 +3907,7 @@ namespace CcDash
                 {
                     case 'p':
                         p.Prompts++;
+                        p.TypedChars += e.Add; if (e.Del == 0 && !Store.IsScript(m?.Entry)) p.NotMeasured++;
                         var pr = roots.TryGetValue(e.Sid, out var per) ? per : e.Sid;
                         promptsByRoot.TryGetValue(pr, out var pn); promptsByRoot[pr] = pn + 1;
                         break;
@@ -3926,11 +3930,14 @@ namespace CcDash
                 return new
                 {
                     label = p.Label, from = p.From, to = p.To, calendarHours = Math.Round(calH, 2), activeHours = Math.Round(actH, 2),
-                    raw = p.Raw, cacheRead = p.Cr, cacheWrite = p.Cw, uncachedInput = p.In, output = p.Out,
+                    raw = p.Raw, inputTotal = p.Cr + p.Cw + p.In, cacheRead = p.Cr, cacheWrite = p.Cw, uncachedInput = p.In, output = p.Out,
                     weighted = Math.Round(p.Weighted), wCacheRead = Math.Round(p.WCr), wCacheWrite = Math.Round(p.WCw), wUncachedInput = Math.Round(p.WIn), wOutput = Math.Round(p.WOut),
                     valueUsd = Math.Round(p.Value, 4), vCacheRead = Math.Round(p.VCr, 4), vCacheWrite = Math.Round(p.VCw, 4), vUncachedInput = Math.Round(p.VIn, 4), vOutput = Math.Round(p.VOut, 4),
                     sessions = p.Sids.Count, steps = p.Steps, agentSteps = p.AgentSteps, agentValueUsd = Math.Round(p.AgentValue, 4),
                     compactions = p.Compactions, prompts = p.Prompts, toolCalls = p.ToolCalls, linesAdded = p.LinesAdd, linesRemoved = p.LinesDel,
+                    // An estimate: Claude Code records no tokens for a message. Null when no prompt of the period has a length.
+                    typedTokens = p.Prompts > 0 && p.NotMeasured == p.Prompts ? (long?)null : (long)Math.Round(p.TypedChars / CharsPerToken),
+                    typedMissing = p.NotMeasured,
                     // Rates are null (not 0) when their denominator is 0.
                     rawPerStep = p.Steps > 0 ? Math.Round((double)p.Raw / p.Steps) : (double?)null,
                     rawPerActiveHour = actH > 0 ? Math.Round(p.Raw / actH) : (double?)null,
