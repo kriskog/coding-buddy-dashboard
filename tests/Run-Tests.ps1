@@ -18,7 +18,6 @@ $PricingPath = Join-Path $RepoRoot 'pricing.json'
 Set-StrictMode -Version 3.0
 
 $script:Results = [Collections.Generic.List[object]]::new()
-$script:TempDirs = [Collections.Generic.List[string]]::new()
 $Utf8 = [Text.UTF8Encoding]::new($false)
 $MS_MIN = 60000L; $MS_HOUR = 3600000L; $MS_DAY = 86400000L
 
@@ -65,10 +64,38 @@ function Test-Case {
 
 # ---------------------------------------------------------------- fixture helpers
 
+# All files of one run are in one folder of the temp folder, with a lock file that the run keeps open. A run that is stopped
+# cannot clean up, but Windows closes its lock file. So the next run knows which folders nobody uses, and deletes them.
+function New-RunDir([string]$Base) {
+    $dir = Join-Path $Base ('ccdash-test-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
+    [void][IO.Directory]::CreateDirectory($dir)
+    @{ dir = $dir; lock = [IO.File]::Open((Join-Path $dir 'run.lock'), 'CreateNew', 'ReadWrite', 'None') }
+}
+function Remove-StaleRunDir([string]$Base) {
+    foreach ($d in [IO.DirectoryInfo]::new($Base).GetDirectories('ccdash-test-*')) {
+        if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        try {
+            $lock = Join-Path $d.FullName 'run.lock'
+            if ([IO.File]::Exists($lock)) { [IO.File]::Open($lock, 'Open', 'ReadWrite', 'None').Dispose() }
+            # No lock file: a run that starts just now, or a folder that is only half deleted.
+            elseif ($d.CreationTimeUtc -gt [DateTime]::UtcNow.AddHours(-1)) { continue }
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+        }
+        catch { Write-Verbose "$($d.FullName): $($_.Exception.Message)" <# in use, or another run deletes it #> }
+    }
+}
+$tempBase = [IO.Path]::GetTempPath()
+Remove-StaleRunDir $tempBase
+$script:Run = New-RunDir $tempBase
+# The programs that the tests start use the folder too. This process is the only one that sees the change.
+$oldTemp = $env:TEMP, $env:TMP
+# The "finally" is at the end of the file, and also runs after Ctrl+C. The tests between are not indented for it.
+try {
+$env:TEMP = $env:TMP = $script:Run.dir
+
 function New-TempDir {
-    $p = Join-Path ([IO.Path]::GetTempPath()) ('ccdash-test-' + [guid]::NewGuid().ToString('N'))
+    $p = Join-Path $script:Run.dir ([guid]::NewGuid().ToString('N').Substring(0, 16))
     [void][IO.Directory]::CreateDirectory($p)
-    $script:TempDirs.Add($p)
     $p
 }
 function Get-NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
@@ -8458,6 +8485,20 @@ Test-Case 'https: end to end with administrator rights: setup, the dashboard ove
         }
     }
 }
+Test-Case 'test files: a run deletes the folders of stopped runs, and leaves those in use alone' {
+    $base = New-TempDir
+    $used = New-RunDir $base; $stopped = New-RunDir $base
+    try {
+        foreach ($r in $used, $stopped) { [IO.File]::WriteAllText((Join-Path $r.dir 'a.txt'), 'x') }
+        $stopped.lock.Dispose()   # what Windows does when the process ends
+        $new, $old, $other = 'ccdash-test-new', 'ccdash-test-old', 'my-folder' | ForEach-Object { [IO.Directory]::CreateDirectory((Join-Path $base $_)) }
+        $old.CreationTimeUtc = $other.CreationTimeUtc = [DateTime]::UtcNow.AddHours(-2)
+        Remove-StaleRunDir $base
+        Assert-SetEqual ([IO.DirectoryInfo]::new($base).GetDirectories().Name) @((Split-Path $used.dir -Leaf), $new.Name, $other.Name) 'left'
+        Assert-True ([IO.File]::Exists((Join-Path $used.dir 'a.txt'))) 'the folder in use is complete'
+    }
+    finally { $used.lock.Dispose(); $stopped.lock.Dispose() }
+}
 Test-Case 'demo: a folder that is not a demo folder is refused and left alone' {
     $dir = Join-Path (New-TempDir) 'work[1]'; [void][IO.Directory]::CreateDirectory($dir)
     [IO.File]::WriteAllText((Join-Path $dir 'mine.txt'), 'x')
@@ -9462,8 +9503,12 @@ assert.strictEqual(line(t(2, 28, 12, 0), t(2, 28, 0, 0)), '0.50');
 
 # ---------------------------------------------------------------- summary and cleanup
 
-foreach ($d in $script:TempDirs) {
-    try { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction Stop } catch { Write-Host "warning: could not delete $d : $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+finally {
+    $env:TEMP, $env:TMP = $oldTemp
+    $script:Run.lock.Dispose()
+    try { Remove-Item -LiteralPath $script:Run.dir -Recurse -Force -ErrorAction Stop }
+    catch { Write-Host "warning: could not delete $($script:Run.dir) : $($_.Exception.Message) The next run tries again." -ForegroundColor Yellow }
 }
 $pass = @($script:Results | Where-Object Status -eq 'PASS').Count
 $fail = @($script:Results | Where-Object Status -eq 'FAIL').Count
