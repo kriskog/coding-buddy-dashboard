@@ -137,7 +137,7 @@ button, input, select { font: inherit; color: inherit; }
   body.view-live .live-view {
     flex: 1; min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, var(--w-sessions, 1.4fr)) minmax(0, var(--w-right, 1fr));
+    grid-template-columns: minmax(0, var(--w-sessions, 1.4fr)) minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) var(--h-bottom, clamp(200px, 26vh, 260px));
     grid-template-areas: "sessions right" "bottom bottom";
   }
@@ -154,7 +154,7 @@ button, input, select { font: inherit; color: inherit; }
 }
 @media (min-width: 2000px) {
   body.view-live .live-view.has-detail {
-    grid-template-columns: minmax(0, var(--w-sessions, 1.25fr)) minmax(0, var(--w-right, 1fr)) minmax(520px, .95fr);
+    grid-template-columns: minmax(0, var(--w-sessions, 1.25fr)) minmax(0, 1fr) minmax(520px, 29%);
     grid-template-areas: "sessions right detail" "bottom bottom detail";
   }
   .live-view.has-detail .detail { grid-area: detail; box-shadow: none; }
@@ -504,8 +504,8 @@ body:not(.paper) .detail { background: var(--card); }
 .sessions-scroll { margin: 0 -8px; padding: 0 8px; }
 .split { display: none; }
 .session-list { gap: 8px; column-gap: 8px; }
-/* Cards keep their width when the column is resized. */
-@media (min-width: 1100px) { .session-list { grid-template-columns: repeat(auto-fill, minmax(min(100%, 384px), 384px)); } .split { display: block; } }
+/* Cards keep their width when the column is resized. CARD_W and CARD_GAP in app.js have the same sizes. */
+@media (min-width: 1100px) { .session-list { grid-template-columns: repeat(auto-fill, minmax(min(100%, 384px), 384px)); } .sessions-scroll { scrollbar-gutter: stable; } .split { display: block; } }
 .s-card { border: 1px solid var(--card-line); border-bottom: 1px solid var(--card-line); border-radius: 6px; background: var(--card2); overflow: hidden; }
 .s-card:hover { border-color: var(--line2); }
 .s-main { border-left: 0; padding: 10px 12px; }

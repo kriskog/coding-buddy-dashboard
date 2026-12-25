@@ -9081,6 +9081,59 @@ function Invoke-Page([string]$Test) {
     Assert-Equal "$($out[-1])" 'ok' "node: $($out -join ' ')"
 }
 
+Test-Case 'page: the sessions panel is always whole card columns wide' {
+    Invoke-Page @'
+var edge = 50, width = 1000, space = 0, shown = true, wide = true;
+var W = function (n) { return n * 392 - 8 + edge; };
+// The default share, at window widths from 1100 px up.
+assert.strictEqual([1070, 1250, 1890, 2530, 3410].map(function (s) { return cardColumns(SESSIONS_SHARE * s, s, edge); }).join(' '), '1 2 3 4 5');
+for (var s = 1070; s < 5000; s += 7) {
+  for (var share = 0; share <= 1; share += 0.05) {
+    var n = cardColumns(share * s, s, edge);
+    assert(n >= 1 && s - W(n) >= RIGHT_MIN, 'space for the right column: ' + share + ' of ' + s);
+  }
+}
+// The panels on the page: the size of the sessions panel follows its CSS variable.
+var live = $('view-live'), handle = $('split-col');
+document.querySelector = function (sel) {
+  if (sel.charAt(0) === '#') return null;   // no session card
+  var w = parseFloat(live.style['--w-sessions']) || width;
+  if (sel === '.sessions-scroll') return { clientWidth: w - (edge - 17) };
+  var box = sel === '.sessions-panel' ? { left: 10, right: 10 + w, width: w } : { left: 20 + w, right: 10 + space, width: space - w - 10 };
+  if (!wide) box = { left: 10, right: 10 + space, width: space };   // one below the other
+  if (!shown) box = { left: 0, right: 0, width: 0 };
+  return { getBoundingClientRect: function () { return box; } };
+};
+var cols = function () { return handle.attrs['aria-valuetext'] + ' ' + live.style['--w-sessions']; };
+space = 2530; fitSessions();
+assert.strictEqual(cols(), '4 card columns ' + W(4) + 'px');
+assert(!prefs.layout || prefs.layout.col === undefined, 'the default is not saved');
+stepSessions(-1); assert.strictEqual(cols(), '3 card columns ' + W(3) + 'px');
+stepSessions(1); stepSessions(1); assert.strictEqual(cols(), '5 card columns ' + W(5) + 'px');
+stepSessions(1); assert.strictEqual(cols(), '5 card columns ' + W(5) + 'px', 'no more space');
+for (var i = 0; i < 9; i++) stepSessions(-1);
+assert.strictEqual(cols(), '1 card column ' + W(1) + 'px');
+// A drag to a place between two columns.
+setSplit('col', (W(3) + 150) / space); assert.strictEqual(cols(), '3 card columns ' + W(3) + 'px');
+setSplit('col', (W(3) + 250) / space); assert.strictEqual(cols(), '4 card columns ' + W(4) + 'px');
+// Another window size and back gives the same columns.
+space = 3410; fitSessions(); assert.strictEqual(cols(), '5 card columns ' + W(5) + 'px');
+space = 2530; fitSessions(); assert.strictEqual(cols(), '4 card columns ' + W(4) + 'px');
+setSplit('col', null); assert.strictEqual(cols(), '4 card columns ' + W(4) + 'px');
+// A share that an older version saved.
+prefs.layout = { col: 0.8 }; fitSessions(); assert.strictEqual(cols(), '5 card columns ' + W(5) + 'px');
+// A narrow window and the report view change nothing.
+wide = false; space = 900; fitSessions(); stepSessions(-1); assert.strictEqual(cols(), '5 card columns ' + W(5) + 'px', 'narrow');
+wide = true; shown = false; fitSessions(); stepSessions(-1); assert.strictEqual(cols(), '5 card columns ' + W(5) + 'px', 'hidden');
+assert.strictEqual(prefs.layout.col, 0.8);
+// Closing the detail panel gives its space back.
+shown = true; space = 2530; prefs.layout = {}; fitSessions(); space = 3410; $('detail').hidden = false; closeDetail();
+assert.strictEqual(cols(), '5 card columns ' + W(5) + 'px', 'detail closed');
+'@
+    $css = Get-Content -Raw (Join-Path $RepoRoot 'www\style.css')
+    Assert-True ($css.Contains('minmax(min(100%, 384px), 384px)')) 'CARD_W is the card width in style.css'
+    Assert-True ($css.Contains('.session-list { gap: 8px; column-gap: 8px; }')) 'CARD_GAP is the gap in style.css'
+}
 Test-Case 'page: numbers, money, times and changes are written with the right size and unit' {
     Invoke-Page @'
 function all(f, list) { return list.map(function (x) { return f(x); }).join(' | '); }

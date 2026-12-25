@@ -1776,6 +1776,7 @@
     if (!same) detailSkeleton(card && card.data ? card.data.name : '');
     $('detail').hidden = false;
     $('view-live').classList.add('has-detail');
+    fitSessions();
     markSelected();
     D.name.focus({ preventScroll: true });
     if (!same) { $('detail').scrollTop = 0; detailPoller.kick(); }
@@ -1787,6 +1788,7 @@
     detailSid = null; detailData = null;
     $('detail').hidden = true;
     $('view-live').classList.remove('has-detail');
+    fitSessions();
     markSelected();
     var card = sid ? cards.get(sid) : null;
     var back = card ? card.main : detailReturn;
@@ -2707,21 +2709,55 @@
   // RESIZABLE PANELS (live view, wide windows)
   // =====================================================================
   // Each handle sets one share of the space: col = sessions of the width, row = Changes of the right column,
-  // bottom = bottom row of the height. A missing share means the size from style.css.
+  // bottom = bottom row of the height. A missing share means the default size.
+  // The sessions always get whole card columns: as many as come closest to their share. The rest goes to the right column.
   var SPLITS = {
-    col: { id: 'split-col', min: 0.2, max: 0.8 },
+    col: { id: 'split-col', min: 0.02, max: 0.98 },
     row: { id: 'split-row', min: 0.12, max: 0.88 },
     bottom: { id: 'split-bottom', min: 0.1, max: 0.6 }
   };
+  var CARD_W = 384, CARD_GAP = 8;               // the same as .session-list in style.css
+  var SESSIONS_SHARE = 0.58, RIGHT_MIN = 370;   // default share; least width of the right column with its gap
+  /** Width of the sessions panel for n card columns. edge = padding, borders and scrollbar. */
+  function sessionsWidth(n, edge) { return n * (CARD_W + CARD_GAP) - CARD_GAP + edge; }
+  /** The number of card columns that comes closest to a width, with space left for the right column. */
+  function cardColumns(width, space, edge) {
+    var fit = function (w) { return (w - edge + CARD_GAP) / (CARD_W + CARD_GAP); };
+    return Math.max(1, Math.min(Math.round(fit(width)), Math.floor(fit(space - RIGHT_MIN))));
+  }
+  /** Sizes of the sessions panel now, or null when the panels are not side by side (narrow window, other view). */
+  function sessionsSpace() {
+    var panel = document.querySelector('.sessions-panel').getBoundingClientRect();
+    var right = document.querySelector('.right-col').getBoundingClientRect();
+    if (!panel.width || right.left < panel.right) return null;
+    // 16 = padding of .sessions-scroll. 1 more, because a scaled screen rounds the sizes.
+    var edge = Math.ceil(panel.width - document.querySelector('.sessions-scroll').clientWidth) + 16 + 1;
+    return { width: panel.width, space: right.right - panel.left, edge: edge };
+  }
+  function fitSessions() {
+    var s = sessionsSpace(), el = $(SPLITS.col.id);
+    if (!s) return;
+    var share = prefs.layout && isNum(prefs.layout.col) ? prefs.layout.col : SESSIONS_SHARE;
+    var n = cardColumns(share * s.space, s.space, s.edge), w = sessionsWidth(n, s.edge);
+    $('view-live').style.setProperty('--w-sessions', w + 'px');
+    el.setAttribute('aria-valuenow', String(Math.round(w / s.space * 100)));
+    el.setAttribute('aria-valuetext', n + (n === 1 ? ' card column' : ' card columns'));
+  }
+  /** Moves the divider by whole card columns. */
+  function stepSessions(d) {
+    var s = sessionsSpace();
+    if (!s) return;
+    var n = cardColumns(sessionsWidth(cardColumns(s.width, s.space, s.edge) + d, s.edge), s.space, s.edge);
+    setSplit('col', sessionsWidth(n, s.edge) / s.space);
+  }
   function applyLayout() {
     var l = prefs.layout || {}, st = $('view-live').style;
     var set = function (name, v) { if (v === null) st.removeProperty(name); else st.setProperty(name, v); };
-    set('--w-sessions', isNum(l.col) ? (l.col * 2.4).toFixed(4) + 'fr' : null);
-    set('--w-right', isNum(l.col) ? ((1 - l.col) * 2.4).toFixed(4) + 'fr' : null);
     set('--h-diff', isNum(l.row) ? (l.row * 2).toFixed(4) : null);
     set('--h-feed', isNum(l.row) ? ((1 - l.row) * 2).toFixed(4) : null);
     set('--h-bottom', isNum(l.bottom) ? (l.bottom * 100).toFixed(2) + '%' : null);
-    Object.keys(SPLITS).forEach(function (k) {
+    fitSessions();
+    ['row', 'bottom'].forEach(function (k) {
       var el = $(SPLITS[k].id);
       if (isNum(l[k])) el.setAttribute('aria-valuenow', String(Math.round(l[k] * 100)));
       else el.removeAttribute('aria-valuenow');
@@ -2733,13 +2769,13 @@
     else prefs.layout[k] = Math.min(SPLITS[k].max, Math.max(SPLITS[k].min, v));
     applyLayout();
   }
-  /** The share for a pointer position, or the current share with no position. */
+  /** The share for a pointer position, or the current share with no position (row and bottom). */
   function splitAt(k, x, y) {
     var box = function (sel) { return document.querySelector(sel).getBoundingClientRect(); };
     var a, b;
     if (k === 'col') {
       a = box('.sessions-panel'); b = box('.right-col');
-      return ((isNum(x) ? x : a.right) - a.left) / Math.max(1, b.right - a.left);
+      return (x - a.left) / Math.max(1, b.right - a.left);
     }
     if (k === 'row') {
       a = box('.diff-panel'); b = box('.feed-panel');
@@ -2752,6 +2788,8 @@
   function initSplits() {
     if (!prefs.layout || typeof prefs.layout !== 'object') prefs.layout = {};
     applyLayout();
+    // Also runs when the live view comes back from the report.
+    if (window.ResizeObserver) new window.ResizeObserver(fitSessions).observe($('view-live'));
     Object.keys(SPLITS).forEach(function (k) {
       var el = $(SPLITS[k].id);
       el.addEventListener('pointerdown', function (ev) {
@@ -2771,7 +2809,8 @@
         var d = k === 'col' ? { ArrowLeft: -1, ArrowRight: 1 }[ev.key] : { ArrowUp: -1, ArrowDown: 1 }[ev.key];
         if (!d) return;
         ev.preventDefault();
-        setSplit(k, splitAt(k) + (k === 'bottom' ? -d : d) * 0.02);
+        if (k === 'col') stepSessions(d);
+        else setSplit(k, splitAt(k) + (k === 'bottom' ? -d : d) * 0.02);
         savePrefs();
       });
     });
