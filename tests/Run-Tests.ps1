@@ -5521,7 +5521,7 @@ Test-Case 'helpers: running forks of one session keep their own cards, whatever 
     }
     finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
 }
-Test-Case 'helpers: a session in an app that the session opened is not its helper, and a listed one keeps its card' {
+Test-Case 'helpers: a session in an app that the session opened is not its helper, and what an excluded one started keeps its card' {
     $e = New-TestEnv
     # A copy of cmd.exe with the name of the app.
     $app = Join-Path (New-TempDir) 'claude.exe'
@@ -5544,10 +5544,10 @@ Test-Case 'helpers: a session in an app that the session opened is not its helpe
         $r = ConvertTo-Plain $an.Live()
         Assert-Equal @($r.sessions).Count 1 'a helper of a helper goes to the first session'
         Assert-Equal $r.sessions[0].helpers.live 2 'both'
-        # An excluded session is not in the gauges, so it does not share a card.
+        # The excluded one is on the card. The normal one that it started is not: its use would not show anywhere.
         $list = Join-Path $e.Root 'excluded.txt'; [IO.File]::WriteAllText($list, "APP`n", $Utf8)
         $s = New-LoadedStore $e; $s.Cfg.ExcludedSessionsPath = $list
-        Assert-Equal @((ConvertTo-Plain ([CcDash.Analytics]::new($s)).Live()).sessions).Count 3 'nor does what it started'
+        Assert-SetEqual @((ConvertTo-Plain ([CcDash.Analytics]::new($s)).Live()).sessions | ForEach-Object { "$($_.sid) $($_.helpers ? $_.helpers.live : 0)" }) @('MAIN 1', 'INNER 0') 'what an excluded one started keeps its card'
     }
     finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
 }
@@ -5615,6 +5615,7 @@ $mask
 $text
 [[3, 3, 0], [1, 1, 0], [3, 1, 2], [2, 0, 0], [0, 0, 1], [0, 0, 0]].forEach(function (x) { console.log(helpersText({ live: x[0], working: x[1], ended: x[2] })); });
 console.log(helpersText(null) + '|' + helpersTitle({ live: 3, list: [{ name: 'a', group: 'idle' }] }).split('\n').slice(1).join('/'));
+console.log([0, 1, 2].map(function (n) { return helpersTitle({ live: 2, apart: n }).slice(32); }).join('|'));
 function row() { return { sessions: [{ sid: 'M', root: 'M', valueUsd: 5, projectKey: 'c:\\work\\a', helpers: { live: 1, list: [{ name: 'secret plan' }], keys: [{ root: 'H', projectKey: 'c:\\work\\b' }] } }] }; }
 [{}, { H: { on: true } }, { X: { on: true, hideProject: true, projectKey: 'c:\\work\\b' } }, { M: { on: true, real: { cost: true } } }].forEach(function (p) {
   privacy = p; var x = applyPrivacy('/api/live', row()).sessions[0]; console.log(x.valueUsd + ' ' + x.helpers.list.length);
@@ -5623,7 +5624,7 @@ privacy = { H0: { on: true } };
 console.log(applyPrivacy('/api/session', { root: 'M', sid: 'M', projectKey: 'k', links: { children: [{ sid: 'H', root: 'H0', kind: 'helper', projectKey: 'k' }, { sid: 'I', kind: 'helper', projectKey: 'k' }] } }).links.children.length);
 "@, $Utf8)
     $out = @(node $script 2>&1) -join "`n"
-    Assert-Equal $out (@('3 helpers working', '1 helper working', '3 helpers, 1 working, 2 ended', '2 helpers idle', '1 ended helper', '', '|a (idle)/and 2 more', '5 1', '- 0', '- 0', '5 0', '1') -join "`n") 'texts and masking'
+    Assert-Equal $out (@('3 helpers working', '1 helper working', '3 helpers, 1 working, 2 ended', '2 helpers idle', '1 ended helper', '', '|a (idle)/and 2 more', 'Value and steps include them.|Value and steps include them, but not the 1 on the list of excluded sessions.|Value and steps do not include them: they are on the list of excluded sessions.', '5 1', '- 0', '- 0', '5 0', '1') -join "`n") 'texts and masking'
 }
 
 . (Join-Path $RepoRoot 'tools\lib\Plan-Reading.ps1')
@@ -8850,6 +8851,40 @@ Test-Case 'helpers: the output rate of a card includes its running helpers' {
         $rows = @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live([string[]]@(), '', 1000, $now))).sessions)
         Assert-Equal "$($rows.Count) $($rows[0].helpers.live)" '1 1' 'fixture: one card with one helper'
         Assert-Equal $rows[0].outPerMin 20000 '50,000 of each in 5 minutes'
+    }
+    finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
+}
+Test-Case 'helpers: an excluded helper that runs is in the card of a normal session, without its value' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    foreach ($x in 'MAIN', 'HELP') { Add-Lines (Get-TranscriptPath $e $x) @((New-StdStepLine -Sid $x -Ts ($now - $MS_MIN) -MsgId "ap$x")) }
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $runner = Start-Headless '-NoProfile', '-Command', '"Start-Sleep 60"'
+    try {
+        Write-LiveSession $e 'main.json' $PID 'MAIN' 'idle' 'Main'
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'play-1a' -NameSource 'derived'
+        $live = { @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live([string[]]@(), '', 1000, $now))).sessions) }
+        Set-ExcludedSessions $e @('HELP')
+        $rows = & $live
+        Assert-Equal (@($rows | ForEach-Object sid) -join ' ') 'MAIN' 'one card'
+        Assert-Equal "$($rows[0].helpers.live) $($rows[0].helpers.working) $($rows[0].helpers.apart)" '1 1 1' 'the helper is on it'
+        Assert-Near $rows[0].valueUsd 1.86 'own value only' 1e-6
+        Assert-Equal "$($rows[0].steps) $($rows[0].outPerMin)" '1 10000' 'own steps and rate only'
+        # The other way round, the use of a normal session would be hidden in an excluded card.
+        Set-ExcludedSessions $e @('MAIN', '')
+        Assert-SetEqual @(& $live | ForEach-Object sid) @('MAIN', 'HELP') 'a normal helper of an excluded session keeps its card'
+        Set-ExcludedSessions $e @('MAIN', 'HELP')
+        $rows = & $live
+        Assert-Equal "$($rows.Count) $($rows[0].helpers.apart)" '1 0' 'both excluded: one card'
+        Assert-Near $rows[0].valueUsd 3.72 'with the value of both' 1e-6
+        # What the excluded one started or was forked to, and has ended, is in the list of the excluded ones meanwhile.
+        Set-ExcludedSessions $e @('HELP', 'DONE')
+        Add-Lines (Get-TranscriptPath $e 'DONE') @((New-StdStepLine -Sid 'DONE' -Ts ($now - $MS_MIN) -MsgId 'apDONE'))
+        [void]$s.Scan($null); [void]$s.SetHelperOf('DONE', 'HELP')
+        $r = ConvertTo-Plain ([CcDash.Analytics]::new($s).Live([string[]]@(), '', 1000, $now))
+        Assert-SetEqual @($r.sessions | ForEach-Object { "$($_.sid) $($_.live)" }) @('MAIN True', 'DONE False') 'the ended one has a row'
+        Assert-Equal "$($r.excludedSummary.count) $(@($r.sessions | Where-Object sid -EQ 'MAIN')[0].helpers.ended)" '1 0' 'counted there, not on the card'
+        Assert-Near $r.excludedSummary.valueUsd 1.86 'with its value' 1e-6
     }
     finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
 }

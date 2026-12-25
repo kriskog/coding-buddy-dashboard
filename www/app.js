@@ -978,7 +978,9 @@
   function helpersTitle(hp) {
     var names = (hp.list || []).map(function (x) { return x.name + ' (' + groupLabel(x.group).toLowerCase() + ')'; });
     if (names.length && hp.live > names.length) names.push('and ' + fmtInt(hp.live - names.length) + ' more');
-    return 'Sessions that this one started. Value and steps include them.' + (names.length ? '\n' + names.join('\n') : '');
+    var all = num(hp.live) + num(hp.ended), apart = num(hp.apart);
+    return 'Sessions that this one started. ' + (!apart ? 'Value and steps include them.' : apart < all ? 'Value and steps include them, but not the ' + fmtInt(apart) + ' on the list of excluded sessions.'
+      : 'Value and steps do not include them: they are on the list of excluded sessions.') + (names.length ? '\n' + names.join('\n') : '');
   }
 
   function updateCard(r, x) {

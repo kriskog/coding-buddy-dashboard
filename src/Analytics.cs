@@ -932,11 +932,13 @@ namespace CcDash
                 return top;
             }
             // A helper (see FindOwners) folds into the card of the session that started it, running or ended. One that waits for
-            // the user, or is pinned, keeps its own card.
+            // the user, or is pinned, keeps its own card. An excluded one that runs folds into a normal card too, but adds nothing to
+            // its totals; when it has ended, it is in the list of the excluded ones.
             var host = new Dictionary<string, (string sid, bool helper)>();
             bool SameList(string x, string y) => excluded.Contains(x) == excluded.Contains(y);
+            bool Apart(string sid, string card) => excluded.Contains(sid) && !excluded.Contains(card);
             foreach (var l in liveBySid.Values)
-                if (l.Owner != null && liveBySid.ContainsKey(l.Owner) && !pinsBySid.ContainsKey(l.Sid) && StatusGroup(l.Status) != "waiting" && SameList(l.Sid, l.Owner))
+                if (l.Owner != null && liveBySid.ContainsKey(l.Owner) && !pinsBySid.ContainsKey(l.Sid) && StatusGroup(l.Status) != "waiting" && (SameList(l.Sid, l.Owner) || Apart(l.Sid, l.Owner)))
                     host[l.Sid] = (l.Owner, true);
             foreach (var m in ended)
             {
@@ -971,6 +973,7 @@ namespace CcDash
                 var card = sid;
                 while (seen.Add(card) && host.TryGetValue(card, out var h)) { helper |= h.helper; card = h.sid; }
                 if (host.ContainsKey(card)) continue; // a circle
+                if (Apart(sid, card) && !liveBySid.ContainsKey(sid)) continue; // ended: in the list of the excluded ones
                 if (!forksOf.TryGetValue(card, out var list)) { list = new List<string>(); forksOf[card] = list; }
                 list.Add(sid); folded.Add(sid);
                 if (helper) helpers.Add(sid);
@@ -982,6 +985,7 @@ namespace CcDash
                 if (!forksOf.TryGetValue(sid, out var list)) return a;
                 foreach (var f in list)
                 {
+                    if (Apart(f, sid)) continue;
                     var fa = Combined(f, out _);
                     a.raw += fa.raw; a.value += fa.value; a.steps += fa.steps;
                     if (liveBySid.ContainsKey(f)) a.outLast5 += fa.outLast5;
@@ -998,7 +1002,7 @@ namespace CcDash
                 string CwdOf(string sid) => liveBySid.TryGetValue(sid, out var l) && l.Cwd != null ? l.Cwd : S.Sessions.TryGetValue(sid, out var m) ? m.Cwd : null;
                 return new
                 {
-                    live = running.Count, working = running.Count(x => StatusGroup(x.Status) == "working"), ended = all.Count - running.Count,
+                    live = running.Count, working = running.Count(x => StatusGroup(x.Status) == "working"), ended = all.Count - running.Count, apart = all.Count(x => Apart(x, card)),
                     list = running.Take(20).Select(x => new { name = !string.IsNullOrEmpty(x.Name) ? x.Name : (S.Sessions.TryGetValue(x.Sid, out var hm) ? hm.Name : null) ?? "(untitled)", group = StatusGroup(x.Status) }).ToList(),
                     keys = all.Select(x => (root: S.RootOf(x), projectKey: Store.ProjectKey(S.ProjCwd(x, CwdOf(x))), cwdKey: Store.ProjectKey(CwdOf(x)))).Distinct()
                         .Select(x => new { x.root, x.projectKey, x.cwdKey }).ToList()
