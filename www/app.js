@@ -259,6 +259,34 @@
     var p = String(cwd || '').replace(/\//g, '\\');
     return shortPath(key && isIn(p.toLowerCase(), key) ? p.slice(0, key.length) : key);
   }
+  /** The name of a hidden project in the reports. */
+  function projectAlias(e) { return e.project || (showsReal(e, 'name') ? '' : e.name) || 'Private'; }
+  /** The entry that names a hidden project in the reports. Null when it gets no row: no entry covers it, or one of its
+      incognito chats hides its amount there (the total would give that away). The entry for the deepest folder wins. */
+  function reportEntry(p) {
+    var es = hidingEntries().filter(function (e) { return covers(e, p.projectKey); });
+    var chats = Object.keys(privacy).map(function (k) { return privacy[k]; }).filter(function (e) { return e && e.on && e.projectKey === p.projectKey; });
+    if (!es.concat(chats).every(function (e) { return showsReal(e, 'cost') || e.reportCost; })) return null;
+    return es.sort(function (a, b) { return b.projectKey.length - a.projectKey.length; })[0] || null;
+  }
+  /** The project rows of a report. The folders of a hidden project become one row with the user's name for it and no key. */
+  function maskProjectRows(rows) {
+    var out = [], byName = new Map();
+    (rows || []).forEach(function (p) {
+      if (!rowHidden(p)) { out.push(p); return; }
+      var e = reportEntry(p);
+      if (!e) return;
+      var name = projectAlias(e), row = byName.get(name);
+      if (!row) {
+        row = Object.assign({}, p, { project: name, projectKey: null, valueMix: p.valueMix ? Object.assign({}, p.valueMix) : p.valueMix });
+        byName.set(name, row); out.push(row);
+        return;
+      }
+      ['steps', 'raw', 'valueUsd', 'sessions'].forEach(function (k) { row[k] = num(row[k]) + num(p[k]); });
+      if (row.valueMix && p.valueMix) Object.keys(p.valueMix).forEach(function (k) { row.valueMix[k] = num(row.valueMix[k]) + num(p.valueMix[k]); });
+    });
+    return byName.size ? out.sort(function (a, b) { return num(b.valueUsd) - num(a.valueUsd); }) : out;
+  }
   function anyProjectHidden() { return hidingEntries().length > 0; }
   function anyIncognito() { return Object.keys(privacy).some(function (k) { return privacy[k] && privacy[k].on; }); }
   /** True for a session or project row of a hidden project, also when the session is in its folder now (cwdKey). A row with no
@@ -302,7 +330,7 @@
   /** Masks a session row. Returns true when its amounts are hidden too. */
   function maskSession(x, e, inReport) {
     if (!showsReal(e, 'name')) x.name = e.name || 'Private session';
-    if (!showsReal(e, 'project') || (inReport && (e.hideProject || rowHidden(x)))) x.project = e.project || 'Private';
+    if (!showsReal(e, 'project') || (inReport && (e.hideProject || rowHidden(x)))) x.project = inReport && e.hideProject ? projectAlias(e) : e.project || 'Private';
     if (!showsReal(e, 'folder')) { x.cwd = ''; x.branch = null; x.git = false; }
     x.projectKey = null; x.cwdKey = null; x.forkOf = null; x.links = null;
     if (x.helpers) x.helpers.list = [];
@@ -371,14 +399,16 @@
     } else if (path === '/api/projects') {
       d.projects = (d.projects || []).filter(projOk);
     } else if (path === '/api/report') {
-      d.projectsAll = (d.projectsAll || []).filter(projOk);
+      // Without all rows, the page cannot say which project is the biggest.
+      if ((d.projectsAll || []).some(function (p) { return rowHidden(p) && !reportEntry(p); })) d.projectsLeftOut = true;
+      d.projectsAll = maskProjectRows(d.projectsAll);
       d.projectsFilter = (d.projectsFilter || []).filter(function (k) { return !projectHidden(k); });
       // The server counts tools over all sessions, the incognito ones too, and a tool can be named after a project (an MCP tool): leave the table out.
       if (anyIncognito()) {
         d.toolsAll = []; d.toolsHidden = true;
         (d.periods || []).forEach(function (p) { p.tools = []; });
       }
-      (d.periods || []).forEach(function (p) { p.projects = (p.projects || []).filter(projOk); });
+      (d.periods || []).forEach(function (p) { p.projects = maskProjectRows(p.projects); });
       d.sessionsAll = (d.sessionsAll || []).filter(function (x) { return incognito(x.root, x.sid) || !rowHidden(x); });
       d.sessionsAll.forEach(function (x) {
         e = incognito(x.root, x.sid);
@@ -1013,19 +1043,19 @@
     r.model = h('span', { class: 's-model', title: 'Model of the last step' });
     r.mix = h('div', { class: 'mixbar' });
     r.segs = CAT4.map(function (c) { var e = h('span', { class: 'c-' + c.cls }); r.mix.appendChild(e); return e; });
-    r.ctx = h('b'); r.out = h('b'); r.steps = h('b'); r.last = h('span');
+    r.ctx = h('b'); r.out = h('b'); r.steps = h('b'); r.last = h('span', { class: 's-last' });
     r.cache = h('div', { class: 's-cache', title: DEFS.cache });
     r.main = h('div', { class: 's-main', tabindex: '0', role: 'button', 'aria-haspopup': 'dialog' },
       h('div', { class: 's-top' }, r.name, r.status, r.val),
       h('div', { class: 's-meta' }, r.where, r.model),
       r.folder = h('div', { class: 's-folder' }),
-      r.helpers = h('div', { class: 's-folder s-helpers', hidden: true }),
       r.mix,
       h('div', { class: 's-stats' },
         h('span', null, term('ctx', 'ctx'), ' ', r.ctx),
         h('span', { title: DEFS.outmin }, r.out, ' out/min'),
         h('span', { title: DEFS.steps }, r.steps, ' steps'),
-        r.last),
+        r.last,
+        r.helpers = h('span', { class: 's-helpers', hidden: true })),
       r.cache);
     r.diff = h('button', { type: 'button', class: 'text-btn s-diff', 'aria-pressed': 'false', title: 'Show the changes of this session' }, 'Diff');
     r.pin = h('button', { type: 'button', class: 'text-btn s-pin', 'aria-pressed': 'false' }, 'Pin');
@@ -1073,9 +1103,12 @@
       (parts ? '. The chat went on in a new transcript; value and steps include the older ' + (num(x.parts) > 2 ? 'ones' : 'one') + '.' : '') +
       (forks ? '. Value and steps include its ended forks.' : ''));
     var hp = helpersText(x.helpers);
-    r.helpers.hidden = !hp;
-    setText(r.helpers, hp);
-    setTitle(r.helpers, hp ? helpersTitle(x.helpers) : '');
+    var hpTitle = hp ? hp + '. ' + helpersTitle(x.helpers) : '';
+    var hpLive = hp ? num(x.helpers.live) : 0;
+    r.helpers.hidden = !hpLive;   // ended ones are in the title of the amount and in the session panel
+    setText(r.helpers, hpLive ? fmtInt(hpLive) + (hpLive === 1 ? ' helper' : ' helpers') : '');
+    setTitle(r.helpers, hpTitle);
+    setTitle(r.val, DEFS.est + (hp ? '\n\n' + hpTitle : ''));
     r.diff.hidden = !!inc;
     var pinned = isSessionPinned(x);
     r.pin.setAttribute('aria-pressed', pinned ? 'true' : 'false');
@@ -1766,7 +1799,7 @@
       }),
       h('label', { class: 'd-inc-check' }, D.incCost, h('span', { text: 'Show the real amount in reports' })),
       h('label', { class: 'd-inc-check' }, D.incProj, h('span', null, 'Also hide the real project ', D.incFolder,
-        ' and all folders below it: other sessions, reports, activity, edited files and diffs')),
+        ' and all folders below it: other sessions, activity, edited files and diffs. Reports show it as one row under your project name (or your session name), or not at all when they hide the amount')),
       D.incNote,
       h('p', { class: 'd-note', text: 'Covers this chat and its forks. They are also left out of the activity feed, diff and edited files. Totals still include it. Kept in this browser only.' }),
       h('div', { class: 'd-actions' }, D.incSave, D.incOff));
@@ -1909,10 +1942,11 @@
     // Someone may see this view on a shared screen: no real name here.
     D.hid.hidden = !(d.incognito && d.incognito.byProject && hiddenBy(d).length);
 
+    var card = findSession(d.sid);
     dsec('facts', {
       p: d.project, b: d.branch, g: d.git, m: (d.models || []).map(function (x) { return shortModel(x.model); }), e: d.entry, st: d.startedAt, fs: d.firstStep,
       dur: Math.round(Math.max(0, num(d.lastActivity) - num(d.startedAt)) / 60000), a: Math.round(num(d.activeMs) / 60000), steps: d.steps, cwd: d.cwd, sid: d.sid,
-      lk: d.links || null, inc: d.incognito || null
+      lk: d.links || null, inc: d.incognito || null, eh: card && card.helpers ? num(card.helpers.ended) : 0
     }, function (m) {
       clear(D.facts);
       factsRow(D.facts, 'Project', m.p || '–', m.cwd);
@@ -1935,6 +1969,7 @@
       (lk.children || []).forEach(function (c) {
         factsRow(D.facts, c.kind === 'fork' ? 'Fork' : c.kind === 'helper' ? 'Helper' : 'Continued in', (c.name || String(c.sid).slice(0, 8)) + ', ' + fmtUsd(c.valueUsd));
       });
+      if (m.eh) factsRow(D.facts, 'Ended helpers', fmtInt(m.eh), 'Sessions that this one started and that have ended. In reports, each is a session of its own.');
     });
 
     dsec('tiles', [d.valueUsd, d.raw, d.cacheHitRate, d.valuePerPrompt, d.prompts], function () {
@@ -2465,8 +2500,8 @@
       item('Busiest day', ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][t.getDay()] + ' ' + t.getDate() + ' ' + MONTHS[t.getMonth()], fmtUsd(top[1]));
     }
     var pr = ((hasSplit ? cur.projects : d.projectsAll) || []).slice().sort(function (a, b) { return num(b.valueUsd) - num(a.valueUsd); }), total = num(cur.valueUsd);
-    // A hidden project is not in the list, and it can be the biggest one.
-    if (pr.length > 1 && total > 0 && !anyProjectHidden()) item('Biggest project', h('span', { class: 'r-path', title: projKey(pr[0]), text: pr[0].project }), Math.round(num(pr[0].valueUsd) / total * 100) + '% of the value');
+    // A project that is left out of the list can be the biggest one.
+    if (pr.length > 1 && total > 0 && !d.projectsLeftOut) item('Biggest project', h('span', { class: 'r-path', title: projKey(pr[0]), text: pr[0].project }), Math.round(num(pr[0].valueUsd) / total * 100) + '% of the value');
     if (isNum(cur.valuePerPrompt)) {
       item('Average prompt', fmtUsd(cur.valuePerPrompt), hasSplit && isNum(periods[0].valuePerPrompt) ? 'was ' + fmtUsd(periods[0].valuePerPrompt)
         : 'over ' + fmtInt(cur.prompts) + (cur.prompts === 1 ? ' prompt' : ' prompts'));

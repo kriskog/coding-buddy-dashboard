@@ -187,8 +187,13 @@ button, input, select { font: inherit; color: inherit; }
 .mixbar { display: flex; gap: 1px; height: 6px; margin: 3px 0 2px; background: transparent; }
 .mixbar span { display: block; height: 100%; min-width: 1px; }
 .mixbar span:first-child { border-radius: 2px 0 0 2px; } .mixbar span:last-child { border-radius: 0 2px 2px 0; }
+.s-main .mixbar[hidden] { display: flex !important; visibility: hidden; } /* keeps its place */
 .mixbar.empty-bar { background: var(--line); border-radius: 2px; }
-.s-stats { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 12px; color: var(--muted); }
+.s-stats { display: flex; gap: 16px; font-size: 12px; color: var(--muted); white-space: nowrap; min-width: 0; }
+.s-stats > * { flex: none; }
+/* One line on every card, so the bars of a row line up: in a narrow card the helpers get cut off first. */
+.s-stats .s-last, .s-stats .s-helpers { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.s-stats .s-helpers { flex-shrink: 100; margin-left: auto; }
 .s-stats b { font-weight: 400; color: var(--fg2); }
 .s-cache { font-size: 12px; color: var(--fg2); padding-right: 84px; }
 .s-card:has(.s-diff[aria-pressed="true"]) .s-cache { padding-right: 124px; }

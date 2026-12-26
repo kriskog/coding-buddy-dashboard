@@ -4513,6 +4513,15 @@ var on = { on: true, hideProject: true, projectKey: 'c:\\work\\hushed', below: t
 assert.strictEqual(shown(answers({ on: false, hideProject: true, projectKey: on.projectKey }, 1)), shown(JSON.parse(text)));
 var own = answers({ on: true, hideProject: false, projectKey: on.projectKey }, 1);
 assert.strictEqual(sids(own['/api/report?from=1'].sessionsAll), 'HA,HB,HC,OK');
+// With the real amount in the reports, the hidden project and its subfolder are one row under the user's name for it.
+var named = answers({ on: true, hideProject: true, projectKey: on.projectKey, below: true, name: 'Side work', reportCost: true }, 1)['/api/report?from=1'], real = JSON.parse(text)['/api/report?from=1'];
+var total = function (list) { return list.reduce(function (a, p) { return a + p.valueUsd; }, 0).toFixed(4); };
+assert.ok(shown(named).indexOf('hushed') < 0 && JSON.stringify(named.projectsAll).indexOf('hushed') < 0);
+assert.deepStrictEqual(named.projectsAll.map(function (p) { return p.sessions + (p.project === 'Side work' ? ' named' : ''); }), ['3 named', '1']);
+assert.strictEqual(total(named.projectsAll), total(real.projectsAll));
+assert.strictEqual(named.periods.map(function (p) { return total(p.projects); }).join(), real.periods.map(function (p) { return total(p.projects); }).join());
+assert.ok(!named.projectsLeftOut && sids(named.sessionsAll) === 'HA,OK');
+assert.strictEqual(named.sessionsAll.filter(function (x) { return x.sid === 'HA'; })[0].project, 'Side work');
 assert.strictEqual(sids(own['/api/feed'].items), 'HB,HC,OK');
 
 // The tools of an incognito session are in the counts too, so the table is out also when no project is hidden.
@@ -9780,6 +9789,22 @@ privacy = { A: { on: true, hideProject: true, projectKey: HUSH, below: true }, B
 var r = applyPrivacy('/api/report', { projectsFilter: [HUSH, FINE], sessionsAll: [{ sid: 'B', name: 'b', project: 'Hush', projectKey: HUSH, valueUsd: 7.77, recacheUsd: 7.77, perPeriod: [7.77, 7.77] }] });
 assert.strictEqual(r.projectsFilter.join(), FINE);
 assert.strictEqual(r.sessionsAll[0].project, 'Private');
+// The row of a hidden project: its name, the parts added up, and no row when one of the entries hides the amount.
+var rows = function (more) {
+  privacy = Object.assign({ A: { on: true, hideProject: true, projectKey: HUSH, below: true, name: 'Mine', project: '', real: { cost: true } } }, more);
+  return applyPrivacy('/api/report', { projectsAll: [{ project: 'Fine', projectKey: FINE, valueUsd: 5, sessions: 1 }, { project: 'Hush', projectKey: HUSH, valueUsd: 4, sessions: 2, steps: 3, raw: 9, valueMix: { input: 1, output: 3 } },
+    { project: 'Hush sub', projectKey: HUSH + '\\sub', valueUsd: 2, sessions: 1, steps: 1, raw: 1, valueMix: { input: 2, output: 0 } }] });
+};
+var brief = function (d) { return d.projectsAll.map(function (p) { return p.project + ' ' + p.valueUsd; }).join() + (d.projectsLeftOut ? ' cut' : ''); };
+assert.deepStrictEqual(rows().projectsAll[0], { project: 'Mine', projectKey: null, valueUsd: 6, sessions: 3, steps: 4, raw: 10, valueMix: { input: 3, output: 3 } });
+assert.strictEqual(brief(rows()), 'Mine 6,Fine 5');
+assert.strictEqual(brief(rows({ C: { on: true, hideProject: true, projectKey: HUSH + '\\sub', project: 'Deep', reportCost: true } })), 'Fine 5,Mine 4,Deep 2');
+assert.strictEqual(brief(rows({ C: { on: true, hideProject: true, projectKey: HUSH, below: true, cost: '$5' } })), 'Fine 5 cut');
+assert.strictEqual(brief(rows({ C: { on: true, projectKey: HUSH } })), 'Fine 5,Mine 2 cut', 'the total would give away the amount of the other chat');
+assert.strictEqual(brief(rows({ C: { on: true, projectKey: HUSH, reportCost: true } })), 'Mine 6,Fine 5');
+assert.strictEqual(brief(applyPrivacy('/api/report', rows())), 'Fine 5 cut', 'masked again: no row until the new report comes');
+assert.strictEqual(brief(rows({ C: { on: true, hideProject: true, projectKey: FINE, real: { name: true, cost: true }, name: 'old text' } })), 'Mine 6,Private 5');
+privacy = { A: { on: true, hideProject: true, projectKey: HUSH, below: true }, B: { on: true, real: { name: true, project: true } } };
 assert.strictEqual(JSON.stringify(r).indexOf('7.77'), -1);
 // The first part of the chat was forgotten by age, so the row is the newer part. The setting is under the first one's id.
 r = applyPrivacy('/api/report', { sessionsAll: [{ sid: 'NEW', root: 'A', name: 'secret', project: 'Fine', projectKey: FINE, valueUsd: 1, perPeriod: [1] }] });
@@ -9806,6 +9831,9 @@ showIncognitoForm(true);
 D.incIn.name.value = ' Other work ';
 saveIncognito(true);
 assert.strictEqual(privacy.A.name, 'Other work');
+sessionsCache = [{ sid: 'A', helpers: { live: 0, ended: 3 } }];
+renderDetail(applyPrivacy('/api/session', Object.assign(detail(), { sid: 'A', root: 'A' })));
+assert.ok(/Ended helpers3/.test(D.facts.textContent), D.facts.textContent);
 assert.ok(privacy.A.hideProject && projectHidden(HUSH + '\\sub'), 'the project stays hidden');
 '@
 }
@@ -9813,6 +9841,15 @@ Test-Case 'page: pins, the list of excluded sessions and the session of the chan
     Invoke-Page @'
 function row(sid, more) { return Object.assign({ sid: sid, root: sid, name: 'n' + sid, projectKey: 'c:\\work\\a', live: false, valueUsd: 1, lastActivity: clock }, more); }
 function sids(id) { return $(id).childNodes.map(function (e) { return e.getAttribute('data-sid'); }).join(); }
+// Running helpers are at the end of the numbers. Ended ones have no line of their own: they are in the title of the amount.
+var c = createCard('H');
+updateCard(c, row('H', { helpers: { live: 2, working: 1, ended: 3 } }));
+assert.ok(!c.helpers.hidden && c.helpers.textContent === '2 helpers' && c.helpers.parentNode.className === 's-stats');
+assert.ok(/^2 helpers, 1 working, 3 ended\. /.test(c.helpers.title));
+updateCard(c, row('H', { helpers: { live: 0, ended: 3 } }));
+assert.ok(c.helpers.hidden && /3 ended helpers\. /.test(c.val.title));
+updateCard(c, row('H'));
+assert.ok(c.helpers.hidden && !/helper/.test(c.val.title));
 // The pin is on an older transcript of this chat. Unpin takes that one away.
 var x = row('N', { pins: ['O'] });
 pins = ['O', 'Z'];
@@ -9875,6 +9912,14 @@ assert.deepStrictEqual(more({ prompts: 4, typedTokens: null, typedMissing: 4 }, 
 renderReport(report());
 assert.deepStrictEqual(rowsOf(el, 'one')[0], ['one', '5', '1,500', '$11.00', '$5.50', '$16.50']);
 assert.deepStrictEqual(rowsOf(el, 'Alpha')[0], ['Alpha', '1', '5', '1,500', '$11.00', '$5.50', '$16.50']);
+// A hidden project with a subfolder: one row, and the periods find it.
+privacy = { X: { on: true, hideProject: true, projectKey: 'c:\\work\\alpha', below: true, project: 'Side', real: { cost: true } } };
+var two = report(), sub = function (v) { return { project: 'Sub', projectKey: 'c:\\work\\alpha\\sub', sessions: 1, steps: 1, raw: 100, valueUsd: v }; };
+two.projectsAll.push(sub(3)); two.periods[0].projects.push(sub(2)); two.periods[1].projects.push(sub(1));
+renderReport(applyPrivacy('/api/report', two));
+assert.deepStrictEqual(rowsOf(el, 'Side')[0], ['Side', '2', '6', '1,600', '$13.00', '$6.50', '$19.50']);
+assert.ok(!/alpha/i.test(el.textContent));
+privacy = {}; renderReport(report());
 // The list of tools is cut, so the share is of all calls.
 assert.deepStrictEqual(rowsOf(el, 'Edit')[0], ['Edit', '8', '2', '−75%', '10', '10.0%']);
 // The day of the split has the value of both periods, and the day after the range is not there.
@@ -9956,8 +10001,8 @@ var opened = []; openFromReport = function (sid) { opened.push(sid); };
 all('.r-top')[0].querySelectorAll('.link-btn')[2].click();
 assert.deepStrictEqual(opened, ['S3']);
 
-// A hidden project can be the biggest one, so the card does not name another.
-anyProjectHidden = function () { return true; };
+// A project that is left out can be the biggest one, so the card does not name another.
+one.projectsLeftOut = true;
 renderReport(one);
 assert.deepStrictEqual(texts('.r-hl').map(function (t) { return t.slice(0, 7); }), ['Busiest', 'Average']);
 // A hidden session in a report with a split: no amounts, no bar.
