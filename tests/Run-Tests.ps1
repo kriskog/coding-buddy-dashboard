@@ -2030,6 +2030,15 @@ Test-Case 'live: an older transcript folds into one continuation only' {
     Assert-Equal $p.projects[0].sessions 1 'one chain in the project'
 }
 
+# The session panel must count what the card counts.
+function Assert-PanelIsCard($An, $Row, [string[]]$Pins = @()) {
+    $d = ConvertTo-Plain $An.Session($Row.sid, $Pins)
+    Assert-Near $d.valueUsd $Row.valueUsd "panel of $($Row.sid): value" 1e-4
+    Assert-Equal "$($d.steps) $($d.raw) $($d.parts) $($d.forks) $($d.outPerMin)" "$($Row.steps) $($Row.raw) $($Row.parts) $($Row.forks) $($Row.outPerMin)" "panel of $($Row.sid): steps, tokens, transcripts, forks, rate"
+    Assert-Equal ($d.helpers | ConvertTo-Json -Depth 5 -Compress) ($Row.helpers | ConvertTo-Json -Depth 5 -Compress) "panel of $($Row.sid): helpers"
+    Assert-Near ($d.main.valueUsd + $d.sub.valueUsd) $d.valueUsd "panel of $($Row.sid): the parts" 1e-3
+}
+
 Test-Case 'live: ended forks fold into the main session card, whatever their age' {
     $e = New-TestEnv
     $now = Get-NowMs
@@ -2049,11 +2058,14 @@ Test-Case 'live: ended forks fold into the main session card, whatever their age
     Assert-Equal $mb.forks 2 'both ended forks'; Assert-Equal $mb.steps 3 'steps'; Assert-Near $mb.valueUsd 5.58 'value' 1e-6
     Assert-Equal ($mb.valueMix | ConvertTo-Json -Compress) '{"cacheRead":0.6,"cacheWrite":1.86,"input":0.12,"output":3}' 'the split has the folded forks too'
     Assert-Equal ($rows | Where-Object sid -eq 'G3').forks 0 'the running fork has its own card'
+    foreach ($x in $rows) { Assert-PanelIsCard $an $x }
+    Assert-Equal "$((ConvertTo-Plain $an.Session('MB')).forks) $((ConvertTo-Plain $an.Session('G2')).steps)" '2 1' 'what the panel includes; a folded fork by itself'
     foreach ($x in $rows) { Assert-Equal $x.root 'MB' 'the chat and its forks share a root' }
     Assert-Equal (ConvertTo-Plain $an.Session('G2')).root 'MB' 'root in the details'
     Assert-SetEqual @((ConvertTo-Plain $an.Feed(80)).items | ForEach-Object root | Select-Object -Unique) @('MB') 'root in the feed'
     # A pinned fork keeps its card.
     $pinned = @((ConvertTo-Plain $an.Live([string[]]@('G1'))).sessions)
+    foreach ($x in $pinned) { Assert-PanelIsCard $an $x @('G1') }
     Assert-SetEqual @($pinned | ForEach-Object sid) @('MB', 'G3', 'G1') 'pinned fork shown'
     Assert-Near ($pinned | Measure-Object valueUsd -Sum).Sum 7.44 'nothing counted twice' 1e-6
 }
@@ -2193,7 +2205,8 @@ Test-Case 'live: an ended chat folds into the card that continues it, and forks 
     Add-Lines (Get-TranscriptPath $e 'O3') @(
         (New-TitleLine 'O3' 'Gamma'),
         (New-UserLine -Sid O3 -Uuid o3u1 -Ts $t), (New-StdStepLine -Sid O3 -Ts ($t + 1000) -MsgId o3m1),
-        (New-UserLine -Sid O3 -Uuid o3u2 -Ts ($t + 2000)), (New-StdStepLine -Sid O3 -Ts ($t + 3000) -MsgId o3m2))
+        (New-UserLine -Sid O3 -Uuid o3u2 -Ts ($t + 2000)), (New-StdStepLine -Sid O3 -Ts ($t + 3000) -MsgId o3m2),
+        (New-CompactLine -Sid O3 -Uuid o3c -Ts ($t + 1500)), (New-EditResultLine -Sid O3 -Uuid o3e -Ts ($t + 1600) -Result @{ filePath = 'C:\work\alpha\a.txt'; structuredPatch = @((New-Patch @('+y'))) }))
     $s = New-LoadedStore $e; [void]$s.Scan($null)
     Add-Lines (Get-TranscriptPath $e 'N3') @(
         (New-TitleLine 'N3' 'Gamma'),
@@ -2218,7 +2231,13 @@ Test-Case 'live: an ended chat folds into the card that continues it, and forks 
     Assert-Equal $f3.forkOf.sid 'N3' 'fork label points to the main session'; Assert-Equal $f3.forkOf.name 'Gamma' 'label name'
     Assert-Near $f3.valueUsd 1.86 'fork card has only its own value' 1e-6
     # Details list the links.
+    foreach ($x in $r.sessions) { Assert-PanelIsCard $an $x }
     $d = ConvertTo-Plain $an.Session('N3')
+    Assert-Equal "$($d.parts) $($d.newest) $((ConvertTo-Plain $an.Session('O3')).newest)" '2 N3 N3' 'the transcript that shows the chat'
+    Assert-Equal "$(@($d.contextSeries).Count) $(@($d.compactions).Count) $($d.linesAdded) $($d.filesEdited)" '1 0 0 0' 'context, compactions and edits are of this transcript only'
+    $old = ConvertTo-Plain $an.Session('O3')
+    Assert-Equal "$(@($old.compactions).Count) $($old.linesAdded) $($old.filesEdited)" '1 1 1' 'the older one has them'
+    Assert-Equal @($d.keys).Count 1 'what the page needs to hide the tools of the older transcript'
     Assert-Equal $d.links.parent.sid 'O3' 'details: continues O3'; Assert-Equal $d.links.parent.kind 'continuation' 'details kind'
     Assert-SetEqual @($d.links.children | ForEach-Object sid) @('F3') 'details: fork listed'
 }
@@ -5657,6 +5676,7 @@ Test-Case 'helpers: a session that another one started is counted on its card, r
         Assert-SetEqual @($h.list | ForEach-Object name) @('play-1a', 'play-2b') 'their names'
         Assert-Near $r.sessions[0].valueUsd (2 * $value) 'the value includes the helper' 1e-6
         Assert-Equal $r.sessions[0].forks 0 'a helper is no fork'
+        Assert-PanelIsCard $an $r.sessions[0]
         Assert-Equal "$($r.counts.working) $($r.counts.idle)" '0 1' 'the counts are about cards'
         $links = (ConvertTo-Plain $an.Session('MAIN')).links
         Assert-SetEqual @($links.children | ForEach-Object { "$($_.kind) $($_.name)" }) @('helper play-1a', 'helper play-2b') 'the session panel lists them'
@@ -5686,6 +5706,7 @@ Test-Case 'helpers: a session that another one started is counted on its card, r
     Assert-SetEqual (& $sids $r) @('MAIN') 'ended: still on that card'
     Assert-Equal "$($r.sessions[0].helpers.live) $($r.sessions[0].helpers.ended)" '0 1' 'the one with a transcript'
     Assert-Near $r.sessions[0].valueUsd (2 * $value) 'the value stays' 1e-6
+    Assert-PanelIsCard $an $r.sessions[0]
     # After a restart of the dashboard.
     [void]$s.Scan($null); $s.Flush()
     $an = [CcDash.Analytics]::new((New-LoadedStore $e))
@@ -9074,6 +9095,7 @@ Test-Case 'helpers: an excluded helper that runs is in the card of a normal sess
         Assert-Equal "$($rows[0].helpers.live) $($rows[0].helpers.working) $($rows[0].helpers.apart)" '1 1 1' 'the helper is on it'
         Assert-Near $rows[0].valueUsd 1.86 'own value only' 1e-6
         Assert-Equal "$($rows[0].steps) $($rows[0].outPerMin)" '1 10000' 'own steps and rate only'
+        Assert-PanelIsCard ([CcDash.Analytics]::new($s)) $rows[0]
         # The other way round, the use of a normal session would be hidden in an excluded card.
         Set-ExcludedSessions $e @('MAIN', '')
         Assert-SetEqual @(& $live | ForEach-Object sid) @('MAIN', 'HELP') 'a normal helper of an excluded session keeps its card'
@@ -9831,9 +9853,21 @@ showIncognitoForm(true);
 D.incIn.name.value = ' Other work ';
 saveIncognito(true);
 assert.strictEqual(privacy.A.name, 'Other work');
-sessionsCache = [{ sid: 'A', helpers: { live: 0, ended: 3 } }];
-renderDetail(applyPrivacy('/api/session', Object.assign(detail(), { sid: 'A', root: 'A' })));
-assert.ok(/Ended helpers3/.test(D.facts.textContent), D.facts.textContent);
+renderDetail(applyPrivacy('/api/session', Object.assign(detail(), { sid: 'A', root: 'A', parts: 3, forks: 1, helpers: { live: 1, ended: 3, apart: 1 } })));
+assert.ok(/Includes2 older transcripts, 1 ended fork, 3 helpers/.test(D.facts.textContent), D.facts.textContent);
+// The amount includes the helpers: with an incognito one, or one in a hidden project, the panel hides what the card hides.
+[{ root: 'A', projectKey: FINE }, { root: 'x', projectKey: HUSH }].forEach(function (k) {
+  var d = applyPrivacy('/api/session', Object.assign(detail(), { projectKey: FINE, tools: [{ tool: 'mcp__hush', calls: 1 }], keys: [k], helpers: { live: 1, ended: 0, apart: 0, list: [{ name: 'secret' }], keys: [k] } }));
+  d.cache = null;   // of this transcript only
+  assert.ok(!d.incognito && !/7\.77|secret|mcp__hush/.test(JSON.stringify(d)), JSON.stringify(d));
+  renderDetail(d);
+  assert.ok(D.tools.textContent === 'Hidden.' && !/NaN/.test(D.body.textContent), D.body.textContent);
+});
+var open = applyPrivacy('/api/session', Object.assign(detail(), { projectKey: FINE, helpers: { live: 1, ended: 0, apart: 0, list: [], keys: [{ root: 'x', projectKey: FINE }] } }));
+assert.strictEqual(open.valueUsd, 7.77, 'nothing to hide');
+// An older transcript in a hidden project: the amount shows, as on the card, but not the tools.
+open = applyPrivacy('/api/session', Object.assign(detail(), { projectKey: FINE, tools: [{ tool: 'hush', calls: 1 }], keys: [{ root: 'x', projectKey: HUSH }] }));
+assert.ok(open.valueUsd === 7.77 && open.toolsHidden && !open.tools.length);
 assert.ok(privacy.A.hideProject && projectHidden(HUSH + '\\sub'), 'the project stays hidden');
 '@
 }
@@ -10084,6 +10118,39 @@ assert.strictEqual(status(1000, false), 'Updated just now / status');
 assert.strictEqual(status(13000, false), 'Updated 13 s ago / status stale');
 assert.strictEqual(status(600000, true), 'Offline, retrying. Updated 10m ago / status stale');
 '@
+}
+Test-Case 'page: the session panel asks with the pins, and follows its chat to a newer transcript' {
+    Invoke-Page @'
+buildDetail(); detailSid = 'OLD'; pins = ['P,1'];
+assert.strictEqual(detailUrl('a b'), '/api/session?sid=a%20b&pins=P%2C1');
+// Not while the incognito form is open: it names the folder of the older one.
+D.inc.hidden = false;
+detailPoller.kick(); await reply({ sid: 'OLD', newest: 'NEW', name: 'Before', valueUsd: 2, parts: 2, firstStep: clock - 5 * HOUR, startedAt: clock - HOUR, lastActivity: clock, activeMs: 2 * HOUR });
+assert.strictEqual(detailSid, 'OLD');
+assert.ok(/Duration5h/.test(D.facts.textContent), D.facts.textContent);
+D.inc.hidden = true; detailData = null;
+detailPoller.kick(); await reply({ sid: 'OLD', newest: 'NEW', name: 'Before', valueUsd: 2 });
+assert.ok(detailSid === 'NEW' && !detailData, 'the card is the newer one');
+await reply({ sid: 'NEW', newest: 'NEW', name: 'After', valueUsd: 3 });
+assert.strictEqual(detailData.name, 'After');
+// A report row has the id of the oldest transcript.
+var opened = []; openDetail = function (sid) { opened.push(sid); };
+openFromReport('OLD'); await reply({ sid: 'OLD', newest: 'NEW' });
+openFromReport('B'); await reply({ sid: 'B' });
+assert.deepStrictEqual(opened, ['NEW', 'B']);
+'@
+}
+Test-Case 'server: the session panel gets the pins, so a pinned fork is not in it' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Add-Lines (Get-TranscriptPath $e 'MP') @((New-TitleLine 'MP' 'Main'), (New-UserLine -Sid MP -Uuid mpu -Ts ($now - $MS_HOUR)), (New-StdStepLine -Sid MP -Ts ($now - 60000) -MsgId mpm))
+    Add-Lines (Get-TranscriptPath $e 'FP') @((New-UserLine -Sid MP -Uuid mpu -Ts ($now - $MS_HOUR)), (New-TitleLine 'FP' 'Main (fork)'), (New-StdStepLine -Sid FP -Ts ($now - 50000) -MsgId fpm))
+    $web = Start-WebServer $e
+    try {
+        $steps = { param($Query) ((Invoke-Web $web "/api/session?sid=MP$Query" -SignedIn).text | ConvertFrom-Json).steps }
+        Assert-Equal "$(& $steps '') $(& $steps '&pins=FP')" '2 1' 'steps without and with the pin'
+    }
+    finally { Stop-WebServer $web }
 }
 Test-Case 'page: a preset keeps its own dates when the answer for an earlier one comes late' {
     Invoke-Page @'

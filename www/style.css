@@ -18,13 +18,14 @@
   --danger: #ec6a5f;
   --add: #93c48b;
   --del: #e38b80;
-  /* Token categories (validated: adjacent CVD dE >= 14, normal dE >= 20 on #1d1d1b). */
+  /* Token categories: the same colors in every bar and chart. The two kinds of cache write are shades of one color: 1 h, the
+     usual one, has the color of cache write as a whole. */
   --c-cr: #9887ef;
-  --c-cw5: #e24d8b;
-  --c-cw1h: #d28e05;
+  --c-cw: #e24d8b;
+  --c-cw1h: var(--c-cw);
+  --c-cw5: #f5b3cd;
   --c-in: #338ced;
   --c-out: #e76624;
-  --c-cw: var(--c-cw5);
   --before: #8d8980;
   --after: #e8e6e1;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -444,7 +445,7 @@ table.r-table tr.sec td { font-weight: 600; color: var(--muted); padding-top: 16
 .paper {
   --bg: #ffffff; --sunk: #f6f6f4; --raise: #f6f6f4; --hover: #f1f0ed; --sel: #eef2f8; --line: #e4e2dd; --line2: #cdcac3;
   --fg: #1d1c1a; --fg2: #45423c; --muted: #6e6a62; --dim: #9a968e; --accent: #2f5fa8; --warn: #9a6400; --danger: #b8322a;
-  --c-cr: #6a4ce2; --c-cw5: #ee7fac; --c-cw1h: #f2a600; --c-in: #257de0; --c-out: #f47230;
+  --c-cr: #6a4ce2; --c-cw: #ee7fac; --c-cw1h: var(--c-cw); --c-cw5: #b03a70; --c-in: #257de0; --c-out: #f47230;
   --before: #9a968e; --after: #1d1c1a;
   background: #fff; color: var(--fg);
 }
@@ -454,7 +455,7 @@ table.r-table tr.sec td { font-weight: 600; color: var(--muted); padding-top: 16
   :root {
     --bg: #ffffff; --sunk: #f6f6f4; --raise: #f6f6f4; --hover: #ffffff; --line: #e4e2dd; --line2: #cdcac3;
     --fg: #1d1c1a; --fg2: #45423c; --muted: #6e6a62; --dim: #9a968e; --warn: #9a6400;
-    --c-cr: #6a4ce2; --c-cw5: #ee7fac; --c-cw1h: #f2a600; --c-in: #257de0; --c-out: #f47230;
+    --c-cr: #6a4ce2; --c-cw: #ee7fac; --c-cw1h: var(--c-cw); --c-cw5: #b03a70; --c-in: #257de0; --c-out: #f47230;
     --before: #9a968e; --after: #1d1c1a;
   }
   body { background: #fff; color: #1d1c1a; font-size: 11px; height: auto !important; overflow: visible !important; }

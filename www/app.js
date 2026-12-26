@@ -102,6 +102,7 @@
     }
     return sign + String(Math.round(a));
   }
+  function plural(n, one) { return fmtInt(n) + ' ' + one + (n === 1 ? '' : 's'); }
   function fmtInt(v) { return Math.round(num(v)).toLocaleString('en-US'); }
   /** Big numbers compact, small ones exact. */
   function fmtN(v) { return Math.abs(num(v)) >= 1e6 ? fmtC(v) : fmtInt(v); }
@@ -214,6 +215,8 @@
   }
   /** The request for the live view, without a version. */
   function liveUrl() { return '/api/live' + (pins.length ? '?pins=' + pins.map(encodeURIComponent).join(',') : ''); }
+  /** The pins decide what has a card of its own, so the panel counts the same as the card. */
+  function detailUrl(sid) { return '/api/session?sid=' + encodeURIComponent(sid) + (pins.length ? '&pins=' + pins.map(encodeURIComponent).join(',') : ''); }
 
   // ---------- incognito sessions ----------
   // Per chat (key: the root session id, shared with its forks and continued transcripts):
@@ -340,16 +343,21 @@
     if (x.cache) { x.cache.coldNextUsd = HIDDEN; x.cache.warmNextUsd = HIDDEN; x.cache.recacheUsd = HIDDEN; }
     return true;
   }
-  /** A card with an incognito helper: its amount includes the helper's, and the list has the helper's name. */
+  /** A card (or the panel) with an incognito helper: its amount includes the helper's, and the list has the helper's name.
+      Returns true when it hides something. */
   function maskHelpers(x) {
-    if (!x.helpers || !(x.helpers.keys || []).some(function (k) { return incognito(k.root) || rowHidden(k); })) return;
+    if (!x.helpers || !(x.helpers.keys || []).some(function (k) { return incognito(k.root) || rowHidden(k); })) return false;
     x.helpers.list = [];
     if (isNum(x.valueUsd)) x.valueUsd = HIDDEN;
     x.valueMix = null;
+    return true;
   }
   function maskDetail(d, e) {
     d.tools = [];
-    if (!maskSession(d, e)) return;
+    if (maskSession(d, e)) maskSplit(d);
+  }
+  /** The parts of the amount in the session panel. */
+  function maskSplit(d) {
     d.valuePerPrompt = null; d.value = { masked: true };
     [d.main, d.sub].concat(d.models || []).forEach(function (x) { if (x) x.valueUsd = HIDDEN; });
   }
@@ -396,6 +404,9 @@
         if (d.links.parent && !linkOk(d.links.parent)) d.links.parent = null;
         d.links.children = (d.links.children || []).filter(linkOk);
       }
+      if (maskHelpers(d)) maskSplit(d);
+      // The tools of all that the panel counts, and a tool can be named after a project.
+      if ((d.keys || []).some(function (k) { return incognito(k.root) || rowHidden(k); })) { d.tools = []; d.toolsHidden = true; }
     } else if (path === '/api/projects') {
       d.projects = (d.projects || []).filter(projOk);
     } else if (path === '/api/report') {
@@ -844,7 +855,7 @@
         saveSess();
         gone.forEach(function (id) { var c = cards.get(id); if (c) c.el.remove(); cards.delete(id); });   // so the focus goes to a card that stays
         detailReturn = null;
-        if (detailSid === d.sid) closeDetail();
+        if (detailSid === d.sid || gone.indexOf(detailSid) >= 0) closeDetail();
         $('forget-status').textContent = 'The session was forgotten.';
         // Lists on the page that can still name it.
         [livePoller, feedPoller, diffPoller].forEach(function (p) { p.kick(); });
@@ -1105,7 +1116,7 @@
     var hp = helpersText(x.helpers);
     var hpTitle = hp ? hp + '. ' + helpersTitle(x.helpers) : '';
     var hpLive = hp ? num(x.helpers.live) : 0;
-    r.helpers.hidden = !hpLive;   // ended ones are in the title of the amount and in the session panel
+    r.helpers.hidden = !hpLive;   // ended ones are in the title of the amount, and the session panel counts them
     setText(r.helpers, hpLive ? fmtInt(hpLive) + (hpLive === 1 ? ' helper' : ' helpers') : '');
     setTitle(r.helpers, hpTitle);
     setTitle(r.val, DEFS.est + (hp ? '\n\n' + hpTitle : ''));
@@ -1258,7 +1269,7 @@
       toggleSessionPin(x);
       renderSessions(sessionsCache);
       focusCard(pinBtn, true);   // the card can move to the other list
-      livePoller.kick();
+      livePoller.kick(); detailPoller.kick();
       return;
     }
     var main = t.closest('.s-main');
@@ -1903,13 +1914,20 @@
   var detailPoller = makePoller({
     interval: 5000,
     active: function () { return !!detailSid && view === 'live' && !document.hidden; },
-    url: function () { return detailSid ? '/api/session?sid=' + encodeURIComponent(detailSid) : null; },
+    url: function () { return detailSid ? detailUrl(detailSid) : null; },
     render: function (d, url) {
-      if (!detailSid || url !== '/api/session?sid=' + encodeURIComponent(detailSid)) return; // stale: switched sessions
+      if (!detailSid || url !== detailUrl(detailSid)) return; // stale: switched sessions
+      // The chat went on in a new transcript, and the card is that one now. Not while the incognito form is open: it names this folder.
+      if (d.newest && d.newest !== detailSid && D.inc.hidden) {
+        detailSid = d.newest;
+        markSelected();
+        detailPoller.kick();
+        return;
+      }
       renderDetail(d);
     },
     onError: function (e, url) {
-      if (!detailSid || url !== '/api/session?sid=' + encodeURIComponent(detailSid)) return;
+      if (!detailSid || url !== detailUrl(detailSid)) return;
       if (e && e.status === 404) { showDetailMsg(goneText(e, 'This session')); return; }
       if (!detailData) showDetailMsg('Could not load the session (' + (e && e.message ? e.message : 'error') + '). Retrying.');
     }
@@ -1942,11 +1960,12 @@
     // Someone may see this view on a shared screen: no real name here.
     D.hid.hidden = !(d.incognito && d.incognito.byProject && hiddenBy(d).length);
 
-    var card = findSession(d.sid);
+    var hs = d.helpers || {};
     dsec('facts', {
       p: d.project, b: d.branch, g: d.git, m: (d.models || []).map(function (x) { return shortModel(x.model); }), e: d.entry, st: d.startedAt, fs: d.firstStep,
-      dur: Math.round(Math.max(0, num(d.lastActivity) - num(d.startedAt)) / 60000), a: Math.round(num(d.activeMs) / 60000), steps: d.steps, cwd: d.cwd, sid: d.sid,
-      lk: d.links || null, inc: d.incognito || null, eh: card && card.helpers ? num(card.helpers.ended) : 0
+      // With older transcripts, the active time is from the first one on, so the duration is too.
+      dur: Math.round(Math.max(0, Math.max(num(d.lastActivity), num(d.lastStep)) - (num(d.parts) > 1 && d.firstStep ? Math.min(d.firstStep, num(d.startedAt)) : num(d.startedAt))) / 60000), a: Math.round(num(d.activeMs) / 60000), steps: d.steps, cwd: d.cwd, sid: d.sid,
+      lk: d.links || null, inc: d.incognito || null, ic: [num(d.parts) - 1, num(d.forks), num(hs.live) + num(hs.ended) - num(hs.apart)]
     }, function (m) {
       clear(D.facts);
       factsRow(D.facts, 'Project', m.p || '–', m.cwd);
@@ -1956,7 +1975,7 @@
       factsRow(D.facts, 'Models', m.m.length ? m.m.join(', ') : '–');
       factsRow(D.facts, 'Entry', entryLabel(m.e) || '–');
       factsRow(D.facts, 'Started', m.st ? fmtShortDT(m.st) : '–');
-      if (m.fs && m.st && m.fs < m.st - 60000) factsRow(D.facts, 'First step', fmtShortDT(m.fs), 'The session was resumed: its first step is older than this run');
+      if (m.fs && m.st && m.fs < m.st - 60000) factsRow(D.facts, 'First step', fmtShortDT(m.fs), 'Older than this run: the session was resumed, or goes on from an older transcript');
       factsRow(D.facts, 'Duration', fmtDur(m.dur * 60000));
       factsRow(D.facts, term('Active time', 'active'), fmtDur(m.a * 60000));
       factsRow(D.facts, term('Steps', 'steps'), fmtInt(m.steps));
@@ -1969,7 +1988,8 @@
       (lk.children || []).forEach(function (c) {
         factsRow(D.facts, c.kind === 'fork' ? 'Fork' : c.kind === 'helper' ? 'Helper' : 'Continued in', (c.name || String(c.sid).slice(0, 8)) + ', ' + fmtUsd(c.valueUsd));
       });
-      if (m.eh) factsRow(D.facts, 'Ended helpers', fmtInt(m.eh), 'Sessions that this one started and that have ended. In reports, each is a session of its own.');
+      var inc = ['older transcript', 'ended fork', 'helper'].map(function (w, i) { return m.ic[i] > 0 ? plural(m.ic[i], w) : ''; }).filter(Boolean);
+      factsRow(D.facts, 'Includes', inc.join(', '), 'As on the card: the amount, tokens, steps, prompts and tools count these too. The prompt cache, context, lines and files are of this transcript only.');
     });
 
     dsec('tiles', [d.valueUsd, d.raw, d.cacheHitRate, d.valuePerPrompt, d.prompts], function () {
@@ -2004,7 +2024,7 @@
         : h('p', { class: 'muted', text: 'No steps yet.' }));
     });
 
-    dsec('tools', d.incognito ? null : d.tools || [], function (list) {
+    dsec('tools', d.incognito || d.toolsHidden ? null : d.tools || [], function (list) {
       if (!list) replace(D.tools, h('p', { class: 'muted', text: 'Hidden.' }));
       else replace(D.tools, list.length ? table(['Tool', 'Calls'], list.map(function (x) { return [h('span', { class: 'mono', text: x.tool }), fmtInt(x.calls)]; }))
         : h('p', { class: 'muted', text: 'No tool calls.' }));
@@ -2012,7 +2032,7 @@
 
     dsec('changes', [d.linesAdded, d.linesRemoved, d.filesEdited, (d.compactions || []).length, d.outPerMin, d.toolCalls], function () {
       replace(D.changes,
-        h('dt', { text: 'Lines' }), h('dd', null, h('span', { class: 'pos', text: '+' + fmtInt(d.linesAdded) }), ' ', h('span', { class: 'neg', text: '−' + fmtInt(d.linesRemoved) })),
+        h('dt', { text: 'Lines', title: 'This transcript only, as in the Changes panel' }), h('dd', null, h('span', { class: 'pos', text: '+' + fmtInt(d.linesAdded) }), ' ', h('span', { class: 'neg', text: '−' + fmtInt(d.linesRemoved) })),
         h('dt', { text: 'Files edited' }), h('dd', { text: fmtInt(d.filesEdited) }),
         h('dt', { text: 'Tool calls' }), h('dd', { text: fmtInt(d.toolCalls) }),
         h('dt', { text: 'Compactions' }), h('dd', { text: fmtInt((d.compactions || []).length) }),
@@ -2139,7 +2159,7 @@
 
   function openInReport(d) {
     var first = num(d.firstStep) || num(d.startedAt);
-    var last = Math.max(num(d.lastActivity), first);
+    var last = Math.max(num(d.lastActivity), num(d.lastStep), first);
     if (!first) return;
     var from = Math.floor(first / 60000) * 60000;
     var to = Math.ceil((last + 1) / 60000) * 60000 + 60000;
@@ -2510,7 +2530,6 @@
   }
   function reportTop(d, periods, hasSplit, title, chartHost, card, showSessions) {
     var cur = periods[periods.length - 1], prev = hasSplit ? periods[0] : null;
-    var plural = function (n, one) { return fmtInt(n) + ' ' + one + (n === 1 ? '' : 's'); };
     var was = null;
     if (prev) {
       was = 'Before the split: ' + fmtUsd(prev.valueUsd) + '.';
@@ -2861,9 +2880,9 @@
 
   function openFromReport(sid) {
     setStatus('Opening session…');
-    getJson('/api/session?sid=' + encodeURIComponent(sid)).then(function () {
+    getJson(detailUrl(sid)).then(function (d) {
       setStatus('');
-      openDetail(sid);
+      openDetail(d.newest || sid);   // a report row has the id of the oldest transcript, a card that of the newest
     }, function (e) {
       setStatus(e && e.status === 404 ? goneText(e, 'That session') : 'Could not open the session: ' + (e && e.message ? e.message : 'error'));
     });
@@ -3113,7 +3132,7 @@
       if (ev.key === PRIVACY_KEY || ev.key === null) { privacy = loadPrivacy(); privacyChanged(); }
       if (ev.key !== PINS_KEY && ev.key !== null) return;
       pins = loadPins();
-      livePoller.kick();
+      livePoller.kick(); detailPoller.kick();
     });
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden && view === 'live') { livePoller.kick(); feedPoller.kick(); diffPoller.kick(); detailPoller.kick(); }

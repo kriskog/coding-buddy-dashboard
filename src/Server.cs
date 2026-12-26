@@ -377,7 +377,7 @@ namespace CcDash
                     case "/api/live": result = _an.Live((q["pins"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), q["v"]); break;
                     case "/api/feed": result = _an.Feed(version: q["v"]); break;
                     case "/api/session":
-                        result = _an.Session(q["sid"]);
+                        result = _an.Session(q["sid"], (q["pins"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries));
                         if (result == null) { Send(ctx, 404, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"unknown session\"}")); return; }
                         break;
                     case "/api/projects": result = _an.Projects(L(q["from"]), L(q["to"]) > 0 ? L(q["to"]) : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); break;

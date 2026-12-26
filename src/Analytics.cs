@@ -903,150 +903,44 @@ namespace CcDash
             CacheInfo Cache(string sid) => CacheState(Totals(sid)?.Cache, now);
             // A new array each time: the ones of the sessions are kept.
             double[] AddMix(double[] x, double[] y) => x == null ? y : y == null ? x : x.Zip(y, (p, q) => p + q).ToArray();
-            // Forks and continued chats. An ended older transcript folds into the card of the chat that continues it;
-            // a fork keeps its own card with a label.
-            var excluded = S.ExcludedSids();
-            var (parents, heir) = Chats(excluded);
-            var continued = new HashSet<string>(heir.Keys);
+            var cards = GroupCards(liveBySid, pinList, now);
             (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs, double[] mix) Combined(string sid, out int parts)
             {
                 var a = Agg(sid);
-                parts = 1;
-                var seen = new HashSet<string> { sid };
-                for (var cur = sid; parents.TryGetValue(cur, out var p) && p.kind == "continuation" && heir.TryGetValue(p.sid, out var h) && h == cur
-                         && seen.Add(p.sid) && !liveBySid.ContainsKey(p.sid); cur = p.sid)
+                var chat = cards.Parts(sid);
+                parts = chat.Count;
+                foreach (var older in chat.Skip(1))
                 {
-                    var pa = Agg(p.sid);
+                    var pa = Agg(older);
                     a.raw += pa.raw; a.value += pa.value; a.steps += pa.steps; a.mix = AddMix(a.mix, pa.mix);
-                    parts++;
                 }
                 return a;
             }
             object ForkLabel(string sid)
             {
-                if (!parents.TryGetValue(sid, out var p) || p.kind != "fork") return null;
+                if (!cards.Parents.TryGetValue(sid, out var p) || p.kind != "fork") return null;
                 S.Sessions.TryGetValue(p.sid, out var pm);
                 var name = liveBySid.TryGetValue(p.sid, out var pl) && !string.IsNullOrEmpty(pl.Name) ? pl.Name : pm?.Name ?? Store.ProjectName(pm?.Cwd);
                 return new { sid = p.sid, name, projectKey = Store.ProjectKey(S.ProjCwd(p.sid, pm?.Cwd)), cwdKey = Store.ProjectKey(pm?.Cwd) };
             }
-            // The transcript that shows a chat: the newest one that continues it, unless the older one is running.
-            string NewestOf(string sid)
-            {
-                var seen = new HashSet<string> { sid };
-                while (!liveBySid.ContainsKey(sid) && heir.TryGetValue(sid, out var next) && seen.Add(next)) sid = next;
-                return sid;
-            }
-            // Pins by the session that shows them. A pinned chat that went on in a newer transcript shows there.
-            var pinsBySid = new Dictionary<string, List<string>>();
-            foreach (var pin in pinList.Distinct())
-            {
-                if (string.IsNullOrEmpty(pin)) continue;
-                var target = NewestOf(pin);
-                if (!liveBySid.ContainsKey(target) && S.Sessions.TryGetValue(target, out var pm) && pm.IsForgotten) continue;
-                if (!pinsBySid.TryGetValue(target, out var list)) { list = new List<string>(); pinsBySid[target] = list; }
-                list.Add(pin);
-            }
-            List<string> PinsOf(string sid) => pinsBySid.TryGetValue(sid, out var list) ? list : new List<string>();
-            // Ended sessions that can have a card of their own: pinned, or ended in the last 7 days.
-            // A plugin's own background runs are never listed, neither while they run (ReadLiveSessions) nor after.
-            var ended = S.Sessions.Values.Where(x => !liveBySid.ContainsKey(x.Sid) && !S.IsPluginDataCwd(S.ProjCwd(x.Sid, x.Cwd)))
-                .OrderByDescending(x => x.Last).ToList();
-            // A forgotten one has no card, but its use still counts in the card that it folds into.
-            var recent = ended.Where(x => !x.IsForgotten && !pinsBySid.ContainsKey(x.Sid) && !continued.Contains(x.Sid) && x.Last >= now - RecentEndedMs && x.File != null).ToList();
-            var visible = new HashSet<string>(liveBySid.Keys.Concat(pinsBySid.Keys).Concat(recent.Select(x => x.Sid)));
-            // An ended fork folds into its main session's card, whatever its age (so the total does not drop when the fork gets old).
-            // Forks of forks go to the top-most session that has a card. Running and pinned forks keep their own card.
-            string ForkTarget(string sid)
-            {
-                string top = null;
-                bool fork = false;
-                var seen = new HashSet<string>();
-                for (var cur = sid; seen.Add(cur) && parents.TryGetValue(cur, out var p); cur = p.sid)
-                {
-                    if (p.kind == "fork") fork = true;
-                    var card = NewestOf(p.sid);
-                    if (fork && card != sid && visible.Contains(card)) top = card;
-                }
-                return top;
-            }
-            // A helper (see FindOwners) folds into the card of the session that started it, running or ended. One that waits for
-            // the user, or is pinned, keeps its own card. An excluded one that runs folds into a normal card too, but adds nothing to
-            // its totals; when it has ended, it is in the list of the excluded ones.
-            var host = new Dictionary<string, (string sid, bool helper)>();
-            bool SameList(string x, string y) => excluded.Contains(x) == excluded.Contains(y);
-            bool Apart(string sid, string card) => excluded.Contains(sid) && !excluded.Contains(card);
-            foreach (var l in liveBySid.Values)
-                if (l.Owner != null && liveBySid.ContainsKey(l.Owner) && !pinsBySid.ContainsKey(l.Sid) && StatusGroup(l.Status) != "waiting" && (SameList(l.Sid, l.Owner) || Apart(l.Sid, l.Owner)))
-                    host[l.Sid] = (l.Owner, true);
-            foreach (var m in ended)
-            {
-                if (pinsBySid.ContainsKey(m.Sid) || continued.Contains(m.Sid)) continue;
-                var target = ForkTarget(m.Sid);
-                bool helper = target == null && (target = HelperTarget(m.Sid)) != null;
-                if (target != null) host[m.Sid] = (target, helper);
-            }
-            // The nearest session with a card above an ended helper, or above what came from one. The sessions between them can be too old for a card.
-            string HelperTarget(string sid)
-            {
-                bool helper = false;
-                var seen = new HashSet<string>();
-                for (var cur = sid; cur != null && seen.Add(cur);)
-                {
-                    var up = S.Sessions.TryGetValue(cur, out var m) ? m.HelperOf : null;
-                    if (up != null) helper = true; else up = S.ParentOf(cur).Item1;
-                    cur = up;
-                    var card = cur == null ? null : NewestOf(cur);
-                    if (helper && card != null && card != sid && visible.Contains(card)) return SameList(sid, card) ? card : null;
-                }
-                return null;
-            }
-            // The card that a session ends up in: a helper can have forks and helpers of its own.
-            var forksOf = new Dictionary<string, List<string>>();
-            var folded = new HashSet<string>();
-            var helpers = new HashSet<string>();
-            foreach (var sid in liveBySid.Keys.Concat(ended.Select(x => x.Sid)).Where(host.ContainsKey))
-            {
-                var seen = new HashSet<string>();
-                bool helper = false;
-                var card = sid;
-                while (seen.Add(card) && host.TryGetValue(card, out var h)) { helper |= h.helper; card = h.sid; }
-                if (host.ContainsKey(card)) continue; // a circle
-                if (Apart(sid, card) && !liveBySid.ContainsKey(sid)) continue; // ended: in the list of the excluded ones
-                if (!forksOf.TryGetValue(card, out var list)) { list = new List<string>(); forksOf[card] = list; }
-                list.Add(sid); folded.Add(sid);
-                if (helper) helpers.Add(sid);
-            }
+            List<string> PinsOf(string sid) => cards.Pins.TryGetValue(sid, out var list) ? list : new List<string>();
             (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs, double[] mix) CardTotals(string sid, out int parts, out int forks)
             {
                 var a = Combined(sid, out parts);
                 forks = 0;
-                if (!forksOf.TryGetValue(sid, out var list)) return a;
+                if (!cards.Folds.TryGetValue(sid, out var list)) return a;
                 foreach (var f in list)
                 {
-                    if (Apart(f, sid)) continue;
+                    if (cards.Apart(f, sid)) continue;
                     var fa = Combined(f, out _);
                     a.raw += fa.raw; a.value += fa.value; a.steps += fa.steps; a.mix = AddMix(a.mix, fa.mix);
                     if (liveBySid.ContainsKey(f)) a.outLast5 += fa.outLast5;
-                    if (!helpers.Contains(f)) forks++;
+                    if (!cards.Helpers.Contains(f)) forks++;
                 }
                 return a;
             }
-            // The helpers in a card. keys: what the page needs to see whether one of them is incognito.
-            object HelpersOf(string card)
-            {
-                var all = forksOf.TryGetValue(card, out var list) ? list.Where(helpers.Contains).ToList() : new List<string>();
-                if (all.Count == 0) return null;
-                var running = all.Where(liveBySid.ContainsKey).Select(x => liveBySid[x]).OrderBy(x => x.StartedAt).ToList();
-                string CwdOf(string sid) => liveBySid.TryGetValue(sid, out var l) && l.Cwd != null ? l.Cwd : S.Sessions.TryGetValue(sid, out var m) ? m.Cwd : null;
-                return new
-                {
-                    live = running.Count, working = running.Count(x => StatusGroup(x.Status) == "working"), ended = all.Count - running.Count, apart = all.Count(x => Apart(x, card)),
-                    list = running.Take(20).Select(x => new { name = !string.IsNullOrEmpty(x.Name) ? x.Name : (S.Sessions.TryGetValue(x.Sid, out var hm) ? hm.Name : null) ?? "(untitled)", group = StatusGroup(x.Status) }).ToList(),
-                    keys = all.Select(x => (root: S.RootOf(x), projectKey: Store.ProjectKey(S.ProjCwd(x, CwdOf(x))), cwdKey: Store.ProjectKey(CwdOf(x)))).Distinct()
-                        .Select(x => new { x.root, x.projectKey, x.cwdKey }).ToList()
-                };
-            }
-            foreach (var l in liveBySid.Values.Where(x => !folded.Contains(x.Sid)).OrderByDescending(x => x.UpdatedAt))
+            object HelpersOf(string card) => HelpersIn(cards, liveBySid, card);
+            foreach (var l in liveBySid.Values.Where(x => !cards.Folded.Contains(x.Sid)).OrderByDescending(x => x.UpdatedAt))
             {
                 var a = CardTotals(l.Sid, out var lparts, out var lforks);
                 S.Sessions.TryGetValue(l.Sid, out var m);
@@ -1056,15 +950,15 @@ namespace CcDash
                 shown.Add(l.Sid);
             }
             // A card is as recent as its latest fork, so a fork's use does not drop out of the list with an older main session.
-            long LastUse(SessMeta x) => !forksOf.TryGetValue(x.Sid, out var list) ? x.Last
+            long LastUse(SessMeta x) => !cards.Folds.TryGetValue(x.Sid, out var list) ? x.Last
                 : Math.Max(x.Last, list.Max(f => S.Sessions.TryGetValue(f, out var fm) ? fm.Last : 0));
             // Ended: every pinned one, then the latest of the last 7 days (pins do not use up those places).
             // Excluded sessions have a list of their own, so they do not push other sessions out.
             // One without a single step used nothing: no card. The excluded ones are all counted in their summary.
-            var cardsLeft = recent.Where(x => !folded.Contains(x.Sid) && (excluded.Contains(x.Sid) || CardTotals(x.Sid, out _, out _).steps > 0))
+            var cardsLeft = cards.Recent.Where(x => !cards.Folded.Contains(x.Sid) && (cards.Excluded.Contains(x.Sid) || CardTotals(x.Sid, out _, out _).steps > 0))
                 .OrderByDescending(LastUse).ToList();
-            var excludedCards = cardsLeft.Where(x => excluded.Contains(x.Sid)).ToList();
-            foreach (var m in ended.Where(x => pinsBySid.ContainsKey(x.Sid)).Concat(cardsLeft.Where(x => !excluded.Contains(x.Sid)).Take(RecentEndedMax))
+            var excludedCards = cardsLeft.Where(x => cards.Excluded.Contains(x.Sid)).ToList();
+            foreach (var m in cards.Ended.Where(x => cards.Pins.ContainsKey(x.Sid)).Concat(cardsLeft.Where(x => !cards.Excluded.Contains(x.Sid)).Take(RecentEndedMax))
                          .Concat(excludedCards.Take(RecentEndedMax)))
             {
                 var a = CardTotals(m.Sid, out var eparts, out var eforks);
@@ -1108,7 +1002,7 @@ namespace CcDash
             var mem = Memory();
             var five = CurrentFiveHourWindow(now, plan?.Five?.ResetsAt ?? 0);
             var week = CurrentWeek(now);
-            var groups = live.Where(l => !folded.Contains(l.Sid)).GroupBy(l => StatusGroup(l.Status)).ToDictionary(g => g.Key, g => g.Count());
+            var groups = live.Where(l => !cards.Folded.Contains(l.Sid)).GroupBy(l => StatusGroup(l.Status)).ToDictionary(g => g.Key, g => g.Count());
 
             return new
             {
@@ -1139,6 +1033,153 @@ namespace CcDash
                 touched,
                 store = new { steps = S.Steps.Count, events = S.Events.Count, sessions = S.Sessions.Count }
             };
+        }
+
+        /// <summary>Which sessions share a card. The cards and the session panel both add up what this says, so their numbers agree.</summary>
+        sealed class CardGroups
+        {
+            public HashSet<string> Excluded;
+            public Dictionary<string, (string sid, string kind)> Parents;
+            /// <summary>Pins by the session that shows them.</summary>
+            public Dictionary<string, List<string>> Pins;
+            /// <summary>Ended sessions, latest first, and those of them that can have a card without a pin.</summary>
+            public List<SessMeta> Ended, Recent;
+            /// <summary>What folds into a card: ended forks, and helpers. By the session of the card.</summary>
+            public Dictionary<string, List<string>> Folds = new Dictionary<string, List<string>>();
+            /// <summary>All that folds into some card, and the helpers (or what came from one) among them.</summary>
+            public HashSet<string> Folded = new HashSet<string>(), Helpers = new HashSet<string>();
+            /// <summary>The session's transcript and the older ones that it continues, newest first.</summary>
+            public Func<string, List<string>> Parts;
+            /// <summary>The transcript that shows a chat.</summary>
+            public Func<string, string> NewestOf;
+
+            /// <summary>An excluded session on a normal card: it is listed there, but adds nothing to the numbers.</summary>
+            public bool Apart(string sid, string card) => Excluded.Contains(sid) && !Excluded.Contains(card);
+        }
+
+        /// <summary>also: a session to group as if it had a card, for one that is too old for the list.</summary>
+        CardGroups GroupCards(Dictionary<string, LiveSession> liveBySid, IEnumerable<string> pins, long now, string also = null)
+        {
+            // Forks and continued chats. An ended older transcript folds into the card of the chat that continues it;
+            // a fork keeps its own card with a label.
+            var excluded = S.ExcludedSids();
+            var (parents, heir) = Chats(excluded);
+            var g = new CardGroups { Excluded = excluded, Parents = parents };
+            var continued = new HashSet<string>(heir.Keys);
+            List<string> Parts(string sid)
+            {
+                var parts = new List<string> { sid };
+                for (var cur = sid; parents.TryGetValue(cur, out var p) && p.kind == "continuation" && heir.TryGetValue(p.sid, out var h) && h == cur
+                         && !parts.Contains(p.sid) && !liveBySid.ContainsKey(p.sid); cur = p.sid) parts.Add(p.sid);
+                return parts;
+            }
+            // The transcript that shows a chat: the newest one that continues it, unless the older one is running.
+            string NewestOf(string sid)
+            {
+                var seen = new HashSet<string> { sid };
+                while (!liveBySid.ContainsKey(sid) && heir.TryGetValue(sid, out var next) && seen.Add(next)) sid = next;
+                return sid;
+            }
+            // Pins by the session that shows them. A pinned chat that went on in a newer transcript shows there.
+            var pinsBySid = new Dictionary<string, List<string>>();
+            foreach (var pin in pins.Distinct())
+            {
+                if (string.IsNullOrEmpty(pin)) continue;
+                var target = NewestOf(pin);
+                if (!liveBySid.ContainsKey(target) && S.Sessions.TryGetValue(target, out var pm) && pm.IsForgotten) continue;
+                if (!pinsBySid.TryGetValue(target, out var list)) { list = new List<string>(); pinsBySid[target] = list; }
+                list.Add(pin);
+            }
+            // Ended sessions that can have a card of their own: pinned, or ended in the last 7 days.
+            // A plugin's own background runs are never listed, neither while they run (ReadLiveSessions) nor after.
+            var ended = S.Sessions.Values.Where(x => !liveBySid.ContainsKey(x.Sid) && !S.IsPluginDataCwd(S.ProjCwd(x.Sid, x.Cwd)))
+                .OrderByDescending(x => x.Last).ToList();
+            // A forgotten one has no card, but its use still counts in the card that it folds into.
+            var recent = ended.Where(x => !x.IsForgotten && !pinsBySid.ContainsKey(x.Sid) && !continued.Contains(x.Sid) && x.Last >= now - RecentEndedMs && x.File != null).ToList();
+            var visible = new HashSet<string>(liveBySid.Keys.Concat(pinsBySid.Keys).Concat(recent.Select(x => x.Sid)));
+            if (also != null) visible.Add(NewestOf(also));
+            // An ended fork folds into its main session's card, whatever its age (so the total does not drop when the fork gets old).
+            // Forks of forks go to the top-most session that has a card. Running and pinned forks keep their own card.
+            string ForkTarget(string sid)
+            {
+                string top = null;
+                bool fork = false;
+                var seen = new HashSet<string>();
+                for (var cur = sid; seen.Add(cur) && parents.TryGetValue(cur, out var p); cur = p.sid)
+                {
+                    if (p.kind == "fork") fork = true;
+                    var card = NewestOf(p.sid);
+                    if (fork && card != sid && visible.Contains(card)) top = card;
+                }
+                return top;
+            }
+            // A helper (see FindOwners) folds into the card of the session that started it, running or ended. One that waits for
+            // the user, or is pinned, keeps its own card. An excluded one that runs folds into a normal card too, but adds nothing to
+            // its totals; when it has ended, it is in the list of the excluded ones.
+            var host = new Dictionary<string, (string sid, bool helper)>();
+            bool SameList(string x, string y) => excluded.Contains(x) == excluded.Contains(y);
+            foreach (var l in liveBySid.Values)
+                if (l.Owner != null && liveBySid.ContainsKey(l.Owner) && !pinsBySid.ContainsKey(l.Sid) && StatusGroup(l.Status) != "waiting" && (SameList(l.Sid, l.Owner) || g.Apart(l.Sid, l.Owner)))
+                    host[l.Sid] = (l.Owner, true);
+            foreach (var m in ended)
+            {
+                if (pinsBySid.ContainsKey(m.Sid) || continued.Contains(m.Sid)) continue;
+                var target = ForkTarget(m.Sid);
+                bool helper = target == null && (target = HelperTarget(m.Sid)) != null;
+                if (target != null) host[m.Sid] = (target, helper);
+            }
+            // The nearest session with a card above an ended helper, or above what came from one. The sessions between them can be too old for a card.
+            string HelperTarget(string sid)
+            {
+                bool helper = false;
+                var seen = new HashSet<string>();
+                for (var cur = sid; cur != null && seen.Add(cur);)
+                {
+                    var up = S.Sessions.TryGetValue(cur, out var m) ? m.HelperOf : null;
+                    if (up != null) helper = true; else up = S.ParentOf(cur).Item1;
+                    cur = up;
+                    var card = cur == null ? null : NewestOf(cur);
+                    if (helper && card != null && card != sid && visible.Contains(card)) return SameList(sid, card) ? card : null;
+                }
+                return null;
+            }
+            // The card that a session ends up in: a helper can have forks and helpers of its own.
+            foreach (var sid in liveBySid.Keys.Concat(ended.Select(x => x.Sid)).Where(host.ContainsKey))
+            {
+                var seen = new HashSet<string>();
+                bool helper = false;
+                var card = sid;
+                while (seen.Add(card) && host.TryGetValue(card, out var h)) { helper |= h.helper; card = h.sid; }
+                if (host.ContainsKey(card)) continue; // a circle
+                if (g.Apart(sid, card) && !liveBySid.ContainsKey(sid)) continue; // ended: in the list of the excluded ones
+                if (!g.Folds.TryGetValue(card, out var list)) { list = new List<string>(); g.Folds[card] = list; }
+                list.Add(sid); g.Folded.Add(sid);
+                if (helper) g.Helpers.Add(sid);
+            }
+            g.Pins = pinsBySid; g.Ended = ended; g.Recent = recent; g.Parts = Parts; g.NewestOf = NewestOf;
+            return g;
+        }
+
+        /// <summary>The helpers in a card. keys: what the page needs to see whether one of them is incognito.</summary>
+        object HelpersIn(CardGroups g, Dictionary<string, LiveSession> liveBySid, string card)
+        {
+            var all = g.Folds.TryGetValue(card, out var list) ? list.Where(g.Helpers.Contains).ToList() : new List<string>();
+            if (all.Count == 0) return null;
+            var running = all.Where(liveBySid.ContainsKey).Select(x => liveBySid[x]).OrderBy(x => x.StartedAt).ToList();
+            return new
+            {
+                live = running.Count, working = running.Count(x => StatusGroup(x.Status) == "working"), ended = all.Count - running.Count, apart = all.Count(x => g.Apart(x, card)),
+                list = running.Take(20).Select(x => new { name = !string.IsNullOrEmpty(x.Name) ? x.Name : (S.Sessions.TryGetValue(x.Sid, out var hm) ? hm.Name : null) ?? "(untitled)", group = StatusGroup(x.Status) }).ToList(),
+                keys = KeysOf(liveBySid, all)
+            };
+        }
+
+        /// <summary>What the page needs to see whether one of these sessions is incognito or in a hidden project.</summary>
+        object KeysOf(Dictionary<string, LiveSession> liveBySid, IEnumerable<string> sids)
+        {
+            string CwdOf(string sid) => liveBySid.TryGetValue(sid, out var l) && l.Cwd != null ? l.Cwd : S.Sessions.TryGetValue(sid, out var m) ? m.Cwd : null;
+            return sids.Select(x => (root: S.RootOf(x), projectKey: Store.ProjectKey(S.ProjCwd(x, CwdOf(x))), cwdKey: Store.ProjectKey(CwdOf(x)))).Distinct()
+                .Select(x => new { x.root, x.projectKey, x.cwdKey }).ToList();
         }
 
         /// <summary>What a session's steps add up to, or null when it has none. Kept until one of its steps is new or changed (the
@@ -4113,7 +4154,7 @@ namespace CcDash
         }
 
         /// <summary>The session this one came from, and the forks and continued chats that came from it.</summary>
-        object Links(string sid)
+        object Links(string sid, List<LiveSession> live)
         {
             string Name(string id) => S.Sessions.TryGetValue(id, out var m) ? m.Name ?? Store.ProjectName(m.Cwd) : null;
             string Cwd(string id) => S.Sessions.TryGetValue(id, out var m) ? m.Cwd : null;
@@ -4129,7 +4170,6 @@ namespace CcDash
                 children.Add(new { sid = other, name = Name(other), projectKey = Proj(other), cwdKey = Store.ProjectKey(Cwd(other)), kind = cp.Item2, valueUsd = Math.Round(v, 4) });
             }
             // The helpers that run now, and theirs. An ended one is in the reports as a session of its own.
-            var live = ReadLiveSessions();
             var above = new HashSet<string> { sid };
             for (int n = 0; n < above.Count;) { n = above.Count; foreach (var l in live) if (l.Owner != null && above.Contains(l.Owner)) above.Add(l.Sid); }
             foreach (var l in live.Where(x => x.Sid != sid && above.Contains(x.Sid)))
@@ -4227,15 +4267,28 @@ namespace CcDash
         static object TokenSplit(long cr, long cw5, long cw1h, long inp, long outp) =>
             new { cacheRead = cr, cacheWrite5m = cw5, cacheWrite1h = cw1h, input = inp, output = outp };
 
-        /// <summary>Everything about one session: token and value split, cache, models, context growth, tools. Null if unknown.</summary>
-        public object Session(string sid)
+        public object Session(string sid) => Session(sid, null);
+
+        /// <summary>
+        /// Everything about one session: token and value split, cache, models, context growth, tools. Null if unknown. The amount,
+        /// tokens, steps, prompts and tools are those of its card: with the older transcripts, ended forks and helpers in it. The
+        /// cache, context, compactions and edits are of this transcript only. pins: as in Live, they decide what has its own card.
+        /// </summary>
+        public object Session(string sid, IEnumerable<string> pins)
         {
             if (string.IsNullOrEmpty(sid)) return null;
             long now = Now();
-            var steps = S.StepList.Where(s => s.Sid == sid).ToList();
+            var own = S.StepsOf(sid)?.Steps ?? new List<Step>();
             S.Sessions.TryGetValue(sid, out var m);
-            if (steps.Count == 0 && m == null) return null;
-            var live = ReadLiveSessions().Where(l => l.Sid == sid).OrderByDescending(l => l.UpdatedAt).FirstOrDefault();
+            if (own.Count == 0 && m == null) return null;
+            var allLive = ReadLiveSessions();
+            var liveBySid = allLive.GroupBy(l => l.Sid).ToDictionary(x => x.Key, x => x.OrderByDescending(l => l.UpdatedAt).First());
+            liveBySid.TryGetValue(sid, out var live);
+            var cards = GroupCards(liveBySid, pins ?? Enumerable.Empty<string>(), now, sid);
+            var chat = cards.Parts(sid);
+            var folds = cards.Folds.TryGetValue(sid, out var fl) ? fl.Where(x => !cards.Apart(x, sid)).ToList() : new List<string>();
+            var members = new HashSet<string>(chat.Concat(folds.SelectMany(cards.Parts)));
+            var steps = members.Count == 1 ? own : S.StepList.Where(s => members.Contains(s.Sid)).ToList();
 
             long cr = 0, cw5 = 0, cw1h = 0, inp = 0, outp = 0, raw = 0, last5 = 0;
             double vCr = 0, vCw5 = 0, vCw1h = 0, vIn = 0, vOut = 0, weighted = 0;
@@ -4256,34 +4309,38 @@ namespace CcDash
                 models.TryGetValue(mk, out var mv); models[mk] = (mv.steps + 1, mv.raw + s.Raw, mv.value + v);
                 if (prevTs > 0 && s.Ts - prevTs <= gapMs) activeMs += s.Ts - prevTs;
                 prevTs = s.Ts;
-                if (s.Ts >= now - 5 * 60_000L) last5 += s.Out;
+                // As on the card: the rate is of what runs.
+                if (s.Ts >= now - 5 * 60_000L && (s.Sid == sid || liveBySid.ContainsKey(s.Sid))) last5 += s.Out;
             }
             double value = vCr + vCw5 + vCw1h + vIn + vOut;
 
-            var main = steps.Where(s => !s.Agent).ToList();
+            var main = own.Where(s => !s.Agent).ToList();
             var cache = CacheState(main, now);
             // Context per main step, thinned to at most 300 points (keep the last one).
             int stride = Math.Max(1, (int)Math.Ceiling(main.Count / 300.0));
             var series = main.Where((s, i) => i % stride == 0 || i == main.Count - 1).Select(s => new[] { s.Ts, s.Context }).ToList();
 
-            var evs = S.EventList.Where(e => e.Sid == sid).ToList();
+            var evs = S.EventList.Where(e => members.Contains(e.Sid)).ToList();
             var tools = evs.Where(e => e.K == 't').GroupBy(e => e.File ?? "tool").Select(g => new { tool = g.Key, calls = g.Count() })
                 .OrderByDescending(x => x.calls).Take(10).ToList();
             int prompts = evs.Count(e => e.K == 'p');
-            var edits = evs.Where(e => e.K == 'e').ToList();
+            var edits = evs.Where(e => e.K == 'e' && e.Sid == sid).ToList();
             long first = steps.Count > 0 ? steps[0].Ts : (m?.First ?? 0);
-            long lastTs = steps.Count > 0 ? steps[steps.Count - 1].Ts : (m?.Last ?? 0);
+            long lastTs = own.Count > 0 ? own[own.Count - 1].Ts : (m?.Last ?? 0);
             long denom = cr + cw5 + cw1h + inp;
             var cwd = live?.Cwd ?? m?.Cwd;
 
             return new
             {
-                sid, root = S.RootOf(sid), forgotten = m?.IsForgotten == true, live = live != null, pid = live?.Pid ?? 0, links = Links(sid),
+                sid, root = S.RootOf(sid), forgotten = m?.IsForgotten == true, live = live != null, pid = live?.Pid ?? 0, links = Links(sid, allLive),
+                // What the numbers include, and the transcript that shows this chat.
+                parts = chat.Count, forks = folds.Count(x => !cards.Helpers.Contains(x)), helpers = HelpersIn(cards, liveBySid, sid), keys = KeysOf(liveBySid, members.Where(x => x != sid)), newest = cards.NewestOf(sid),
                 name = live?.Name ?? m?.Name ?? Store.ProjectName(cwd),
                 cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd),
                 broadFolder = Store.IsBroadFolder(S.ProjCwd(sid, cwd), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,
                 status = live?.Status ?? "ended", group = live != null ? StatusGroup(live.Status) : "ended",
                 startedAt = live?.StartedAt > 0 ? live.StartedAt : first, firstStep = first, lastActivity = Math.Max(lastTs, live?.UpdatedAt ?? 0),
+                lastStep = steps.Count > 0 ? steps[steps.Count - 1].Ts : lastTs,
                 activeMs, steps = steps.Count, raw, weighted = Math.Round(weighted), valueUsd = Math.Round(value, 4),
                 tokens = TokenSplit(cr, cw5, cw1h, inp, outp),
                 value = new { cacheRead = Math.Round(vCr, 4), cacheWrite5m = Math.Round(vCw5, 4), cacheWrite1h = Math.Round(vCw1h, 4), input = Math.Round(vIn, 4), output = Math.Round(vOut, 4) },
@@ -4292,7 +4349,7 @@ namespace CcDash
                 toolCalls = evs.Count(e => e.K == 't'),
                 linesAdded = edits.Sum(e => e.Add), linesRemoved = edits.Sum(e => e.Del),
                 filesEdited = edits.Select(e => e.File).Where(f => f != null).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
-                compactions = evs.Where(e => e.K == 'c').Select(e => e.Ts).ToList(),
+                compactions = evs.Where(e => e.K == 'c' && e.Sid == sid).Select(e => e.Ts).ToList(),
                 outPerMin = Math.Round(last5 / 5.0),
                 main = new { steps = mainSteps, raw = mainRaw, valueUsd = Math.Round(mainV, 4) },
                 sub = new { steps = subSteps, raw = subRaw, valueUsd = Math.Round(subV, 4) },
