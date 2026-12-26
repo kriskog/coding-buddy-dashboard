@@ -225,6 +225,17 @@
   var privacy = loadPrivacy();
   function loadPrivacy() { try { return loadStore(window.localStorage, PRIVACY_KEY); } catch (e) { return {}; } }
   function savePrivacy() { try { saveStore(window.localStorage, PRIVACY_KEY, privacy); } catch (e) { } }
+  /** After a session was forgotten: no pin, and no real folder in the browser's storage. An entry that hides a whole project
+      keeps its folder, or the other sessions of that project would show again. */
+  function forgetInBrowser(sids) {
+    pins = pins.filter(function (p) { return sids.indexOf(p) < 0; });
+    try { saveStore(window.localStorage, PINS_KEY, pins); } catch (e) { }
+    sids.forEach(function (id) {
+      var e = privacy[id];
+      if (e && !(e.on && e.hideProject)) { delete e.projectKey; delete e.below; }
+    });
+    savePrivacy();
+  }
   /** The saved entry of a session, on or off. Moves it to the root id when a later scan linked the chat to an older one. */
   function privacyEntry(root, sid) {
     if (root && privacy[root]) return privacy[root];
@@ -366,9 +377,9 @@
         (d.periods || []).forEach(function (p) { p.tools = []; });
       }
       (d.periods || []).forEach(function (p) { p.projects = (p.projects || []).filter(projOk); });
-      d.sessionsAll = (d.sessionsAll || []).filter(function (x) { return incognito(x.sid) || !rowHidden(x); });
+      d.sessionsAll = (d.sessionsAll || []).filter(function (x) { return incognito(x.root, x.sid) || !rowHidden(x); });
       d.sessionsAll.forEach(function (x) {
-        e = incognito(x.sid);
+        e = incognito(x.root, x.sid);
         if (!e || !maskSession(x, e, true)) return;
         x.autoName = false;   // the user chose this name
         x.recacheUsd = HIDDEN;
@@ -764,6 +775,54 @@
         livePoller.kick();
       })
       .catch(function (e) { clearTimeout(timer); window.alert('Could not save the reset: ' + (e && e.message ? e.message : e)); });
+  }
+
+  /** A forget that failed can be half done on the server: the button stays usable for it. */
+  var forgetFailed = null;
+  function forgetSession(d) {
+    if (!window.confirm('Forget this session?\n\n' +
+      'The dashboard deletes its title, project, branch, file names and links to its transcript, and the card goes away. ' +
+      'Older parts of the chat, and its ended forks and helpers, go with it, except pinned ones.\n\n' +
+      'Tokens, times and amounts stay in your totals, under "Forgotten sessions".\n\n' +
+      'You cannot undo this. Claude Code\'s own transcript is not deleted.')) return Promise.resolve();
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, FETCH_TIMEOUT_MS) : null;
+    var others = pins.filter(function (p) { return p !== d.sid; });
+    var url = '/api/forget?sid=' + encodeURIComponent(d.sid) + (others.length ? '&pins=' + others.map(encodeURIComponent).join(',') : '');
+    D.btnForget.disabled = true;
+    $('forget-status').textContent = '';
+    return fetch(url, { method: 'POST', cache: 'no-store', credentials: 'omit', headers: { 'X-Dash-Token': authToken }, signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) {
+        clearTimeout(timer);
+        if (r.status === 401) { showAuth(); throw new Error('not signed in'); }
+        if (r.status === 409) return r.json().then(function (x) {
+          throw new Error(x.error === 'pinned' ? 'it is part of a chat that you pinned. Unpin that card first, or forget it from there.' : 'this chat is running. End it first.');
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      })
+      .then(function (x) {
+        var gone = x.sessions || [d.sid];
+        forgetFailed = null;
+        forgetInBrowser(gone);
+        // The report's project choice has the real folder. (The entry of a hidden project is not in it.)
+        selectedProjects = selectedProjects.filter(function (k) { return k !== d.projectKey; });
+        sess.projects = selectedProjects.slice();
+        if (gone.indexOf(sess.sid) >= 0) sess.sid = null;
+        saveSess();
+        gone.forEach(function (id) { var c = cards.get(id); if (c) c.el.remove(); cards.delete(id); });   // so the focus goes to a card that stays
+        detailReturn = null;
+        if (detailSid === d.sid) closeDetail();
+        $('forget-status').textContent = 'The session was forgotten.';
+        // Lists on the page that can still name it.
+        [livePoller, feedPoller, diffPoller].forEach(function (p) { p.kick(); });
+        if (lastReport) runReport();
+        if (reportInit) { buildProjMenu(); updateProjBtn(); loadProjects(); }
+      })
+      .catch(function (e) {
+        clearTimeout(timer); D.btnForget.disabled = false; forgetFailed = d.sid;
+        window.alert('Could not forget the session: ' + (e && e.message ? e.message : e));
+      });
   }
 
   function initPlanReset() {
@@ -1617,6 +1676,7 @@
     D.btnDiff = h('button', { type: 'button', class: 'btn', title: 'Show the changes of this session in the Changes panel' }, 'Show diff');
     D.btnReport = h('button', { type: 'button', class: 'btn', title: 'Open the report for this session\'s time range and project' }, 'Open in report');
     D.btnInc = h('button', { type: 'button', class: 'btn', 'aria-expanded': 'false', title: 'Show this session under another name, folder and amount' }, 'Incognito');
+    D.btnForget = h('button', { type: 'button', class: 'btn d-forget' }, 'Forget…');
     buildIncognitoForm();
     D.again = h('button', { type: 'button', class: 'btn' }, 'Show this project again');
     D.againText = h('span', { text: 'Hidden because the project of another session is hidden.' });
@@ -1643,6 +1703,7 @@
     D.close.addEventListener('click', closeDetail);
     D.btnDiff.addEventListener('click', function () { if (detailSid) showDiffFor(detailSid); });
     D.btnReport.addEventListener('click', function () { if (detailData) openInReport(detailData); });
+    D.btnForget.addEventListener('click', function () { if (detailData) forgetSession(detailData); });
     [D.tTok, D.tVal].forEach(function (b) {
       b.addEventListener('click', function () {
         detailMode = b === D.tVal ? 'value' : 'tokens';
@@ -1658,7 +1719,7 @@
     D.body = h('div', null,
       D.facts,
       D.hid,
-      h('div', { class: 'd-actions' }, D.btnDiff, D.btnReport, D.btnInc),
+      h('div', { class: 'd-actions' }, D.btnDiff, D.btnReport, D.btnInc, D.btnForget),
       D.inc,
       D.tiles,
       dSection('Token breakdown', D.mix, h('div', { class: 'toggle', role: 'group', 'aria-label': 'Show tokens or value' }, D.tTok, D.tVal)),
@@ -1838,6 +1899,8 @@
     setText(D.sub, groupLabel(group) + (d.status && d.status !== group && d.live ? ' (' + d.status + ')' : '') + ', last activity ' + ago(d.lastActivity));
     D.btnDiff.disabled = !findSession(d.sid) || !!d.incognito;
     D.btnReport.disabled = !!d.incognito;
+    D.btnForget.disabled = !!d.live || (!!d.forgotten && forgetFailed !== d.sid);
+    D.btnForget.title = d.live ? 'End the session first' : d.forgotten ? 'This session was forgotten' : 'Delete the title, project, branch and file names of this session from the dashboard';
     setText(D.btnInc, d.incognito && !d.incognito.byProject ? 'Incognito: on' : 'Incognito');
     // Someone may see this view on a shared screen: no real name here.
     D.hid.hidden = !(d.incognito && d.incognito.byProject && hiddenBy(d).length);

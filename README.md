@@ -15,7 +15,7 @@
 - **Changes.** What a session changed, file by file.
 - **Activity feed.** Prompts, replies and tool calls of the last 2 hours, with common secret formats masked.
 - **Reports.** One period, or two side by side, by day, model, project and tool. Export as a single HTML file.
-- **Incognito and pins.** Hide a session or a whole project before you share your screen. Pin the sessions you want to keep in view.
+- **Incognito, forget and pins.** Hide a session or a whole project before you share your screen, or make the dashboard forget a session for good. Pin the sessions you want to keep in view.
 - **Local only.** No telemetry, no CDN, no packages. The page is served on `localhost` only, and other computers are refused.
 
 ## Quick start

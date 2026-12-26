@@ -40,6 +40,7 @@ namespace CcDash
         public List<LiveSession> ReadLiveSessions()
         {
             var list = new List<LiveSession>();
+            _liveMissed = false;
             var dir = Path.Combine(C.ClaudeDir, "sessions");
             if (!Directory.Exists(dir)) return list;
             foreach (var f in Directory.EnumerateFiles(dir, "*.json"))
@@ -60,10 +61,29 @@ namespace CcDash
                     if (S.IsPluginDataCwd(ls.Cwd)) continue; // a plugin's own background run
                     list.Add(ls);
                 }
-                catch (Exception) { /* file being rewritten or not a session file */ }
+                catch (Exception)
+                {
+                    // File being rewritten or not a session file. The name is the process id: a file that a dead one left says nothing.
+                    if (File.Exists(f) && int.TryParse(Path.GetFileNameWithoutExtension(f), out var pid) && pid > 0 && Alive(pid, 0, out _)) _liveMissed = true;
+                }
             }
             FindOwners(list);
             return list;
+        }
+
+        /// <summary>The last ReadLiveSessions could not read the file of a process that runs.</summary>
+        bool _liveMissed;
+
+        /// <summary>Ids of the sessions that run. An error when one cannot be read: what is forgotten does not come back.</summary>
+        HashSet<string> LiveForSure()
+        {
+            for (int i = 0; ; i++)
+            {
+                var live = ReadLiveSessions();
+                if (!_liveMissed) return new HashSet<string>(live.Select(l => l.Sid));
+                if (i == 3) throw new IOException("The list of running sessions cannot be read now");
+                System.Threading.Thread.Sleep(50);
+            }
         }
 
         // ---------- helpers: sessions that another session started ----------
@@ -884,21 +904,8 @@ namespace CcDash
             long[] Mix(string sid) => Totals(sid)?.Mix ?? new long[4];
             // Forks and continued chats. An ended older transcript folds into the card of the chat that continues it;
             // a fork keeps its own card with a label.
-            var parents = new Dictionary<string, (string sid, string kind)>();
-            // Excluded and other sessions never share a card: only one of them is in the gauges.
             var excluded = S.ExcludedSids();
-            foreach (var sid in S.Sessions.Keys)
-            {
-                var p = S.ParentOf(sid);
-                if (p.Item1 != null && excluded.Contains(sid) == excluded.Contains(p.Item1)) parents[sid] = (p.Item1, p.Item2);
-            }
-            // An older transcript folds into one card only: the newest transcript that continues it.
-            var heir = new Dictionary<string, string>();
-            foreach (var x in parents.Where(x => x.Value.kind == "continuation"))
-            {
-                long born = S.Sessions.TryGetValue(x.Key, out var xm) ? xm.Born : 0;
-                if (!heir.TryGetValue(x.Value.sid, out var cur) || (S.Sessions.TryGetValue(cur, out var cm) ? cm.Born : 0) < born) heir[x.Value.sid] = x.Key;
-            }
+            var (parents, heir) = Chats(excluded);
             var continued = new HashSet<string>(heir.Keys);
             (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) Combined(string sid, out int parts)
             {
@@ -934,6 +941,7 @@ namespace CcDash
             {
                 if (string.IsNullOrEmpty(pin)) continue;
                 var target = NewestOf(pin);
+                if (!liveBySid.ContainsKey(target) && S.Sessions.TryGetValue(target, out var pm) && pm.IsForgotten) continue;
                 if (!pinsBySid.TryGetValue(target, out var list)) { list = new List<string>(); pinsBySid[target] = list; }
                 list.Add(pin);
             }
@@ -942,7 +950,8 @@ namespace CcDash
             // A plugin's own background runs are never listed, neither while they run (ReadLiveSessions) nor after.
             var ended = S.Sessions.Values.Where(x => !liveBySid.ContainsKey(x.Sid) && !S.IsPluginDataCwd(S.ProjCwd(x.Sid, x.Cwd)))
                 .OrderByDescending(x => x.Last).ToList();
-            var recent = ended.Where(x => !pinsBySid.ContainsKey(x.Sid) && !continued.Contains(x.Sid) && x.Last >= now - RecentEndedMs && x.File != null).ToList();
+            // A forgotten one has no card, but its use still counts in the card that it folds into.
+            var recent = ended.Where(x => !x.IsForgotten && !pinsBySid.ContainsKey(x.Sid) && !continued.Contains(x.Sid) && x.Last >= now - RecentEndedMs && x.File != null).ToList();
             var visible = new HashSet<string>(liveBySid.Keys.Concat(pinsBySid.Keys).Concat(recent.Select(x => x.Sid)));
             // An ended fork folds into its main session's card, whatever its age (so the total does not drop when the fork gets old).
             // Forks of forks go to the top-most session that has a card. Running and pinned forks keep their own card.
@@ -1079,7 +1088,7 @@ namespace CcDash
             // Files touched today.
             var rootOf = new Dictionary<string, string>();
             string RootCached(string sid) { if (!rootOf.TryGetValue(sid, out var r)) rootOf[sid] = r = S.RootOf(sid); return r; }
-            var touched = S.EventsFrom(midnight).Where(e => e.K == 'e')
+            var touched = S.EventsFrom(midnight).Where(e => e.K == 'e' && !Store.IsForgottenFile(e.File))
                 .GroupBy(e => e.File, StringComparer.OrdinalIgnoreCase)
                 .OrderByDescending(g => g.Max(x => x.Ts)).Take(30)
                 .Select(g => new
@@ -1205,7 +1214,8 @@ namespace CcDash
         /// </summary>
         public (bool git, string branch) GitInfo(string cwd)
         {
-            if (string.IsNullOrEmpty(cwd) || IsNetworkPath(cwd)) return (false, null);
+            // Not a full path: it would be looked for in the dashboard's own folder.
+            if (string.IsNullOrEmpty(cwd) || IsNetworkPath(cwd) || !Path.IsPathFullyQualified(cwd)) return (false, null);
             long now = Now();
             if (_gitDirCache.TryGetValue(cwd, out var c) && now - c.at < 60_000) return (c.git, c.branch);
             bool git = false; string branch = null;
@@ -2612,7 +2622,7 @@ namespace CcDash
             var inputs = new List<object> { _run, max };
             foreach (var sid in sids)
             {
-                if (!S.Sessions.TryGetValue(sid, out var m) || m.File == null) continue;
+                if (!S.Sessions.TryGetValue(sid, out var m) || m.File == null || m.IsForgotten) continue;
                 var part = ReadFeedPart(sid, m, since, tick);
                 if (part == null) continue;
                 parts[sid] = part;
@@ -2621,7 +2631,7 @@ namespace CcDash
                 string projectKey = Store.ProjectKey(S.ProjCwd(sid, m.Cwd)), cwdKey = Store.ProjectKey(m.Cwd);
                 var name = live.TryGetValue(sid, out var l) && !string.IsNullOrEmpty(l.Name) ? l.Name : (m.Name ?? Store.ProjectName(m.Cwd));
                 inputs.AddRange(new object[] { sid, root, projectKey, cwdKey, name, part.Stamp });
-                foreach (var x in part.Items) if (x.Ts >= since) items.Add((x, sid, root, projectKey, cwdKey, name));
+                foreach (var x in part.Items) if (x.Ts >= since && x.Ts > m.Forgotten) items.Add((x, sid, root, projectKey, cwdKey, name));
             }
             _feedParts = parts;
             _feedTick = tick;
@@ -2754,6 +2764,10 @@ namespace CcDash
         public sealed class ChangesTarget
         {
             public string Sid, Cwd, File;
+            /// <summary>Forgotten and not used since.</summary>
+            public bool Forgotten;
+            /// <summary>Edits up to this time were forgotten.</summary>
+            public long ForgottenUntil;
             /// <summary>The folder is in gitDiffFolders: show the Git diff.</summary>
             public bool Git;
             /// <summary>Keys of edits that the store counts for another session (a continued chat repeats messages of the old transcript).</summary>
@@ -2763,10 +2777,11 @@ namespace CcDash
         /// <summary>Call under the store lock.</summary>
         public ChangesTarget FindChanges(string sid)
         {
+            if (sid != null && S.Sessions.TryGetValue(sid, out var gone) && gone.IsForgotten) return new ChangesTarget { Sid = sid, Forgotten = true };
             var t = new ChangesTarget { Sid = sid, Cwd = SessionCwd(sid) };
             t.Git = C.DiffEnabled && C.GitDiffAllowed(t.Cwd);
             if (!C.DiffEnabled || t.Git || string.IsNullOrEmpty(sid) || !S.Sessions.TryGetValue(sid, out var m) || m.File == null) return t;
-            t.File = m.File;
+            t.File = m.File; t.ForgottenUntil = m.Forgotten;
             foreach (var e in S.Events.Values) if (e.K == 'e' && e.Sid != sid) t.Others.Add(e.Key);
             return t;
         }
@@ -2784,6 +2799,7 @@ namespace CcDash
         /// counted on it, as for the live view and the feed: a system clock that is set back must not keep an old list.</summary>
         public object Changes(ChangesTarget t, string open, string all, string version, long tick)
         {
+            if (t.Forgotten) return NoChanges(null, "This session was forgotten");
             if (!C.DiffEnabled || t.Git) return DiffForCwd(t.Cwd);
             if (t.File == null) return NoChanges(t.Cwd, "No transcript for this session yet");
             try
@@ -3060,7 +3076,7 @@ namespace CcDash
                         e = FileEdit.Read(r) ?? (calls != null && J.Obj(r, "message", out var um) ? calls.Finish(r, um) : null);
                     }
                     catch (Exception) { continue; } // torn or bad line, also half a surrogate pair: skipped, as the ingest does
-                    if (e == null || e.Ts == 0) continue;
+                    if (e == null || e.Ts == 0 || e.Ts <= t.ForgottenUntil) continue;
                     var key = Store.ProjectKey(e.File);
                     if (only != null && !only.Contains(key)) continue;
                     if (!files.TryGetValue(key, out var f)) files[key] = f = new ChangedFile { Key = key, Id = FileId(e.File), File = e.File };
@@ -4110,6 +4126,88 @@ namespace CcDash
             return new { parent = p.Item1 == null ? (object)null : new { sid = p.Item1, name = Name(p.Item1), projectKey = Proj(p.Item1), cwdKey = Store.ProjectKey(Cwd(p.Item1)), kind = p.Item2 }, children };
         }
 
+        /// <summary>What each session came from, and for an older transcript the newest one that continues it: it folds into one card only.
+        /// Excluded and other sessions never share a card: only one of them is in the gauges.</summary>
+        (Dictionary<string, (string sid, string kind)> parents, Dictionary<string, string> heir) Chats(HashSet<string> excluded)
+        {
+            var parents = new Dictionary<string, (string sid, string kind)>();
+            foreach (var sid in S.Sessions.Keys)
+            {
+                var p = S.ParentOf(sid);
+                if (p.Item1 != null && excluded.Contains(sid) == excluded.Contains(p.Item1)) parents[sid] = (p.Item1, p.Item2);
+            }
+            var heir = new Dictionary<string, string>();
+            foreach (var x in parents.Where(x => x.Value.kind == "continuation"))
+            {
+                long born = S.Sessions.TryGetValue(x.Key, out var xm) ? xm.Born : 0;
+                if (!heir.TryGetValue(x.Value.sid, out var cur) || (S.Sessions.TryGetValue(cur, out var cm) ? cm.Born : 0) < born) heir[x.Value.sid] = x.Key;
+            }
+            return (parents, heir);
+        }
+
+        // ---------- /api/forget ----------
+
+        /// <summary>
+        /// Forgets a session with all that its card stands for: the older transcripts of the chat, and the ended forks and helpers
+        /// in it. pins: sessions with a card of their own, which stay. Returns the ids of what was forgotten, null for an unknown
+        /// session, or an empty list when it is refused: "running" (Claude Code would go on writing), or "pinned" for an older part
+        /// of a chat whose card is pinned.
+        /// </summary>
+        public List<string> ForgetCard(string sid, IEnumerable<string> pins, long now, out string refused)
+        {
+            refused = null;
+            if (string.IsNullOrEmpty(sid)) return null;
+            if (!S.Sessions.ContainsKey(sid)) S.AddLostSessions();
+            if (!S.Sessions.ContainsKey(sid)) return null;
+            S.FinishLinks();
+            var live = LiveForSure();
+            var excluded = S.ExcludedSids();
+            var (parents, heir) = Chats(excluded);
+            // The session whose card shows this one, as in the live view.
+            string CardOf(string x)
+            {
+                var seen = new HashSet<string> { x };
+                while (!live.Contains(x) && heir.TryGetValue(x, out var next) && seen.Add(next)) x = next;
+                return x;
+            }
+            var card = CardOf(sid);
+            if (live.Contains(card)) { refused = "running"; return new List<string>(); }
+            var pinned = (pins ?? Enumerable.Empty<string>()).Where(p => p != sid).Select(CardOf).ToList();
+            if (card != sid && pinned.Contains(card)) { refused = "pinned"; return new List<string>(); }
+            var stay = new HashSet<string>(pinned.Concat(live));
+            var chats = S.Sessions.Keys.GroupBy(CardOf).ToDictionary(g => g.Key, g => g.ToList());
+            var all = new HashSet<string>(chats[card]);
+            chats.Remove(card);
+            // A chat goes too when it, or an older part of it, is a fork or a helper of what goes.
+            bool From(string x) => (parents.TryGetValue(x, out var p) && p.kind == "fork" && all.Contains(p.sid))
+                || (S.Sessions[x].HelperOf is string owner && all.Contains(owner) && excluded.Contains(x) == excluded.Contains(sid));
+            for (bool more = true; more;)
+            {
+                more = false;
+                foreach (var x in chats.Where(x => !stay.Contains(x.Key) && x.Value.Any(From)).ToList()) { all.UnionWith(x.Value); chats.Remove(x.Key); more = true; }
+            }
+            S.Forget(all, now);
+            lock (_changesCache) foreach (var x in all) _changesCache.Remove(x);
+            foreach (var x in all) _feedParts.Remove(x);
+            return all.ToList();
+        }
+
+        public List<string> ForgetCard(string sid, IEnumerable<string> pins, long now) => ForgetCard(sid, pins, now, out _);
+
+        bool _lostAdded;
+        /// <summary>Forgets sessions that nobody used for forgetAfterDays, as ForgetCard does, also pinned ones. Not one that is still open.</summary>
+        public void ForgetOld(long now)
+        {
+            // The links of a session are found in its transcript and by its title, so they come first.
+            if (C.ForgetAfterDays <= 0 || S.LinksPending || S.Unread == null) return;
+            if (!_lostAdded) { S.AddLostSessions(); _lostAdded = true; }
+            long before = now - C.ForgetAfterDays * 24L * 3600_000;
+            var old = S.Sessions.Values.Where(m => m.Last > 0 && m.Last < before && !m.IsForgotten && !S.Unread.Contains(m.Sid)).Select(m => m.Sid).ToList();
+            if (old.Count == 0) return;
+            var live = LiveForSure();
+            S.Forget(old.Where(x => !live.Contains(x)), now);
+        }
+
         // ---------- /api/session ----------
 
         static object TokenSplit(long cr, long cw5, long cw1h, long inp, long outp) =>
@@ -4166,7 +4264,7 @@ namespace CcDash
 
             return new
             {
-                sid, root = S.RootOf(sid), live = live != null, pid = live?.Pid ?? 0, links = Links(sid),
+                sid, root = S.RootOf(sid), forgotten = m?.IsForgotten == true, live = live != null, pid = live?.Pid ?? 0, links = Links(sid),
                 name = live?.Name ?? m?.Name ?? Store.ProjectName(cwd),
                 cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd),
                 broadFolder = Store.IsBroadFolder(S.ProjCwd(sid, cwd), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,
@@ -4226,14 +4324,17 @@ namespace CcDash
             }
             return bySid.OrderByDescending(x => x.Value.value).Take(50).Select(x =>
             {
-                S.Sessions.TryGetValue(x.Key, out var m);
+                // A chat whose first part is forgotten by age shows as its newest part that is not.
+                var id = !S.Sessions.TryGetValue(x.Key, out var m) || !m.IsForgotten ? x.Key
+                    : parts[x.Key].Where(p => S.Sessions.TryGetValue(p, out var pm) && !pm.IsForgotten).OrderByDescending(p => S.Sessions[p].Last).FirstOrDefault() ?? x.Key;
+                S.Sessions.TryGetValue(id, out m);
                 cold.TryGetValue(x.Key, out var ci);
                 var a = x.Value;
                 return (object)new
                 {
                     // autoName: the name is text of the prompt, which an exported report leaves out.
-                    sid = x.Key, name = m?.Name ?? Store.ProjectName(m?.Cwd), autoName = m?.Name != null && string.IsNullOrEmpty(m.Title), project = S.ProjectLabel(S.ProjCwd(x.Key, m?.Cwd)),
-                    projectKey = Store.ProjectKey(S.ProjCwd(x.Key, m?.Cwd)), cwdKey = Store.ProjectKey(m?.Cwd),
+                    sid = id, root = x.Key, name = m?.Name ?? Store.ProjectName(m?.Cwd), autoName = m?.Name != null && !m.IsForgotten && string.IsNullOrEmpty(m.Title), project = S.ProjectLabel(S.ProjCwd(id, m?.Cwd)),
+                    projectKey = Store.ProjectKey(S.ProjCwd(id, m?.Cwd)), cwdKey = Store.ProjectKey(m?.Cwd),
                     first = a.first, last = a.last, steps = a.steps, raw = a.raw, valueUsd = Math.Round(a.value, 4),
                     cacheHitRate = a.denom > 0 ? Math.Round((double)a.cr / a.denom, 4) : (double?)null,
                     prompts = prompts.TryGetValue(x.Key, out var pc) ? pc : 0,

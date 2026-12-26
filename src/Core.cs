@@ -36,6 +36,8 @@ namespace CcDash
         public int ActiveGapMinutes = 5;
         /// <summary>Minutes between ingest passes when no page is open; 0 = off.</summary>
         public int BackgroundScanMinutes = 5;
+        /// <summary>Forget the text of a session (title, branch, names of edited files) this many days after its last use; 0 = never.</summary>
+        public int ForgetAfterDays;
         public double[] HeatThresholds = new double[] { 500, 2000, 5000 };
         /// <summary>Working folder of the scheduled plan reading (tools\Update-PlanReading.ps1); its sessions are hidden. Empty = none.</summary>
         public string PlanReadingDir = "";
@@ -85,6 +87,13 @@ namespace CcDash
             if (J.Arr(r, "gitDiffFolders", out var folders)) c.GitDiffFolders = ParseFolders(folders);
             var bg = OptNum(r, "backgroundScanMinutes");
             if (bg.HasValue && bg.Value >= 0 && bg.Value <= 1440) c.BackgroundScanMinutes = (int)Math.Round(bg.Value);
+            // A wrong value must not quietly keep what the user wants gone, and not remove more than they asked for.
+            if (r.TryGetProperty("forgetAfterDays", out v) && v.ValueKind != JsonValueKind.Null)
+            {
+                if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt32(out var days) || days < 0 || days > 36500)
+                    throw new ArgumentException("config: forgetAfterDays must be a whole number of days from 0 (never) to 36500, or null");
+                c.ForgetAfterDays = days;
+            }
             if (r.TryGetProperty("heatThresholdsOutputPerMin", out v) && v.ValueKind == JsonValueKind.Array)
                 c.HeatThresholds = v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.Number).Select(x => x.GetDouble()).ToArray();
             if (J.Arr(r, "planRates", out var rates)) c.PlanRates = ParsePlanRates(rates);
@@ -580,7 +589,7 @@ namespace CcDash
             get
             {
                 var title = Title;
-                if (string.IsNullOrEmpty(title)) return AutoName;
+                if (string.IsNullOrEmpty(title)) return IsForgotten ? "Forgotten session" : AutoName;
                 if (!ReferenceEquals(_shownTitleOf, title))
                 {
                     var shown = Analytics.Redact(title);
@@ -603,6 +612,13 @@ namespace CcDash
         public bool LinkChecked;
         /// <summary>When this session's transcript file was created (Unix ms), or 0 before the link check.</summary>
         public long Born;
+        /// <summary>What was read up to this time (Unix ms) stays without its text: see Store.Forget. 0 = nothing was forgotten.</summary>
+        public long Forgotten;
+        /// <summary>Forgotten and not used since.</summary>
+        public bool IsForgotten => Forgotten > 0 && Last <= Forgotten;
+        /// <summary>What a forgotten title said about the links: it was a "(fork)" title, and the session that this found.</summary>
+        internal bool KeptFork;
+        internal string KeptParent;
         /// <summary>Cache for Store.ProjCwd (not persisted).</summary>
         internal string ProjCacheKey, ProjCacheVal;
     }
@@ -657,6 +673,7 @@ namespace CcDash
         public string EventsPath => Path.Combine(Cfg.DataDir, "events.tsv");
         public string SessionsPath => Path.Combine(Cfg.DataDir, "sessions.json");
         public string StatePath => Path.Combine(Cfg.DataDir, "state.json");
+        public string ForgottenPath => Path.Combine(Cfg.DataDir, "forgotten.json");
         public string ProjectsDir => Path.Combine(Cfg.ClaudeDir, "projects");
 
         /// <summary>Transcript folder of the plan reading (with a trailing separator), or null. Scan skips it. Only older
@@ -834,10 +851,12 @@ namespace CcDash
                     {
                         Sid = p.Name, Cwd = J.Str(e, "cwd"), Title = J.Str(e, "title"), Branch = J.Str(e, "branch"),
                         Entry = J.Str(e, "entry"), File = J.Str(e, "file"), First = J.Num(e, "first"), Last = J.Num(e, "last"),
-                        Pcwd = J.Str(e, "pcwd"), HelperOf = J.Str(e, "helperOf")
+                        Pcwd = J.Str(e, "pcwd"), HelperOf = J.Str(e, "helperOf"),
+                        KeptFork = J.Bool(e, "keptFork"), KeptParent = J.Str(e, "keptParent"),
+                        Forgotten = J.Num(e, "forgotten")
                     };
-                    // Links from an older rule are found again.
-                    if (J.Num(e, "linkV") == LinkVersion)
+                    // Links from an older rule are found again, but not without the path of the transcript.
+                    if (J.Num(e, "linkV") == LinkVersion || Sessions[p.Name].IsForgotten)
                     {
                         var sm = Sessions[p.Name];
                         sm.ForkOf = J.Str(e, "forkOf"); sm.ContOf = J.Str(e, "contOf"); sm.Born = J.Num(e, "born"); sm.LinkChecked = true;
@@ -858,7 +877,7 @@ namespace CcDash
                     // Nothing stored is removed, so sessions whose transcript is gone keep their counts.
                     if (J.Num(doc.RootElement, "version") >= StateVersion && J.Obj(doc.RootElement, "offsets", out var o))
                         foreach (var p in o.EnumerateObject())
-                            if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt64(out var n)) _offsets[p.Name] = n;
+                            if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt64(out var n)) _offsets[p.Name.StartsWith('#') ? p.Name : OffsetKey(p.Name)] = n;
                     if (_offsets.Count > 0 && !OffsetsBelong(doc.RootElement)) rescan = true;
                 }
                 catch (Exception ex) when (ex is JsonException || ex is IOException || ex is InvalidOperationException)
@@ -868,6 +887,7 @@ namespace CcDash
             }
             // The first save after it does not wait: until then, each start reads everything again.
             if (rescan) { _offsets.Clear(); _sessionsDirty = true; _saveNow = true; }
+            LoadForgotten();
             // Another run can have left rows that it did not flush.
             _stepsUnsynced = File.Exists(StepsPath); _eventsUnsynced = File.Exists(EventsPath);
             Changes++;
@@ -913,6 +933,15 @@ namespace CcDash
             // A file of an older version does not say how long the row files were.
             if (!J.Obj(state, "rows", out var rows)) return true;
             return LengthOf(StepsPath) >= J.Num(rows, "steps") && LengthOf(EventsPath) >= J.Num(rows, "events");
+        }
+
+        readonly Dictionary<string, string> _offsetKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The name of a transcript in state.json: a hash, because its folder names the project. (An older version saved the path.)</summary>
+        string OffsetKey(string path)
+        {
+            if (!_offsetKeys.TryGetValue(path, out var key))
+                _offsetKeys[path] = key = "#" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(path.ToLowerInvariant()))).Substring(0, 32);
+            return key;
         }
 
         static long LengthOf(string path)
@@ -962,22 +991,42 @@ namespace CcDash
               .Append(Clean(s.Key)).Append('\t').Append(s.Agent ? "1" : "0").Append('\t').Append(s.Fast ? "1" : "0").Append('\t')
               .Append(s.In).Append('\t').Append(s.Cw5).Append('\t').Append(s.Cw1h).Append('\t').Append(s.Cr).Append('\t').Append(s.Out).Append('\n');
 
+        static void AppendEventRow(StringBuilder sb, Ev e) =>
+            sb.Append(e.Ts).Append('\t').Append(Clean(e.Sid)).Append('\t').Append(e.K).Append('\t').Append(Clean(e.Key)).Append('\t')
+              .Append(e.Add).Append('\t').Append(e.Del).Append('\t').Append(e.Agent ? "1" : "0").Append('\t').Append(Clean(e.File)).Append('\n');
+
         /// <summary>Writes what waits in memory: for a stop of the dashboard.</summary>
         public void Flush()
         {
-            if (_newSteps.Count > 0 || _newEvents.Count > 0 || _sessionsDirty || _sessionsUnsaved || _stateUnsaved) Persist(true);
+            if (_newSteps.Count > 0 || _newEvents.Count > 0 || _rewriteSteps || _rewriteEvents || _dropCopies || _sessionsDirty || _sessionsUnsaved || _stateUnsaved) Persist(true);
         }
 
         /// <summary>Writes what waits when its time has come, also when no scan runs. Call under the store lock.</summary>
         public void FlushIfDue()
         {
             // Rows wait only after an append that failed (the file was locked): no scan may come to try it again.
-            bool rows = _newSteps.Count > 0 || _newEvents.Count > 0;
+            bool rows = _newSteps.Count > 0 || _newEvents.Count > 0 || _rewriteSteps || _rewriteEvents;
             if ((rows || _sessionsDirty || _sessionsUnsaved || _stateUnsaved) && SaveDue(_lastSave, Environment.TickCount64, SaveEveryMs)) Persist();
         }
 
         void Persist(bool now = false)
         {
+            DropOldCopies();
+            // Text was removed from old rows: the whole file is written again, without them.
+            if (_rewriteSteps)
+            {
+                var all = new StringBuilder();
+                foreach (var s in Steps.Values.OrderBy(s => s.Ts)) AppendStepRow(all, s);
+                WriteAtomic(StepsPath, all.ToString(), ".new");
+                _newSteps.Clear(); _stepsUnsynced = false; _rewriteSteps = false; _saveNow = true;
+            }
+            if (_rewriteEvents)
+            {
+                var all = new StringBuilder();
+                foreach (var e in Events.Values.OrderBy(e => e.Ts)) AppendEventRow(all, e);
+                WriteAtomic(EventsPath, all.ToString(), ".new");
+                _newEvents.Clear(); _eventsUnsynced = false; _rewriteEvents = false; _saveNow = true;
+            }
             if (_newSteps.Count > 0)
             {
                 var sb = new StringBuilder();
@@ -989,9 +1038,7 @@ namespace CcDash
             if (_newEvents.Count > 0)
             {
                 var sb = new StringBuilder();
-                foreach (var e in _newEvents)
-                    sb.Append(e.Ts).Append('\t').Append(Clean(e.Sid)).Append('\t').Append(e.K).Append('\t').Append(Clean(e.Key)).Append('\t')
-                      .Append(e.Add).Append('\t').Append(e.Del).Append('\t').Append(e.Agent ? "1" : "0").Append('\t').Append(Clean(e.File)).Append('\n');
+                foreach (var e in _newEvents) AppendEventRow(sb, e);
                 _eventsUnsynced = true;
                 AppendRows(EventsPath, sb.ToString());
                 _newEvents.Clear();
@@ -1011,7 +1058,8 @@ namespace CcDash
                     cwd = kv.Value.Cwd, title = kv.Value.Title, branch = kv.Value.Branch, entry = kv.Value.Entry,
                     file = kv.Value.File, first = kv.Value.First, last = kv.Value.Last, pcwd = kv.Value.Pcwd,
                     forkOf = kv.Value.ForkOf, contOf = kv.Value.ContOf, born = kv.Value.Born, linkV = kv.Value.LinkChecked ? LinkVersion : 0,
-                    helperOf = kv.Value.HelperOf
+                    helperOf = kv.Value.HelperOf, keptFork = kv.Value.KeptFork, keptParent = kv.Value.KeptParent,
+                    forgotten = kv.Value.Forgotten
                 });
                 WriteAtomic(SessionsPath, JsonSerializer.Serialize(dict));
                 DiskLog?.Add("sessions.json");
@@ -1239,6 +1287,10 @@ namespace CcDash
         /// <summary>Reads new transcript lines since the last scan. Returns the number of new records.</summary>
         public int Scan(Action<string> progress = null) => Scan(progress, false);
 
+        /// <summary>Sessions with a transcript that could not be read since the last full scan: they can have newer use than the
+        /// store knows. Null when that scan found no transcripts folder or could not list it.</summary>
+        public HashSet<string> Unread { get; private set; }
+
         /// <summary>
         /// A scan of only the transcripts that grew in the last HotMinutes. A full scan asks Windows for every transcript, and
         /// that takes time with thousands of them. So the server does a full scan now and then, and this one in between: a
@@ -1248,6 +1300,7 @@ namespace CcDash
 
         int Scan(Action<string> progress, bool hotOnly)
         {
+            if (!hotOnly) Unread = null;
             if (!Directory.Exists(ProjectsDir)) return 0;
             int before = _newSteps.Count + _newEvents.Count, added = 0;
             long tick = Environment.TickCount64;
@@ -1283,6 +1336,7 @@ namespace CcDash
             }
             if (!hotOnly)
             {
+                Unread = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 _transcripts.Clear();
                 foreach (var f in files) if (!IsSubagentFile(f)) _transcripts[Path.GetFileNameWithoutExtension(f)] = f;
             }
@@ -1299,13 +1353,15 @@ namespace CcDash
                 {
                     var fi = new FileInfo(path);
                     if (!fi.Exists) continue;
-                    _offsets.TryGetValue(path, out var off);
+                    var offKey = OffsetKey(path);
+                    _offsets.TryGetValue(offKey, out var off);
+                    _readOn = off > 0; _usedAgain.Clear();
                     if (fi.Length < off)
                     {
                         // File was rewritten shorter: forget the old offset now, even if no complete line exists yet.
                         // The save does not wait: after a crash, the old offset would skip lines once the file is longer than it.
                         off = 0;
-                        _offsets[path] = 0;
+                        _offsets[offKey] = 0; _readOn = false;
                         anyRead = true; _saveNow = true;
                     }
                     if (fi.Length == off) continue;
@@ -1320,12 +1376,17 @@ namespace CcDash
                     }
                     if (newOff != off)
                     {
-                        _offsets[path] = newOff; anyRead = true;
+                        _offsets[offKey] = newOff; anyRead = true;
                         // Not the old transcripts that a first start or a rebuild reads.
                         if (DateTime.UtcNow - fi.LastWriteTimeUtc < TimeSpan.FromMinutes(HotMinutes)) _hot[path] = tick;
                     }
                 }
-                catch (Exception) { /* deleted, locked or unreadable: skip this round */ }
+                catch (Exception)
+                {
+                    // deleted, locked or unreadable: skip this round
+                    int sub = path.IndexOf(SubagentsPart, StringComparison.OrdinalIgnoreCase);
+                    Unread?.Add(sub >= 0 ? Path.GetFileName(path.Substring(0, sub)) : Path.GetFileNameWithoutExtension(path));
+                }
             }
             // Rows are counted too: a transcript that failed half way added some without a new offset.
             if (anyRead || _sessionsDirty || _newSteps.Count + _newEvents.Count != before) Changes++;
@@ -1335,10 +1396,11 @@ namespace CcDash
                 if (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)) { try { Persist(); } catch (Exception) { /* retried next scan */ } }
                 return 0;
             }
+            StripNewRows();
             if (LinkSessions() | NameUntitled(hotOnly)) Changes++;   // the links are cheap once every session is checked
             if (anyRead || _sessionsDirty) _parentCache.Clear();   // titles, times or links may have changed
             added = _newSteps.Count + _newEvents.Count - before;
-            if (added > 0 || _sessionsDirty || anyRead || (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)))
+            if (added > 0 || _rewriteSteps || _rewriteEvents || _dropCopies || _sessionsDirty || anyRead || (_stateUnsaved && SaveDue(_lastSave, tick, SaveEveryMs)))
             {
                 try { Persist(); } catch (Exception) { /* store file locked (AV/indexer); retried next scan */ }
             }
@@ -1398,7 +1460,7 @@ namespace CcDash
             _namesPending = false;
             foreach (var m in Sessions.Values)
             {
-                if (m.File == null || m.AutoName != null || !string.IsNullOrEmpty(m.Title) || (hotOnly && m.AutoNameGone)) continue;
+                if (m.File == null || m.Forgotten > 0 || m.AutoName != null || !string.IsNullOrEmpty(m.Title) || (hotOnly && m.AutoNameGone)) continue;
                 try
                 {
                     var fi = new FileInfo(m.File);
@@ -1442,6 +1504,222 @@ namespace CcDash
             return null;
         }
 
+        // ---------- forgotten sessions ----------
+
+        /// <summary>Stands for the project of the sessions that the user forgot. No real folder: those are full paths.</summary>
+        public const string ForgottenProject = "Forgotten sessions";
+        /// <summary>Starts what stands for the name of a file or a project folder. No path starts with it.</summary>
+        const string NoName = "?";
+        public static bool IsForgottenFile(string file) => file != null && file.StartsWith(NoName, StringComparison.Ordinal);
+        /// <summary>Text was removed from rows that are in the file: Persist writes the whole file again.</summary>
+        bool _rewriteSteps, _rewriteEvents;
+
+        /// <summary>Claude Code's own tools. Any other name comes from a connected server, and can say what a session was about.</summary>
+        static readonly HashSet<string> OwnTools = new HashSet<string>
+        {
+            "Agent", "AskUserQuestion", "Bash", "BashOutput", "Edit", "EnterPlanMode", "ExitPlanMode", "Glob", "Grep", "KillBash", "KillShell", "LS", "Monitor",
+            "MultiEdit", "NotebookEdit", "NotebookRead", "PowerShell", "Read", "SendMessage", "Skill", "SlashCommand", "Task", "TaskCreate", "TaskGet", "TaskList",
+            "TaskOutput", "TaskStop", "TaskUpdate", "TodoRead", "TodoWrite", "ToolSearch", "WebFetch", "WebSearch", "Write", "tool"
+        };
+        const string OtherTool = "Other tool";
+
+        /// <summary>
+        /// Removes the text of sessions from the store, and keeps their counts: the title, the branch, the project folder, the path of the
+        /// transcript, and the names of the edited files and of the tools that are not Claude Code's own.
+        /// What stays are ids, times, models and numbers. at: what the transcripts say up to this time stays out, also when all
+        /// of them are read again; a session that is used after it is a normal one again. There is no way back.
+        /// </summary>
+        public void Forget(IEnumerable<string> sids, long at)
+        {
+            var list = sids.Distinct().Where(Sessions.ContainsKey).Select(x => Sessions[x])
+                .Where(m => !m.IsForgotten).ToList();
+            if (list.Count == 0)
+            {
+                // The last try can have failed half way.
+                Flush(); CheckCopies();
+                return;
+            }
+            KeepTitleLinks(new HashSet<string>(list.Select(m => m.Sid)));
+            var before = list.Select(m => (m, m.Forgotten)).ToList();
+            foreach (var m in list) m.Forgotten = Math.Max(at, m.Last);
+            // This list first: after a crash behind it, the next start removes the text (LoadForgotten).
+            try { WriteForgotten(); }
+            catch (Exception)
+            {
+                foreach (var (m, was) in before) m.Forgotten = was;
+                throw;
+            }
+            StripAll(new HashSet<string>(list.Select(m => m.Sid)));
+            _sessionsDirty = true; _saveNow = true;
+            _parentCache.Clear();
+            Changes++;
+            // Always whole files: a row that was replaced by a newer one is still in them.
+            _dropCopies = _rewriteSteps = _rewriteEvents = true;
+            Persist(true);
+            CheckCopies();
+        }
+
+        /// <summary>The next save tries again, but the answer must not say that all is gone.</summary>
+        void CheckCopies() { if (_dropCopies) throw new IOException("An old copy of the data cannot be deleted now"); }
+
+        /// <summary>Copies of damaged files, and what a crash left of a save, can hold the text too.</summary>
+        bool _dropCopies;
+        void DropOldCopies()
+        {
+            if (!_dropCopies) return;
+            long until = Sessions.Values.Max(m => (long?)m.Forgotten) ?? 0;
+            bool all = true;
+            foreach (var file in new[] { SessionsPath + ".bad", SessionsPath + ".tmp", StatePath + ".bad", StatePath + ".tmp", StepsPath + ".old", StepsPath + ".new", EventsPath + ".new" })
+                // A file that was written later has none of it.
+                try { if (File.Exists(file) && new DateTimeOffset(File.GetLastWriteTimeUtc(file)).ToUnixTimeMilliseconds() <= until) File.Delete(file); }
+                catch (Exception) { all = false; }
+            _dropCopies = !all;
+        }
+
+        /// <summary>Checks the links that the scans had no time for yet, so a card is forgotten with all its parts.</summary>
+        public void FinishLinks() { if (_linksPending && LinkSessions(true)) { _parentCache.Clear(); _sessionsDirty = true; Changes++; } }
+        public bool LinksPending => _linksPending;
+
+        /// <summary>Sessions with rows but no entry, because sessions.json was lost after their transcript was deleted. They get one, so they can be forgotten.</summary>
+        public void AddLostSessions()
+        {
+            foreach (var x in Steps.Values.Select(s => (s.Sid, s.Ts, s.Cwd)).Concat(Events.Values.Select(e => (e.Sid, e.Ts, Cwd: (string)null))).Where(x => !Sessions.TryGetValue(x.Sid, out var m) || m.Last == 0)
+                         .GroupBy(x => x.Sid).ToList())
+            {
+                var cwd = x.Where(r => !string.IsNullOrEmpty(r.Cwd)).OrderBy(r => r.Ts).Select(r => r.Cwd).FirstOrDefault();
+                // An entry without times comes from the list of the forgotten ones.
+                var m = Meta(x.Key);
+                m.First = x.Min(r => r.Ts); m.Last = x.Max(r => r.Ts); m.Cwd ??= cwd; m.Pcwd ??= cwd;
+                _sessionsDirty = true;
+            }
+        }
+
+        /// <summary>The "(fork)" links are found by title. Before a title goes, its session and the forks of it keep the link itself.</summary>
+        void KeepTitleLinks(HashSet<string> sids)
+        {
+            _parentCache.Clear();
+            foreach (var m in Sessions.Values)
+            {
+                if (!IsForkTitle(m.Title)) continue;
+                var parent = ParentOf(m.Sid);
+                if (sids.Contains(m.Sid)) m.KeptFork = true;
+                else if (parent.sid == null || !sids.Contains(parent.sid)) continue;
+                if (parent.sid != null && parent.sid != m.ForkOf && parent.sid != m.ContOf) m.KeptParent = parent.sid;
+            }
+        }
+
+        static bool IsForkTitle(string title) => title != null && title.EndsWith(ForkSuffix, StringComparison.Ordinal) && title.Length > ForkSuffix.Length;
+
+        void WriteForgotten() => WriteAtomic(ForgottenPath, JsonSerializer.Serialize(new
+        {
+            sessions = Sessions.Values.Where(m => m.Forgotten > 0 || m.KeptFork || m.KeptParent != null).ToDictionary(m => m.Sid, m => new
+            {
+                until = m.Forgotten,
+                // Without the path of the transcript, these are not found again.
+                forkOf = m.ForkOf, contOf = m.ContOf, born = m.Born, helperOf = m.HelperOf, keptFork = m.KeptFork, keptParent = m.KeptParent
+            })
+        }));
+
+        /// <summary>Reads which sessions are forgotten. The list is in a file of its own, so it still holds when sessions.json is lost
+        /// and all transcripts are read again. Text that a crash left behind is removed here.</summary>
+        void LoadForgotten()
+        {
+            if (File.Exists(ForgottenPath))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(ForgottenPath));
+                    if (!J.Obj(doc.RootElement, "sessions", out var all)) throw new JsonException("no sessions");
+                    foreach (var p in all.EnumerateObject())
+                    {
+                        // 0: not forgotten, but a fork of one that is.
+                        long until = J.Num(p.Value, "until");
+                        if (!Sessions.TryGetValue(p.Name, out var m))
+                            Sessions[p.Name] = m = new SessMeta
+                            {
+                                Sid = p.Name, ForkOf = J.Str(p.Value, "forkOf"), ContOf = J.Str(p.Value, "contOf"), Born = J.Num(p.Value, "born"),
+                                HelperOf = J.Str(p.Value, "helperOf"),
+                                LinkChecked = until > 0
+                            };
+                        m.KeptFork |= J.Bool(p.Value, "keptFork"); m.KeptParent ??= J.Str(p.Value, "keptParent");
+                        // A crash came before the rest was saved.
+                        if (until > m.Forgotten) _rewriteSteps = _rewriteEvents = _sessionsDirty = true;
+                        m.Forgotten = Math.Max(m.Forgotten, until);
+                    }
+                }
+                catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException) { SetAside(ForgottenPath); }
+            }
+            if (!Sessions.Values.Any(m => m.Forgotten > 0)) return;
+            // sessions.json has the same times: a list that is lost is written again.
+            if (!File.Exists(ForgottenPath)) try { WriteForgotten(); } catch (Exception) { /* the next start tries again */ }
+            _dropCopies = true;
+            StripAll(null);
+        }
+
+        /// <summary>Removes the text of the forgotten sessions from everything in memory. sids: only of these; null: of all.</summary>
+        void StripAll(HashSet<string> sids)
+        {
+            foreach (var m in Sessions.Values)
+            {
+                if (!m.IsForgotten || (sids != null && !sids.Contains(m.Sid))) continue;
+                if (m.Title != null || m.Branch != null) { m.Title = m.Branch = null; _sessionsDirty = true; }
+                m.AutoName = null;
+                if (m.File == null && m.Cwd == ForgottenProject && m.Pcwd == ForgottenProject) continue;
+                m.File = null; m.Cwd = m.Pcwd = ForgottenProject; m.ProjCacheKey = m.ProjCacheVal = null;
+                _sessionsDirty = true;
+            }
+            _rewriteSteps |= Strip(Steps.Values);
+            _rewriteEvents |= Strip(Events.Values);
+        }
+
+        /// <summary>The same for the rows of this scan: a transcript that is read again has the text again.</summary>
+        void StripNewRows()
+        {
+            if (_newSteps.Count > 0) Strip(_newSteps);
+            if (_newEvents.Count > 0) Strip(_newEvents);
+        }
+
+        bool Strip(ICollection<Step> steps)
+        {
+            bool changed = false;
+            foreach (var s in steps)
+            {
+                if (s.Cwd == ForgottenProject || !Sessions.TryGetValue(s.Sid, out var m) || s.Ts > m.Forgotten) continue;
+                s.Cwd = ForgottenProject; changed = true;
+            }
+            if (!changed) return false;
+            _stepCwds.Clear(); _stepCwdsSeen.Clear();
+            foreach (var x in Steps.Values) if (_stepCwdsSeen.Add(x.Cwd)) _stepCwds.Add(x.Cwd);
+            _labels = null;
+            return true;
+        }
+
+        bool Strip(ICollection<Ev> events)
+        {
+            bool changed = false;
+            // A random name per file and session, so the number of edited files stays right.
+            var names = new Dictionary<(string, string), string>();
+            foreach (var e in events)
+            {
+                if (string.IsNullOrEmpty(e.File) || (e.K != 'e' && e.K != 't')) continue;
+                if (!Sessions.TryGetValue(e.Sid, out var m) || e.Ts > m.Forgotten) continue;
+                if (e.K == 't')
+                {
+                    if (e.File == OtherTool || OwnTools.Contains(e.File)) continue;
+                    e.File = OtherTool;
+                }
+                else
+                {
+                    if (IsForgottenFile(e.File)) continue;
+                    var key = (e.Sid, ProjectKey(e.File));
+                    if (!names.TryGetValue(key, out var name)) names[key] = name = NoName + Guid.NewGuid().ToString("N").Substring(0, 12);
+                    e.File = name;
+                }
+                changed = true;
+            }
+            return changed;
+        }
+
         // ---------- forks and continued chats ----------
 
         /// <summary>File length at the last link check that found no message of the session's own: skip until it grows.</summary>
@@ -1456,7 +1734,7 @@ namespace CcDash
         /// old transcript's last messages under its own id: its first message is found in the old file.
         /// Returns true when it finished the check of a session.
         /// </summary>
-        bool LinkSessions()
+        bool LinkSessions(bool all = false)
         {
             bool changed = false;
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -1465,9 +1743,9 @@ namespace CcDash
             foreach (var m in Sessions.Values.ToList())
             {
                 if (m.LinkChecked || m.File == null) continue;
-                if (!first && sw.ElapsedMilliseconds >= LinkBudgetMs) { _linksPending = true; break; }   // the rest next scan
+                if (!all && !first && sw.ElapsedMilliseconds >= LinkBudgetMs) { _linksPending = true; break; }   // the rest next scan
                 // The first session that reads a file has no budget; sessions with nothing to read do not use up that place.
-                try { if (CheckLink(m, first ? null : sw)) first = false; }
+                try { if (CheckLink(m, first || all ? null : sw)) first = false; }
                 catch (Exception) { first = false; /* unreadable now: try again next scan */ }
                 changed |= m.LinkChecked;
             }
@@ -1534,13 +1812,15 @@ namespace CcDash
                 // Only an older transcript can be the source: two forks that copied the same history must not point at each other.
                 // Oldest first: the oldest transcript that holds the message is where it was written. Another continuation
                 // of the same chat holds only a copy, and must not become the source of its sibling.
-                foreach (var c in Sessions.Values.Where(c => c.Sid != m.Sid && c.File != null && c.First <= ts && c.Last >= ts
-                             && string.Equals(Path.GetDirectoryName(c.File), dir, StringComparison.OrdinalIgnoreCase))
-                             .OrderBy(c => BornOf(c)).ToList())
+                // A forgotten one has no path, but its transcript can still be there: a chat that goes on stays linked to it.
+                foreach (var (c, file) in Sessions.Values.Where(c => c.Sid != m.Sid && c.First <= ts && c.Last >= ts)
+                             .Select(c => (c, file: c.File ?? TranscriptOf(c.Sid)))
+                             .Where(x => x.file != null && string.Equals(Path.GetDirectoryName(x.file), dir, StringComparison.OrdinalIgnoreCase))
+                             .OrderBy(x => BornOf(x.c)).ToList())
                 {
-                    if (budget != null && budget.ElapsedMilliseconds >= LinkBudgetMs) return true;   // not checked yet: next scan
-                    if (!File.Exists(c.File) || BornOf(c) >= born) continue;
-                    if (ReadLinesShared(c.File).Any(l => l.Contains(needle))) { contOf = c.Sid; break; }
+                    if (budget != null && budget.ElapsedMilliseconds >= LinkBudgetMs) { _linksPending = true; return true; }   // not checked yet: next scan
+                    if (!File.Exists(file) || BornOf(c) >= born) continue;
+                    if (ReadLinesShared(file).Any(l => l.Contains(needle))) { contOf = c.Sid; break; }
                 }
             }
             m.Born = born; m.ForkOf = forkOf; m.ContOf = contOf;
@@ -1584,11 +1864,12 @@ namespace CcDash
         (string sid, string kind) FindParent(string sid)
         {
             if (!Sessions.TryGetValue(sid, out var m)) return (null, null);
-            bool forkTitle = m.Title != null && m.Title.EndsWith(ForkSuffix, StringComparison.Ordinal) && m.Title.Length > ForkSuffix.Length;
+            bool named = IsForkTitle(m.Title), forkTitle = named || m.KeptFork;
             var src = !string.IsNullOrEmpty(m.ForkOf) ? m.ForkOf : m.ContOf;
             if (!string.IsNullOrEmpty(src) && src != sid && Sessions.TryGetValue(src, out var sm))
                 return (src, forkTitle || (m.Born > 0 && sm.Last > m.Born + 10 * 60_000L) ? "fork" : "continuation");
-            if (forkTitle)
+            if (!string.IsNullOrEmpty(m.KeptParent) && Sessions.ContainsKey(m.KeptParent)) return (m.KeptParent, "fork");
+            if (named)
             {
                 var baseTitle = m.Title.Substring(0, m.Title.Length - ForkSuffix.Length);
                 var pk = ProjectKey(ProjCwd(sid, m.Cwd));
@@ -1784,6 +2065,8 @@ namespace CcDash
             {
                 var m = Meta(sid);
                 var title = J.Str(r, "customTitle");
+                // This line has no time. In a file that is read from its start, it counts from the first line after the forgetting on.
+                if (m.Forgotten > 0 && !_usedAgain.Contains(sid) && (!_readOn || m.IsForgotten)) { if (IsForkTitle(title) && !m.KeptFork) { m.KeptFork = true; _sessionsDirty = true; } return; }
                 if (!string.IsNullOrEmpty(title) && m.Title != title) { m.Title = title; _sessionsDirty = true; }
                 return;
             }
@@ -1872,6 +2155,10 @@ namespace CcDash
             return m;
         }
 
+        /// <summary>Of the file that Scan reads now: it goes on where the last scan stopped, and the forgotten sessions with a line after that time.</summary>
+        bool _readOn;
+        readonly HashSet<string> _usedAgain = new HashSet<string>();
+
         void TouchMeta(string sid, JsonElement r, long ts, string mainFile)
         {
             var m = Meta(sid);
@@ -1880,6 +2167,10 @@ namespace CcDash
             bool earliest = ts != 0 && (m.First == 0 || ts <= m.First);
             if (m.First == 0 || ts < m.First) { m.First = ts; _sessionsDirty = true; }
             if (ts > m.Last) { m.Last = ts; _sessionsDirty = true; }
+            if (ts <= m.Forgotten) return;
+            if (m.Forgotten > 0) _usedAgain.Add(sid);
+            if (m.Pcwd == ForgottenProject) m.Pcwd = null;
+            if (m.Cwd == ForgottenProject) m.Cwd = null;
             if (mainFile != null)
             {
                 // Prefer <sid>.jsonl; a resumed session can also log into another file.

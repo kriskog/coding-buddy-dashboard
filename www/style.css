@@ -112,6 +112,8 @@ button, input, select { font: inherit; color: inherit; }
 .status { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .status.stale { color: var(--warn); }
 .auth-banner .btn { margin-left: 8px; }
+/* Only for a screen reader. */
+.for-reader { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .auth-banner [role="status"] { margin-left: 8px; color: var(--fg2); }
 .auth-banner { margin: 16px; padding: 12px 16px; border-left: 3px solid var(--warn); background: var(--raise); color: var(--fg); font-size: 14px; }
 
@@ -307,7 +309,8 @@ button, input, select { font: inherit; color: inherit; }
 .d-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); gap: 4px 16px; margin: 12px 0 0; font-size: 12px; }
 .d-facts dt { color: var(--muted); }
 .d-facts dd { margin: 0; color: var(--fg2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.d-actions { display: flex; gap: 8px; margin: 12px 0 0; }
+.d-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+.d-forget { margin-left: auto; }
 .d-inc { margin: 12px 0 0; padding: 12px; border: 1px solid var(--line2); border-radius: var(--r); display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
 .d-inc[hidden] { display: none; }
 .d-inc-row { display: grid; grid-template-columns: 90px minmax(0, 1fr); align-items: center; gap: 12px; color: var(--muted); }

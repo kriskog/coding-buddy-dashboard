@@ -28,6 +28,31 @@ Folder names, branch names and project names are shown as they are.
 
 It does not read your Claude login. Only `Setup.ps1` changes your Claude Code settings, and only the `statusLine` entry. It saves the port, and the HTTPS setting with the certificate's thumbprint, in the dashboard's own `config.local.json`.
 
+## Forget sessions
+
+There are two ways to delete the text that the dashboard keeps about a session. Tokens, times, models and line counts stay in both, so your totals do not change. Neither can be undone.
+
+**One session.** Click an ended session, then **Forget…**. The card goes away, and the store keeps nothing about the session that says what it was: no title, project folder, branch, file names, transcript path or names of tools from connected servers. Older parts of the chat, and its ended forks and helpers, go with it, except those you pinned. A fork that stays keeps its own title, which can be the old title with "(fork)" behind it: forget the fork too if that says too much. In reports it counts under "Forgotten sessions".
+
+**By age.** Set `forgetAfterDays` in `config.local.json` and restart the dashboard:
+
+```json
+{
+  "forgetAfterDays": 90
+}
+```
+
+This deletes the same things from each session that was not used for that many days. A pinned one goes too, with its card. A session that is still open is left alone until it ends. It is off by default. Reports then show the old use under "Forgotten sessions" and no longer per project.
+
+What is left in the data files for a session that you forgot is its random ID, times, numbers, model names, Claude Code's own tool names, how it was started (`cli`, for example) and links to other session IDs. Each edited file has a random name, so the number of files stays right. `forgotten.json` has the IDs, times and links, so the text does not come back when the dashboard reads all transcripts again.
+
+What this does not do:
+
+- **It does not delete Claude Code's own transcript.** That file still has the whole chat, and its name is the session ID, so someone with access to your account can find it until Claude Code deletes it: after 30 days by default (`cleanupPeriodDays`), but it keeps sessions of the Claude desktop app with no time limit, unless you set `desktopSessionCleanupPeriodDays`.
+- It does not change reports that you exported, or backups of the data folder.
+- An incognito setting keeps the path of the project folder, and the names you typed, in the browser's storage. **Forget…** removes the path, unless the setting hides the whole project (or the project would show again). Forgetting by age does not change the browser's storage.
+- If you use the session again, the dashboard keeps its text from then on. What was there before stays deleted, but Claude Code can write the same title again.
+
 ## Privacy checks
 
 ```powershell
@@ -37,7 +62,7 @@ pwsh -File .\tools\dev\Test-NoEgress.ps1 -Watch 30
 - HTTP (or HTTPS, see [HTTPS](#https)) is served through http.sys for the host name `localhost` only. http.sys holds the TCP port on all interfaces, so the port answers on the LAN too: a request with any other `Host` gets 400 from http.sys (with HTTPS on, the dashboard also holds the addresses `127.0.0.1` and `[::1]`, and a request with one of those as `Host` gets 403 from the dashboard), and a remote client that sends `Host: localhost` reaches the dashboard and gets 403 (non-loopback client). The dashboard also rejects a foreign `Host` header with 403, which covers DNS rebinding. Do not open the port in the firewall or forward it through SSH or a reverse proxy: a forwarded request arrives from loopback and only the token protects it then.
 - `/api/*` needs a secret token in an `X-Dash-Token` header. The start script opens `http://localhost:<port>/#t=<token>` (`https://` with HTTPS on); the fragment never goes to a server, and the page keeps the token in local storage, which is scoped to this port. While the start script or `Open-Dashboard.ps1` opens the browser, the link with the token is on the browser's command line, which programs under your account and administrators can read. There is no cookie, because browsers send cookies to every localhost port. Other users on a shared machine (RDS, jump host) and other local processes without the token get 401 (one route is an exception, see below). With plain HTTP there is one gap on a shared machine: while the dashboard does not run, another user can listen on its port, and an open dashboard tab or a bookmark then gives that user the token. `Setup.ps1 -Https` closes the gap (see [HTTPS](#https)). Without it, close the dashboard tabs before you stop the dashboard, or get a new token afterwards: stop the dashboard, delete `data\token`, start it, and run `tools\Open-Dashboard.ps1`. The token is in `data/token`.
 - A request that names an `Origin` other than the dashboard's own address gets 403.
-- The API is read-only except `/api/plan-reset`, which records a limit reset (see [Limit resets](plan-gauges.md#limit-resets)). It takes only `POST` with the token header; a form or a page on another port cannot send that header without a CORS preflight, which the server does not answer.
+- The API is read-only except `/api/plan-reset`, which records a limit reset (see [Limit resets](plan-gauges.md#limit-resets)), and `/api/forget`, which [forgets a session](#forget-sessions). They take only `POST` with the token header; a form or a page on another port cannot send that header without a CORS preflight, which the server does not answer.
 - One route works without the token: `POST /api/open-tools-folder`, behind the **Open that folder** button of the "Not signed in" note. It shows the dashboard's own `tools` folder in Explorer, where `Sign-In.cmd` is. It takes no input, so the folder is fixed, and it runs nothing else. It needs the page's own `Origin` and a header that a page on another origin cannot send. Any program on this computer can send such a request too, so there is a limit: two windows at least 3 seconds apart, then one per minute, until 5 minutes pass without a new window.
 - `data/` gets a private ACL (your user, SYSTEM and Administrators) at start-up, because the store holds the access token, project paths and file names. This replaces all permissions of the folder and of the files in it, also when you point `dataDir` to a folder of your own: use one that holds nothing else. If that fails, the dashboard does not start. A token that another account owned or could read is replaced, so you sign in again with `tools\Open-Dashboard.ps1`.
 - Only one dashboard can run per data directory (named mutex).
@@ -112,7 +137,7 @@ To check it, run `Get-NetFirewallRule -DisplayName 'Coding Buddy Dashboard - blo
 | `config.json` | Shared defaults |
 | `config.local.json` | Your overrides (git-ignored) |
 | `pricing.json` | List prices per model |
-| `data/` | Derived store: `steps.tsv`, `events.tsv`, `sessions.json`, `state.json`, `ratelimits.json` and `plan-memory.json` (plan readings, and the plan rate ranges and the excluded session IDs the budgets were learned with), `ratelimits-history.jsonl` (every reading, one JSON line each, up to about 4 MB), `ratelimits-models.json` (per-model weekly limits from `/usage`, and the reading from before a % fell), `plan-resets.json` (recorded limit resets; a damaged one is kept as `plan-resets.json.bad`, and a damaged `sessions.json` or `state.json` in the same way), `plan-reading.json`, `plan-reading.log` and `plan-reading.lock` (plan reading task), `port` (the port of the running dashboard), and the access `token` (git-ignored, private ACL) |
+| `data/` | Derived store: `steps.tsv`, `events.tsv`, `sessions.json`, `state.json`, `ratelimits.json` and `plan-memory.json` (plan readings, and the plan rate ranges and the excluded session IDs the budgets were learned with), `ratelimits-history.jsonl` (every reading, one JSON line each, up to about 4 MB), `ratelimits-models.json` (per-model weekly limits from `/usage`, and the reading from before a % fell), `forgotten.json` (IDs, times and links of forgotten sessions), `plan-resets.json` (recorded limit resets; a damaged one is kept as `plan-resets.json.bad`, and a damaged `sessions.json`, `state.json` or `forgotten.json` in the same way), `plan-reading.json`, `plan-reading.log` and `plan-reading.lock` (plan reading task), `port` (the port of the running dashboard), and the access `token` (git-ignored, private ACL) |
 | `Setup.ps1`, `SETUP.md` | Setup, check and uninstall; the steps for people and agents |
 | `tools/dev/Start-Demo.ps1` | Runs the dashboard on made-up data (needs Git) |
 | `tools/lib/Instance.ps1` | The one-dashboard-per-data-folder lock, shared by the start, setup and open scripts |
@@ -134,4 +159,4 @@ To check it, run `Get-NetFirewallRule -DisplayName 'Coding Buddy Dashboard - blo
 | `.plan-reading/` | Empty working folder of the plan reading task (git-ignored) |
 | `tools/dev/Lint.ps1` | Runs PSScriptAnalyzer and ESLint (settings in the repo root) |
 
-The store keeps token counts, timestamps, model names, project paths, tool names and edited file paths. For each session it also keeps the title, the Git branch, the path of the transcript and the links to forks, to continued chats and to the session that started it. For each prompt it keeps the number of characters. It does not keep prompt or reply text, but a title can say what a session was about. Claude Code deletes transcripts after 30 days by default (`cleanupPeriodDays`), but the derived store keeps its counts after that. If `sessions.json` is missing, or `steps.tsv` or `events.tsv` is shorter than at the last save, the dashboard reads all transcripts again at the next start. Counts of transcripts that are deleted cannot be read again.
+The store keeps token counts, timestamps, model names, project paths, tool names and edited file paths. For each session it also keeps the title, the Git branch, the path of the transcript and the links to forks, to continued chats and to the session that started it. For each prompt it keeps the number of characters. It does not keep prompt or reply text, but a title can say what a session was about. Claude Code deletes transcripts after 30 days by default (`cleanupPeriodDays`; those of the Claude desktop app only when `desktopSessionCleanupPeriodDays` is set), but the derived store keeps all this after that, unless you [forget it](#forget-sessions). If `sessions.json` is missing, or `steps.tsv` or `events.tsv` is shorter than at the last save, the dashboard reads all transcripts again at the next start. Counts of transcripts that are deleted cannot be read again.

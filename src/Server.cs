@@ -46,6 +46,7 @@ namespace CcDash
                            "connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
         const string ResetPath = "/api/plan-reset";
+        const string ForgetPath = "/api/forget";
         const string OpenToolsPath = "/api/open-tools-folder";
         /// <summary>The header the page sends with OpenToolsPath. A page on another origin cannot add it without a CORS preflight, which gets no answer here.</summary>
         public const string OpenHeader = "X-Dash-Open";
@@ -239,7 +240,13 @@ namespace CcDash
         {
             if (!ScanDue(_lastScan, Environment.TickCount64)) return;
             // A full scan asks Windows for every transcript. In between, only the ones that grew a short while ago are checked.
-            if (FullScanDue(_lastFullScan, Environment.TickCount64)) { _store.Scan(); _lastFullScan = Environment.TickCount64; }
+            if (FullScanDue(_lastFullScan, Environment.TickCount64))
+            {
+                _store.Scan();
+                _lastFullScan = Environment.TickCount64;
+                try { _an.ForgetOld(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); }
+                catch (Exception ex) { Console.Error.WriteLine($"Could not forget old sessions, trying again: {ex.GetType().Name}"); }
+            }
             else _store.ScanHot();
             _lastScan = Environment.TickCount64;
         }
@@ -326,9 +333,9 @@ namespace CcDash
             if (!IPAddress.IsLoopback(req.RemoteEndPoint.Address) || !HostOk(req.Headers["Host"], _cfg.Port) || !OriginOk(req.Headers["Origin"], Origin) ||
                 (_cfg.Https && !req.IsSecureConnection)) { Send(ctx, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden")); return; }
             var path = req.Url.AbsolutePath;
-            // Read-only, except the route that records a plan limit reset and the one that shows the tools folder: POST only,
+            // Read-only, except the routes that record a plan limit reset, forget a session and show the tools folder: POST only,
             // so a link or an image cannot do it.
-            bool write = path == ResetPath || path == OpenToolsPath;
+            bool write = path == ResetPath || path == ForgetPath || path == OpenToolsPath;
             if (req.HttpMethod != (write ? "POST" : "GET")) { Send(ctx, 405, "text/plain", Encoding.UTF8.GetBytes("Method not allowed")); return; }
 
             var q = req.QueryString;
@@ -386,6 +393,12 @@ namespace CcDash
                             return;
                         }
                         result = new { ok = true, resets = _an.PlanResets() };
+                        break;
+                    case ForgetPath:
+                        var gone = _an.ForgetCard(q["sid"], (q["pins"] ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out var refused);
+                        if (gone == null) { Send(ctx, 404, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"unknown session\"}")); return; }
+                        if (gone.Count == 0) { Send(ctx, 409, "application/json", Encoding.UTF8.GetBytes("{\"error\":\"" + refused + "\"}")); return; }
+                        result = new { ok = true, sessions = gone };
                         break;
                     case "/api/config":
                         result = new

@@ -196,7 +196,9 @@ function Get-SubagentPath($TestEnv, [string]$ParentSid, [string]$Agent = 'agent-
 function Get-Ev($Store, [string]$K) { @($Store.Events.Values | Where-Object { [string]$_.K -ceq $K }) }
 function Get-StateOffset($TestEnv, [string]$Path) {
     $st = Get-Content -Raw (Join-Path $TestEnv.DataDir 'state.json') | ConvertFrom-Json
-    foreach ($p in $st.offsets.PSObject.Properties) { if ($p.Name -ieq $Path) { return [long]$p.Value } }
+    # A hash of the path: the folder names the project.
+    $key = '#' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Path.ToLowerInvariant()))).Substring(0, 32)
+    foreach ($p in $st.offsets.PSObject.Properties) { if ($p.Name -eq $key) { return [long]$p.Value } }
     return $null
 }
 function New-StepObj {
@@ -287,6 +289,15 @@ Test-Case 'config: explicit nulls keep defaults' {
     $c = [CcDash.Config]::FromJson('{"fiveHourBudgetUsd":null,"weeklyBudgetUsd":null,"claudeDir":null}')
     Assert-Equal $c.FiveHourBudgetUsd $null 'five'
     Assert-Equal $c.ClaudeDir '' 'claudeDir'
+}
+Test-Case 'config: forgetAfterDays is off by default, and a wrong value is refused' {
+    foreach ($json in '{}', '{"forgetAfterDays":null}', '{"forgetAfterDays":0}') { Assert-Equal ([CcDash.Config]::FromJson($json).ForgetAfterDays) 0 $json }
+    Assert-Equal ([CcDash.Config]::FromJson('{"forgetAfterDays":90}').ForgetAfterDays) 90 'days'
+    foreach ($bad in '"90"', '-1', '1.5', 'true', '99999999999') {
+        $msg = ''
+        try { [void][CcDash.Config]::FromJson("{`"forgetAfterDays`":$bad}") } catch { $msg = "$_" }
+        Assert-True ($msg -like '*forgetAfterDays must be*') "refused: $bad ($msg)"
+    }
 }
 Test-Case 'J: ParseTs and CountLines' {
     Assert-Equal ([CcDash.J]::ParseTs('2026-12-01T10:00:00.000Z')) $T0 'zulu'
@@ -3807,7 +3818,7 @@ Test-Case 'server: every /api route wants its method and the token, and does not
     $at = (Get-NowMs) - 60000
     $routes = [ordered]@{
         '/api/live' = 'GET', ''; '/api/feed' = 'GET', ''; '/api/session' = 'GET', '?sid=S1'; '/api/diff' = 'GET', '?sid=S1'; '/api/projects' = 'GET', ''
-        '/api/report' = 'GET', "?from=$T0&to=$($T0 + $MS_DAY)"; '/api/config' = 'GET', ''; '/api/plan-reset' = 'POST', "?at=$at"
+        '/api/report' = 'GET', "?from=$T0&to=$($T0 + $MS_DAY)"; '/api/config' = 'GET', ''; '/api/plan-reset' = 'POST', "?at=$at"; '/api/forget' = 'POST', '?sid=S1'
     }
     $named = [regex]::Matches((Get-Content -Raw (Join-Path $RepoRoot 'src\Server.cs')), '"(/api/[^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
     # The one route without the token has a test of its own.
@@ -3845,6 +3856,7 @@ Test-Case 'server: every /api route wants its method and the token, and does not
         Assert-True $web.store.Steps.ContainsKey('ap1:req_ap1') 'the transcript was read before the answer'
         Assert-Equal ((Get-Content -Raw (Join-Path $e.DataDir 'plan-resets.json') | ConvertFrom-Json).resets -join ',') "$at" 'the reset is saved'
         Assert-Equal (Invoke-Web $web '/api/session?sid=none' -SignedIn).code 404 'unknown session'
+        Assert-Equal (Invoke-Web $web '/api/forget?sid=none' 'POST' -SignedIn).code 404 'nothing to forget'
         Assert-Equal (Invoke-Web $web '/api/none' -SignedIn).code 404 'unknown route'
         Assert-Equal (Invoke-Web $web '/api/plan-reset?at=5' 'POST' -SignedIn).code 400 'bad time'
     }
@@ -9172,6 +9184,389 @@ function Invoke-Page([string]$Test) {
     Assert-Equal "$($out[-1])" 'ok' "node: $($out -join ' ')"
 }
 
+# ---------------------------------------------------------------- forgotten sessions
+
+# A project whose name, files, title, branch and tools all have "secret" in them, and another session with none of it.
+function Write-SecretFixture($TestEnv, [long]$At) {
+    $cwd = 'C:\work\secretproj'; $p = 'C--work-secretproj'
+    Add-Lines (Get-TranscriptPath $TestEnv 'SX' $p) @(
+        (New-UserLine -Sid SX -Uuid sxu -Ts $At -Content 'the secret plan' -Cwd $cwd -Branch 'secret-branch'),
+        (New-TitleLine 'SX' 'Secret title'),
+        (New-AssistantLine -Sid SX -Ts ($At + 1000) -MsgId sxm -Cwd $cwd -Branch 'secret-branch' -Content @((New-ToolUse 'sxt1' 'mcp__secretsrv__secret_tool'), (New-ToolUse 'sxt2' 'Edit' @{ file_path = "$cwd\secret1.txt" })) -Usage (New-Usage -Out 7)),
+        (New-EditResultLine -Sid SX -Uuid sxe1 -Ts ($At + 2000) -Cwd $cwd -Result @{ filePath = "$cwd\secret1.txt"; structuredPatch = @((New-Patch @('+a', '+b'))) }),
+        (New-EditResultLine -Sid SX -Uuid sxe2 -Ts ($At + 3000) -Cwd $cwd -Result @{ filePath = "$cwd\Secret1.txt"; structuredPatch = @((New-Patch @('+c'))) }),
+        (New-EditResultLine -Sid SX -Uuid sxe3 -Ts ($At + 4000) -Cwd $cwd -Result @{ filePath = "$cwd\secret2.txt"; structuredPatch = @((New-Patch @('+d'))) })
+    )
+    Add-Lines (Get-SubagentPath $TestEnv 'SX' 'agent-x' $p) @((New-AssistantLine -Sid SX -Ts ($At + 5000) -MsgId sxs -Cwd "$cwd\sub" -Side -Usage (New-Usage -Out 9)))
+    # A folder that Claude Code moved aside, and a transcript with another name than the session.
+    Add-Lines (Get-SubagentPath $TestEnv 'SX.superseded-1' 'agent-y' $p) @((New-AssistantLine -Sid SX -Ts ($At + 6000) -MsgId sxa -Cwd $cwd -Side -Usage (New-Usage -Out 2)))
+    Add-Lines (Get-TranscriptPath $TestEnv 'OTHERNAME' $p) @((New-AssistantLine -Sid SX -Ts ($At + 7000) -MsgId sxo -Cwd $cwd -Branch 'secret-branch' -Usage (New-Usage -Out 3)))
+    Add-Lines (Get-TranscriptPath $TestEnv 'OK') @((New-TitleLine 'OK' 'Plain title'), (New-StdStepLine -Sid OK -Ts $At -MsgId okm))
+}
+function Assert-NoTrace($TestEnv, [string]$What, [string]$Word = 'secret') {
+    foreach ($f in Get-ChildItem -LiteralPath $TestEnv.DataDir -Recurse -File) {
+        Assert-True ((Get-Content -Raw -LiteralPath $f.FullName) -notmatch $Word) "$What : $($f.Name) still has it"
+        Assert-True ($f.Name -notmatch $Word) "$What : a file name"
+    }
+}
+function Get-Sums($Store) { "$($Store.Steps.Count) $(($Store.Steps.Values | Measure-Object Out -Sum).Sum) $($Store.Events.Count) $(($Store.Events.Values | Measure-Object Add -Sum).Sum) $(@($Store.Events.Values | Where-Object { [string]$_.K -ceq 'e' } | ForEach-Object File | Select-Object -Unique).Count)" }
+
+Test-Case 'forget: no data file has a word of the session, and the counts stay' {
+    $e = New-TestEnv
+    Write-SecretFixture $e $T0
+    $s = New-LoadedStore $e; [void]$s.Scan($null); $s.Flush()
+    $sums = Get-Sums $s
+    # A damaged file that was set aside has the titles too.
+    Copy-Item -LiteralPath (Join-Path $e.DataDir 'sessions.json') -Destination (Join-Path $e.DataDir 'sessions.json.bad')
+    $an = [CcDash.Analytics]::new($s)
+    Assert-Equal ($an.ForgetCard('SX', $null, (Get-NowMs)) -join ',') 'SX' 'what was forgotten'
+    Assert-NoTrace $e 'after it'
+    # Tokens and lines as before; the two spellings of one file count as one.
+    Assert-Equal ($sums -replace '\d+$', '2') (Get-Sums $s) 'counts'
+    Assert-Equal $s.Sessions['OK'].Title 'Plain title' 'another session is not touched'
+    Assert-True ((Get-Content -Raw (Join-Path $e.DataDir 'steps.tsv')) -match 'alpha') 'nor its rows'
+    $d = ConvertTo-Plain $an.Session('SX')
+    Assert-Equal "$($d.name)|$($d.project)|$($d.forgotten)|$($d.filesEdited)" 'Forgotten session|Forgotten sessions|True|2' 'details'
+    Assert-Equal (ConvertTo-Plain $an.Diff('SX')).reason 'This session was forgotten' 'changes panel'
+
+    [void]$s.Scan($null); $s.Flush(); Assert-NoTrace $e 'after a scan'
+    $s2 = New-LoadedStore $e
+    $lines = Get-StateOffset $e (Get-TranscriptPath $e 'SX' 'C--work-secretproj')
+    Assert-Equal $lines ([IO.FileInfo]::new((Get-TranscriptPath $e 'SX' 'C--work-secretproj')).Length) 'the place in the transcript is kept'
+    Assert-Equal $s2.Scan($null) 0 'after a restart, no new rows'
+    $s2.Flush(); Assert-NoTrace $e 'after a restart'
+    Assert-Equal (Get-Sums $s2) (Get-Sums $s) 'counts after a restart'
+}
+Test-Case 'forget: the text stays out when all transcripts are read again, also after a crash or with one damaged list' {
+    foreach ($case in 'sessions gone', 'all rows gone', 'list damaged', 'list gone, then sessions gone', 'crash') {
+        $e = New-TestEnv
+        Write-SecretFixture $e $T0
+        $s = New-LoadedStore $e; [void]$s.Scan($null); $s.Flush()
+        $old = Join-Path $e.Root 'old'; Copy-Item -LiteralPath $e.DataDir -Destination $old -Recurse
+        [void][CcDash.Analytics]::new($s).ForgetCard('SX', $null, (Get-NowMs))
+        $sums = Get-Sums $s
+        $in = { param($n) Join-Path $e.DataDir $n }
+        switch ($case) {
+            'sessions gone' { Remove-Item -LiteralPath (& $in 'sessions.json') }
+            'all rows gone' { 'sessions.json', 'state.json', 'steps.tsv', 'events.tsv' | ForEach-Object { Remove-Item -LiteralPath (& $in $_) } }
+            'list damaged' { [IO.File]::WriteAllText((& $in 'forgotten.json'), '{"sess') }
+            'list gone, then sessions gone' {
+                Remove-Item -LiteralPath (& $in 'forgotten.json')
+                [void](New-LoadedStore $e)
+                Remove-Item -LiteralPath (& $in 'sessions.json')
+            }
+            # The list was written, the rest not. A damaged copy is still there.
+            'crash' {
+                Copy-Item -LiteralPath (Join-Path $old 'sessions.json') -Destination (& $in 'sessions.json.bad')
+                'sessions.json', 'state.json', 'steps.tsv', 'events.tsv' | ForEach-Object { Copy-Item -LiteralPath (Join-Path $old $_) -Destination (& $in $_) -Force }
+            }
+        }
+        $s2 = New-LoadedStore $e; [void]$s2.Scan($null); $s2.Flush()
+        Assert-NoTrace $e $case
+        Assert-Equal (Get-Sums $s2) $sums "$case : counts"
+        Assert-Equal $s2.Sessions['OK'].Title 'Plain title' "$case : the other session"
+    }
+}
+Test-Case 'forget: a session that is used again is a normal one, without its old text' {
+    $e = New-TestEnv
+    Write-SecretFixture $e $T0
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    [void][CcDash.Analytics]::new($s).ForgetCard('SX', $null, ($T0 + $MS_HOUR))
+    $cwd = 'C:\work\secretproj'
+    Add-Lines (Get-TranscriptPath $e 'SX' 'C--work-secretproj') @(
+        (New-UserLine -Sid SX -Uuid sxu2 -Ts ($T0 + 2 * $MS_HOUR) -Cwd $cwd -Branch 'new-branch'), (New-TitleLine 'SX' 'New title'),
+        (New-EditResultLine -Sid SX -Uuid sxe4 -Ts ($T0 + 2 * $MS_HOUR - 1) -Cwd $cwd -Result @{ filePath = "$cwd\new.txt"; structuredPatch = @((New-Patch @('+e'))) }))
+    Assert-Equal $s.Scan($null) 2 'only the new lines are read'
+    foreach ($x in $s, (New-LoadedStore $e)) {
+        $m = $x.Sessions['SX']
+        Assert-Equal "$($m.Title)|$($m.Branch)|$($m.Cwd)|$($m.IsForgotten)" "New title|new-branch|$cwd|False" 'the new text'
+        Assert-Equal $x.ProjCwd('SX', $null) $cwd 'its project'
+        $files = @(Get-Ev $x 'e' | ForEach-Object File)
+        Assert-Equal @($files | Where-Object { $_ -like '*secret?.txt' }).Count 0 'old file names stay out'
+        Assert-True ($files -contains "$cwd\new.txt") 'the new file has its name'
+        $s.Flush()
+    }
+    $an = [CcDash.Analytics]::new($s)
+    Assert-Equal (@((ConvertTo-Plain ($an.Diff('SX'))).files).path -join '|') 'new.txt' 'the changes panel has only the new edit'
+    # By age later: what is new since then goes too.
+    $e.Cfg.ForgetAfterDays = 1
+    $an.ForgetOld($T0 + 9 * $MS_DAY)
+    $m = $s.Sessions['SX']
+    Assert-Equal "$($m.IsForgotten)|$($m.Title)|$([bool]$m.File)" 'True||False' 'forgotten by age'
+    Assert-NoTrace $e 'the old and the new text' 'secret|new.(title|branch|txt)'
+}
+Test-Case 'forget: an old title stays out when a session that is used again is read from its start' {
+    foreach ($title in '', 'New title') {
+        $e = New-TestEnv
+        Write-SecretFixture $e $T0
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        [void][CcDash.Analytics]::new($s).ForgetCard('SX', $null, ($T0 + $MS_HOUR))
+        # It goes on in a folder that is not the one of its transcript.
+        $file = Get-TranscriptPath $e 'SX' 'C--work-secretproj'
+        Add-Lines $file @((New-UserLine -Sid SX -Uuid sxu2 -Ts ($T0 + 2 * $MS_HOUR) -Cwd 'C:\elsewhere' -Branch 'main'))
+        if ($title) { Add-Lines $file @((New-TitleLine 'SX' $title)) }
+        [void]$s.Scan($null); $s.Flush()
+        Assert-Equal $s.ProjCwd('SX', $null) 'C:\elsewhere' 'new use is not under the forgotten sessions'
+        Remove-Item -LiteralPath (Join-Path $e.DataDir 'state.json')
+        $s2 = New-LoadedStore $e; [void]$s2.Scan($null); $s2.Flush()
+        Assert-Equal "$($s2.Sessions['SX'].Title)" $title 'title after the new read'
+        Assert-NoTrace $e 'the old text' 'secret.(title|branch)|secret\d'
+    }
+}
+Test-Case 'forget: a session that lost its entry can be forgotten too' {
+    $e = New-TestEnv
+    Write-SecretFixture $e $T0
+    $s = New-LoadedStore $e; [void]$s.Scan($null); $s.Flush()
+    Remove-Item -LiteralPath (Join-Path $e.DataDir 'sessions.json')
+    Remove-Item -LiteralPath (Join-Path $e.ClaudeDir 'projects\C--work-secretproj') -Recurse
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Assert-True (-not $s.Sessions.ContainsKey('SX')) 'fixture: only rows are left'
+    Assert-Equal ([CcDash.Analytics]::new($s).ForgetCard('SX', $null, (Get-NowMs)) -join ',') 'SX' 'forgotten'
+    Assert-NoTrace $e 'after it'
+}
+Test-Case 'forget: refused while the file of a running session cannot be read' {
+    $e = New-TestEnv
+    Write-SecretFixture $e $T0
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $dir = Join-Path $e.ClaudeDir 'sessions'; [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir "$PID.json"), '{"pid"')
+    $msg = ''; try { [void]$an.ForgetCard('SX', $null, (Get-NowMs)) } catch { $msg = "$_" }
+    Assert-True ($msg -like '*running sessions cannot be read*') $msg
+    # A file that a dead process left does not count.
+    Rename-Item -LiteralPath (Join-Path $dir "$PID.json") '2147483646.json'
+    Assert-Equal ($an.ForgetCard('SX', $null, (Get-NowMs)) -join ',') 'SX' 'forgotten'
+}
+Test-Case 'forget: a second try after a failed save writes the files, also rows that were replaced' {
+    $e = New-TestEnv
+    Write-SecretFixture $e $T0
+    $s = New-LoadedStore $e; [void]$s.Scan($null); $s.Flush()
+    $rows = Join-Path $e.DataDir 'events.tsv'
+    # An older row of an edit that now counts for OK.
+    [IO.File]::WriteAllText($rows, "$T0`tSX`te`tmoved:e`t1`t0`t0`tC:\work\secretproj\moved.txt`n$T0`tOK`te`tmoved:e`t1`t0`t0`tC:\work\alpha\moved.txt`n" + [IO.File]::ReadAllText($rows))
+    $s = New-LoadedStore $e; $an = [CcDash.Analytics]::new($s)
+    $held = [IO.File]::Open($rows, 'Open', 'Read', 'Read')
+    try {
+        foreach ($try in 1, 2) { $failed = $false; try { [void]$an.ForgetCard('SX', $null, (Get-NowMs)) } catch { $failed = $true }; Assert-True $failed "try $try does not say that it is done" }
+    }
+    finally { $held.Dispose() }
+    Assert-Equal ($an.ForgetCard('SX', $null, (Get-NowMs)) -join ',') 'SX' 'the third try'
+    Assert-NoTrace $e 'after it'
+}
+Test-Case 'forget: an old copy that cannot be deleted is an error, and goes with a later save' {
+    $e = New-TestEnv
+    Write-SecretFixture $e $T0
+    $s = New-LoadedStore $e; [void]$s.Scan($null); $s.Flush()
+    $bad = Join-Path $e.DataDir 'sessions.json.bad'
+    Copy-Item -LiteralPath (Join-Path $e.DataDir 'sessions.json') -Destination $bad
+    $an = [CcDash.Analytics]::new($s)
+    $held = [IO.File]::Open($bad, 'Open', 'Read', 'Read')
+    try {
+        foreach ($try in 1, 2) {
+            $msg = ''; try { [void]$an.ForgetCard('SX', $null, (Get-NowMs)) } catch { $msg = "$_" }
+            Assert-True ($msg -like '*cannot be deleted now*') "try $try : $msg"
+        }
+    }
+    finally { $held.Dispose() }
+    [void]$s.Scan($null)
+    Assert-NoTrace $e 'after the next scan'
+}
+Test-Case 'forget: by age removes the text of old sessions, also pinned ones, keeps the counts, and is off by default' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Write-SecretFixture $e ($now - 40 * $MS_DAY)
+    Add-Lines (Get-TranscriptPath $e 'NEW') @((New-TitleLine 'NEW' 'Recent'), (New-StdStepLine -Sid NEW -Ts ($now - 20 * $MS_DAY) -MsgId newm))
+    Add-Lines (Get-TranscriptPath $e 'RUN') @((New-TitleLine 'RUN' 'Open'), (New-StdStepLine -Sid RUN -Ts ($now - 40 * $MS_DAY) -MsgId runm))
+    Write-LiveSession $e "$PID.json" $PID 'RUN' 'idle'
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $an.ForgetOld($now)
+    Assert-Equal $s.Sessions['SX'].Title 'Secret title' 'off by default'
+    $e.Cfg.ForgetAfterDays = 30
+    # Links are found by title and in the transcript: not before all are checked.
+    $keep = [CcDash.Store]::LinkBudgetMs; [CcDash.Store]::LinkBudgetMs = 0
+    try {
+        $late = New-Store $e; [void]$late.Scan($null)
+        Assert-True $late.LinksPending 'fixture: links are left to check'
+        [CcDash.Analytics]::new($late).ForgetOld($now)
+        Assert-Equal $late.Sessions['SX'].Title 'Secret title' 'waits for the links'
+    }
+    finally { [CcDash.Store]::LinkBudgetMs = $keep }
+    $before = "$($s.Steps.Count) $(($s.Steps.Values | Measure-Object Raw -Sum).Sum)"
+    $an.ForgetOld($now)
+    Assert-Equal "$($s.Steps.Count) $(($s.Steps.Values | Measure-Object Raw -Sum).Sum)" $before 'steps and tokens stay'
+    Assert-Equal "$($s.Sessions['SX'].Name)|$($s.Sessions['SX'].Branch)" 'Forgotten session|' 'the old one'
+    Assert-Equal "$($s.Sessions['NEW'].Title)|$($s.Sessions['RUN'].Title)" 'Recent|Open' 'not the recent one, and not one that is open'
+    Assert-NoTrace $e 'all of it'
+    Assert-True (@(Get-Ev $s 't' | ForEach-Object File) -ccontains 'Edit') 'own tools keep their name'
+    $row = @((ConvertTo-Plain $an.Live([string[]]@('SX'))).sessions) | Where-Object sid -EQ 'SX'
+    Assert-Equal @($row).Where({ $_ }).Count 0 'a pinned one has no card'
+    Assert-Equal (ConvertTo-Plain $an.Session('SX')).forgotten $true 'nothing is left to forget'
+}
+Test-Case 'forget: by age leaves a session whose transcript or live file cannot be read' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    Write-SecretFixture $e ($now - 40 * $MS_DAY)
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $e.Cfg.ForgetAfterDays = 30
+    $an = [CcDash.Analytics]::new($s)
+    # New use that the scan cannot read.
+    $file = Get-TranscriptPath $e 'SX' 'C--work-secretproj'
+    Add-Lines $file @((New-StdStepLine -Sid SX -Ts ($now - $MS_HOUR) -MsgId late -Cwd 'C:\work\secretproj'))
+    $held = [IO.File]::Open($file, 'Open', 'Read', 'None')
+    try { [void]$s.Scan($null); $an.ForgetOld($now) } finally { $held.Dispose() }
+    Assert-Equal $s.Sessions['SX'].Title 'Secret title' 'transcript locked'
+    [void]$s.Scan($null); $an.ForgetOld($now)
+    Assert-Equal $s.Sessions['SX'].Title 'Secret title' 'used an hour ago, with old lines too'
+    $dir = Join-Path $e.ClaudeDir 'sessions'; [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir "$PID.json"), '{"pid"')
+    $msg = ''; try { $an.ForgetOld($now + 60 * $MS_DAY) } catch { $msg = "$_" }
+    Assert-True ($msg -like '*running sessions cannot be read*') $msg
+    Assert-Equal $s.Sessions['SX'].Title 'Secret title' 'live file unreadable'
+    Remove-Item -LiteralPath (Join-Path $dir "$PID.json")
+    Rename-Item -LiteralPath (Join-Path $e.ClaudeDir 'projects') 'moved'
+    [void]$s.Scan($null); $an.ForgetOld($now + 60 * $MS_DAY)
+    Assert-Equal $s.Sessions['SX'].Title 'Secret title' 'no transcripts folder'
+}
+Test-Case 'forget: a chat that goes on after it was forgotten is still linked to it' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 40 * $MS_DAY
+    Add-Lines (Get-TranscriptPath $e 'OA') @((New-TitleLine 'OA' 'Main'), (New-UserLine -Sid OA -Uuid oau -Ts $t), (New-UserLine -Sid OA -Uuid end -Ts ($t + 1000)), (New-StdStepLine -Sid OA -Ts ($t + 2000) -MsgId oam))
+    [IO.File]::SetCreationTimeUtc((Get-TranscriptPath $e 'OA'), [DateTimeOffset]::FromUnixTimeMilliseconds($t).UtcDateTime)
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $e.Cfg.ForgetAfterDays = 30
+    [CcDash.Analytics]::new($s).ForgetOld($now)
+    Assert-True $s.Sessions['OA'].IsForgotten 'fixture: forgotten'
+    # The new transcript repeats the end of the old one, under its own id.
+    Add-Lines (Get-TranscriptPath $e 'NA') @((New-TitleLine 'NA' 'Main'), (New-UserLine -Sid NA -Uuid end -Ts ($t + 1000)), (New-StdStepLine -Sid NA -Ts $now -MsgId nam))
+    [void]$s.Scan($null)
+    Assert-Equal "$($s.ParentOf('NA').Item2) $($s.RootOf('NA'))" 'continuation OA' 'so an incognito setting still counts'
+    Assert-True ($null -eq $s.Sessions['OA'].File) 'the path is not kept'
+}
+Test-Case 'forget: by age, a chat that goes on keeps the name and project of its newer part in reports' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 40 * $MS_DAY
+    Add-Lines (Get-TranscriptPath $e 'OA') @((New-TitleLine 'OA' 'Main'), (New-UserLine -Sid OA -Uuid oau -Ts $t), (New-StdStepLine -Sid OA -Ts ($t + 1000) -MsgId oam))
+    Add-Lines (Get-TranscriptPath $e 'NA') @((New-TitleLine 'NA' 'Main'), (New-UserLine -Sid OA -Uuid oau -Ts $t), (New-UserLine -Sid NA -Uuid nau -Ts ($now - $MS_DAY)), (New-StdStepLine -Sid NA -Ts ($now - $MS_DAY) -MsgId nam))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    $project = $s.ProjectLabel($s.ProjCwd('NA', $null))
+    $e.Cfg.ForgetAfterDays = 30
+    $an = [CcDash.Analytics]::new($s); $an.ForgetOld($now)
+    Assert-Equal "$($s.Sessions['OA'].IsForgotten) $($s.Sessions['NA'].IsForgotten) $($s.RootOf('NA'))" 'True False OA' 'fixture: only the old part'
+    $row = @((ConvertTo-Plain ($an.Report(($now - 60 * $MS_DAY), $now, 0, $null, 'all'))).sessionsAll)
+    Assert-Equal "$($row.Count) $($row[0].sid) $($row[0].root) $($row[0].name) $($row[0].project) $($row[0].parts)" "1 NA OA Main $project 2" 'one row for the chat'
+}
+Test-Case 'forget: a card goes with its older parts, forks and helpers, but not with pinned or running ones' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 20 * $MS_DAY
+    Add-Lines (Get-TranscriptPath $e 'OA') @((New-TitleLine 'OA' 'Main'), (New-UserLine -Sid OA -Uuid oau -Ts $t), (New-StdStepLine -Sid OA -Ts ($t + 1000) -MsgId oam))
+    Add-Lines (Get-TranscriptPath $e 'NA') @((New-TitleLine 'NA' 'Main'), (New-UserLine -Sid OA -Uuid oau -Ts $t), (New-UserLine -Sid NA -Uuid nau -Ts ($now - $MS_DAY)), (New-StdStepLine -Sid NA -Ts ($now - $MS_DAY) -MsgId nam))
+    foreach ($id in 'F1', 'F2', 'F3') { Add-Lines (Get-TranscriptPath $e $id) @((New-TitleLine $id 'Main (fork)'), (New-StdStepLine -Sid $id -Ts ($now - $MS_HOUR) -MsgId "m$id")) }
+    foreach ($id in 'H1', 'ELSE') { Add-Lines (Get-TranscriptPath $e $id) @((New-TitleLine $id "Name of $id"), (New-StdStepLine -Sid $id -Ts ($now - $MS_HOUR) -MsgId "m$id")) }
+    Write-LiveSession $e "$PID.json" $PID 'F3' 'idle'
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    [void]$s.SetHelperOf('H1', 'NA')
+    $an = [CcDash.Analytics]::new($s)
+    $up = $s.ParentOf('F2').Item1
+    Assert-True ($up -in 'OA', 'NA') 'F2 is found by title'
+    Assert-Equal $an.ForgetCard('F3', $null, $now).Count 0 'a running session is refused'
+    Assert-Equal $an.ForgetCard('none', $null, $now) $null 'an unknown one too'
+    Assert-SetEqual $an.ForgetCard('NA', [string[]]@('F2', 'NA'), $now) @('NA', 'OA', 'F1', 'H1') 'the whole card'
+    foreach ($x in $s, (New-LoadedStore $e)) {
+        foreach ($id in 'F1', 'F2', 'F3') { Assert-Equal "$($x.ParentOf($id).Item1) $($x.ParentOf($id).Item2)" "$up fork" "$id keeps its link without the title" }
+    }
+    $rows = @((ConvertTo-Plain $an.Live([string[]]@('NA', 'OA', 'F2'))).sessions)
+    Assert-SetEqual @($rows | ForEach-Object sid) @('F2', 'F3', 'ELSE') 'cards'
+    # The links are also there when sessions.json is lost.
+    Remove-Item -LiteralPath (Join-Path $e.DataDir 'sessions.json')
+    $x = New-LoadedStore $e; [void]$x.Scan($null)
+    Assert-Equal "$($x.ParentOf('NA').Item1) $($x.ParentOf('NA').Item2)|$($x.Sessions['H1'].HelperOf)" 'OA continuation|NA' 'links after a full read'
+    Assert-Equal "$($x.ParentOf('F2').Item1) $($x.ParentOf('F2').Item2)" "$up fork" 'also of a fork that stayed'
+}
+Test-Case 'forget: another continuation with a card of its own stays, and so does what it goes on from' {
+    foreach ($how in 'pinned', 'running') {
+        $e = New-TestEnv
+        $now = Get-NowMs; $t = $now - 2 * $MS_DAY
+        Add-Lines (Get-TranscriptPath $e 'A') @((New-UserLine -Sid A -Uuid au -Ts $t), (New-StdStepLine -Sid A -Ts ($t + 1000) -MsgId am))
+        # B and C both go on from A. C is the newest.
+        foreach ($x in @('B', 1), @('C', 2)) {
+            $at = $t + $x[1] * $MS_HOUR
+            Add-Lines (Get-TranscriptPath $e $x[0]) @((New-UserLine -Sid A -Uuid au -Ts $t), (New-UserLine -Sid $x[0] -Uuid "u$($x[0])" -Ts $at), (New-StdStepLine -Sid $x[0] -Ts $at -MsgId "m$($x[0])"))
+        }
+        if ($how -eq 'running') { Write-LiveSession $e "$PID.json" $PID 'C' 'idle' }
+        $s = New-LoadedStore $e; [void]$s.Scan($null)
+        foreach ($id in 'B', 'C') { Assert-Equal "$($s.ParentOf($id).Item1) $($s.ParentOf($id).Item2)" 'A continuation' "fixture: $id" }
+        [string[]]$pins = @(if ($how -eq 'pinned') { 'C' })
+        $an = [CcDash.Analytics]::new($s); $why = ''
+        Assert-Equal $an.ForgetCard('A', $pins, $now, [ref]$why).Count 0 "$how : not through its older part"
+        Assert-Equal $why $how 'the reason'
+        Assert-Equal ($an.ForgetCard('B', $pins, $now) -join ',') 'B' $how
+    }
+}
+Test-Case 'server: forgets a card, by age too, and still answers when the list cannot be written' {
+    $e = New-TestEnv
+    Write-SecretFixture $e ((Get-NowMs) - 40 * $MS_DAY)
+    foreach ($id in 'P1', 'P2', 'RUN') { Add-Lines (Get-TranscriptPath $e $id) @((New-TitleLine $id "Name of $id"), (New-StdStepLine -Sid $id -Ts ((Get-NowMs) - $MS_HOUR) -MsgId "m$id")) }
+    Add-Lines (Get-TranscriptPath $e 'F') @((New-TitleLine 'F' 'Name of P1 (fork)'), (New-StdStepLine -Sid F -Ts ((Get-NowMs) - $MS_HOUR) -MsgId mf))
+    Write-LiveSession $e "$PID.json" $PID 'RUN' 'idle'
+    $e.Cfg.ForgetAfterDays = 30
+    # A folder in its place: the list cannot be written.
+    $list = Join-Path $e.DataDir 'forgotten.json'; [void][IO.Directory]::CreateDirectory($list)
+    $web = Start-WebServer $e
+    try {
+        Assert-Equal (Invoke-Web $web '/api/live' -SignedIn).code 200 'answers without the list'
+        Assert-Equal $web.store.Sessions['SX'].Title 'Secret title' 'nothing is half done'
+        [IO.Directory]::Delete($list)
+        $r = Invoke-Web $web '/api/forget?sid=RUN' 'POST' -SignedIn
+        Assert-Equal $r.code 409 'a running one is refused'
+        $r = Invoke-Web $web '/api/forget?sid=P1&pins=P2,F' 'POST' -SignedIn
+        Assert-Equal "$($r.code) $(($r.text | ConvertFrom-Json).sessions -join ',')" '200 P1' 'the pinned fork stays'
+        Assert-NoTrace $e 'the card' 'Name of P1"'
+        $until = [DateTime]::UtcNow.AddSeconds(25)
+        while (-not $web.store.Sessions['SX'].IsForgotten -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 500; [void](Invoke-Web $web '/api/live' -SignedIn) }
+        Assert-NoTrace $e 'by age, at a later full scan' 'secret.(title|branch)|secret\d'
+    }
+    finally { Stop-WebServer $web }
+}
+
+Test-Case 'page: forget asks first, then drops the pin, the folder and the details' {
+    Invoke-Page @'
+var said = '', yes = false;
+window.confirm = function (t) { said = t; return yes; };
+window.alert = function (t) { said = t; };
+pins = ['S1', 'P2'];
+privacy = { S1: { on: true, name: 'x', projectKey: 'c:\\work\\alpha' }, S2: { on: true, hideProject: true, below: true, projectKey: 'c:\\work\\beta' } };
+var removed = 0; fitSessions = function () { };
+cards.set('S1', { el: { remove: function () { removed++; }, classList: new El('div').classList }, main: new El('button') });
+buildDetail(); detailSid = 'S1'; $('detail').hidden = false;
+renderDetail({ sid: 'S1', live: true }); assert.strictEqual(D.btnForget.disabled, true);
+renderDetail({ sid: 'S1', forgotten: true }); assert.strictEqual(D.btnForget.disabled, true);
+renderDetail({ sid: 'S1', projectKey: 'c:\\work\\alpha' }); assert.strictEqual(D.btnForget.disabled, false);
+selectedProjects = ['c:\\work\\alpha', 'c:\\work\\gamma'];
+D.btnForget.click(); await settle();
+assert.strictEqual(asked.length, 0); assert(/cannot undo/.test(said));
+yes = true;
+D.btnForget.click(); await settle();
+var r = asked.filter(function (x) { return x.url.indexOf('/api/forget') === 0; })[0];
+assert.strictEqual(r.url, '/api/forget?sid=S1&pins=P2');
+await answer(r, { error: 'running' }, 409);
+assert(/is running/.test(said));
+renderDetail({ sid: 'S1', forgotten: true, projectKey: 'c:\\work\\alpha' }); assert.strictEqual(D.btnForget.disabled, false); assert.strictEqual(pins.join(), 'S1,P2'); assert.strictEqual($('detail').hidden, false);
+D.btnForget.click(); await settle();
+await answer(asked.filter(function (x) { return x.url.indexOf('/api/forget') === 0; })[0], { ok: true, sessions: ['S1', 'S2'] });
+assert.strictEqual(pins.join(), 'P2'); assert.strictEqual($('detail').hidden, true);
+var kept = window.localStorage.getItem('ccdash_incognito');
+assert(kept.indexOf('alpha') < 0 && kept.indexOf('beta') > 0, kept);
+assert.strictEqual(selectedProjects.join(), 'c:\\work\\gamma');
+assert(window.sessionStorage.getItem(SESSION_KEY).indexOf('alpha') < 0);
+assert.strictEqual($('forget-status').textContent, 'The session was forgotten.', said);
+assert.strictEqual(removed + ' ' + cards.has('S1'), '1 false');
+'@
+}
+
 Test-Case 'page: the sessions panel is always whole card columns wide' {
     Invoke-Page @'
 var edge = 50, width = 1000, space = 0, shown = true, wide = true;
@@ -9294,6 +9689,9 @@ var r = applyPrivacy('/api/report', { projectsFilter: [HUSH, FINE], sessionsAll:
 assert.strictEqual(r.projectsFilter.join(), FINE);
 assert.strictEqual(r.sessionsAll[0].project, 'Private');
 assert.strictEqual(JSON.stringify(r).indexOf('7.77'), -1);
+// The first part of the chat was forgotten by age, so the row is the newer part. The setting is under the first one's id.
+r = applyPrivacy('/api/report', { sessionsAll: [{ sid: 'NEW', root: 'A', name: 'secret', project: 'Fine', projectKey: FINE, valueUsd: 1, perPeriod: [1] }] });
+assert.strictEqual(JSON.stringify(r).indexOf('secret'), -1);
 var part = function () { return { steps: 1, raw: 1, valueUsd: 7.77 }; };
 var detail = function () {
   return { sid: 'B', root: 'B', name: 'b', project: 'Hush', projectKey: HUSH, cwd: 'C:\\work\\hush', valueUsd: 7.77, valuePerPrompt: 7.77, value: { input: 7.77 }, main: part(), sub: part(), models: [Object.assign({ model: 'm' }, part())],
