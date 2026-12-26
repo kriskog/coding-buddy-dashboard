@@ -31,9 +31,9 @@
   // One definition per term, used everywhere the term appears (P5).
   var DEFS = {
     est: 'Estimated value: what these tokens would cost at API list prices (pricing.json). It is not your subscription bill.',
-    weighted: 'Weighted units: tokens weighted by list-price ratio. Uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.',
+    weighted: 'Weighted units: tokens times a fixed weight per category, close to the list-price ratios. Uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.',
     raw: 'Raw tokens: uncached input + cache read + cache write + output, not weighted.',
-    cacheRead: 'Cache read: input tokens served from the prompt cache. Priced at 0.1 x the input price.',
+    cacheRead: 'Cache read: input tokens served from the prompt cache. The cheapest kind of input: 0.1 x the input price or less, depending on the model.',
     cw: 'Cache write: input tokens written to the prompt cache. 5-minute entries cost 1.25 x and 1-hour entries 2 x the input price.',
     cw5: 'Cache write 5 min: input tokens written to the 5-minute prompt cache. Priced at 1.25 x the input price.',
     cw1h: 'Cache write 1 h: input tokens written to the 1-hour prompt cache. Priced at 2 x the input price.',
@@ -307,7 +307,7 @@
     if (x.helpers) x.helpers.list = [];
     x.incognito = { folder: e.folder || '', desc: e.desc || '', realFolder: showsReal(e, 'folder') };
     if (showsReal(e, 'cost') || (inReport && e.reportCost)) return false;
-    x.valueUsd = e.cost || HIDDEN;
+    x.valueUsd = e.cost || HIDDEN; x.valueMix = null;
     if (x.cache) { x.cache.coldNextUsd = HIDDEN; x.cache.warmNextUsd = HIDDEN; x.cache.recacheUsd = HIDDEN; }
     return true;
   }
@@ -316,6 +316,7 @@
     if (!x.helpers || !(x.helpers.keys || []).some(function (k) { return incognito(k.root) || rowHidden(k); })) return;
     x.helpers.list = [];
     if (isNum(x.valueUsd)) x.valueUsd = HIDDEN;
+    x.valueMix = null;
   }
   function maskDetail(d, e) {
     d.tools = [];
@@ -1081,7 +1082,9 @@
     setTitle(r.pin, pinned ? 'This session stays here after it ends. Click to unpin it.' : 'Keep this session in this list after it ends');
     var entry = entryLabel(x.entry);
     setText(r.model, shortModel(x.model) + (entry ? ', ' + entry : ''));
-    var mx = x.mix || {};
+    // Incognito with a hidden or made-up amount has no split: it would tell something about the real one.
+    r.mix.hidden = !x.valueMix;
+    var mx = x.valueMix || {};
     var vals = [num(mx.cacheRead), num(mx.cacheWrite), num(mx.input), num(mx.output)];
     var tot = sum(vals);
     r.mix.classList.toggle('empty-bar', tot <= 0);
@@ -1091,9 +1094,9 @@
       var w = pct.toFixed(2) + '%';
       if (r.segs[i].style.width !== w) r.segs[i].style.width = w;
       r.segs[i].hidden = pct <= 0;
-      tip.push(CAT4[i].name + ' ' + fmtPct(pct) + ' (' + fmtC(v) + ')');
+      tip.push(CAT4[i].name + ' ' + fmtPct(pct) + ' (' + fmtUsd(v) + ')');
     });
-    setTitle(r.mix, 'Token mix, all time: ' + tip.join(', '));
+    setTitle(r.mix, 'What the estimated value consists of:\n' + tip.join('\n'));
     setText(r.ctx, fmtC(x.context));
     setText(r.out, fmtC(x.outPerMin));
     setText(r.steps, fmtN(x.steps));

@@ -876,12 +876,12 @@ namespace CcDash
             // Per-session aggregates over all time plus recent rates.
             var outLast5 = new Dictionary<string, long>();
             foreach (var s in S.StepsBetween(now - 5 * 60_000)) { outLast5.TryGetValue(s.Sid, out var o); outLast5[s.Sid] = o + s.Out; }
-            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) Agg(string sid)
+            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs, double[] mix) Agg(string sid)
             {
                 var t = Totals(sid);
                 if (t == null) return default;
                 outLast5.TryGetValue(sid, out var o);
-                return (t.Raw, t.Value, t.Steps, o, t.LastTs, t.Model, t.Ctx, t.CtxTs);
+                return (t.Raw, t.Value, t.Steps, o, t.LastTs, t.Model, t.Ctx, t.CtxTs, t.Mix);
             }
             double todayValue = 0; long todayRaw = 0, todaySteps = 0;
             foreach (var s in S.StepsBetween(midnight)) { todayValue += S.Value(s); todayRaw += s.Raw; todaySteps++; }
@@ -901,13 +901,14 @@ namespace CcDash
             var sessions = new List<object>();
             var shown = new HashSet<string>();
             CacheInfo Cache(string sid) => CacheState(Totals(sid)?.Cache, now);
-            long[] Mix(string sid) => Totals(sid)?.Mix ?? new long[4];
+            // A new array each time: the ones of the sessions are kept.
+            double[] AddMix(double[] x, double[] y) => x == null ? y : y == null ? x : x.Zip(y, (p, q) => p + q).ToArray();
             // Forks and continued chats. An ended older transcript folds into the card of the chat that continues it;
             // a fork keeps its own card with a label.
             var excluded = S.ExcludedSids();
             var (parents, heir) = Chats(excluded);
             var continued = new HashSet<string>(heir.Keys);
-            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) Combined(string sid, out int parts)
+            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs, double[] mix) Combined(string sid, out int parts)
             {
                 var a = Agg(sid);
                 parts = 1;
@@ -916,7 +917,7 @@ namespace CcDash
                          && seen.Add(p.sid) && !liveBySid.ContainsKey(p.sid); cur = p.sid)
                 {
                     var pa = Agg(p.sid);
-                    a.raw += pa.raw; a.value += pa.value; a.steps += pa.steps;
+                    a.raw += pa.raw; a.value += pa.value; a.steps += pa.steps; a.mix = AddMix(a.mix, pa.mix);
                     parts++;
                 }
                 return a;
@@ -1015,7 +1016,7 @@ namespace CcDash
                 list.Add(sid); folded.Add(sid);
                 if (helper) helpers.Add(sid);
             }
-            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) CardTotals(string sid, out int parts, out int forks)
+            (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs, double[] mix) CardTotals(string sid, out int parts, out int forks)
             {
                 var a = Combined(sid, out parts);
                 forks = 0;
@@ -1024,7 +1025,7 @@ namespace CcDash
                 {
                     if (Apart(f, sid)) continue;
                     var fa = Combined(f, out _);
-                    a.raw += fa.raw; a.value += fa.value; a.steps += fa.steps;
+                    a.raw += fa.raw; a.value += fa.value; a.steps += fa.steps; a.mix = AddMix(a.mix, fa.mix);
                     if (liveBySid.ContainsKey(f)) a.outLast5 += fa.outLast5;
                     if (!helpers.Contains(f)) forks++;
                 }
@@ -1050,7 +1051,7 @@ namespace CcDash
                 var a = CardTotals(l.Sid, out var lparts, out var lforks);
                 S.Sessions.TryGetValue(l.Sid, out var m);
                 sessions.Add(SessionRow(l.Sid, true, l.Name ?? m?.Name, l.Cwd ?? m?.Cwd, l.Status, StatusGroup(l.Status), l.Kind, l.Entry ?? m?.Entry,
-                    m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, S.LastPrompt(l.Sid), l.Pid, Cache(l.Sid), Mix(l.Sid),
+                    m?.Branch, l.StartedAt, Math.Max(l.UpdatedAt, a.lastTs), a, S.LastPrompt(l.Sid), l.Pid, Cache(l.Sid),
                     lparts, ForkLabel(l.Sid), PinsOf(l.Sid), lforks, HelpersOf(l.Sid)));
                 shown.Add(l.Sid);
             }
@@ -1068,7 +1069,7 @@ namespace CcDash
             {
                 var a = CardTotals(m.Sid, out var eparts, out var eforks);
                 sessions.Add(SessionRow(m.Sid, false, m.Name, m.Cwd, "ended", "ended", null, m.Entry, m.Branch, m.First, m.Last, a,
-                    S.LastPrompt(m.Sid), 0, Cache(m.Sid), Mix(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks, HelpersOf(m.Sid)));
+                    S.LastPrompt(m.Sid), 0, Cache(m.Sid), eparts, ForkLabel(m.Sid), PinsOf(m.Sid), eforks, HelpersOf(m.Sid)));
             }
 
             // Token heat: output and cache-read tokens per minute for the last hour.
@@ -1153,23 +1154,26 @@ namespace CcDash
                 t.Raw += s.Raw; t.Value += S.Value(s); t.Steps++;
                 if (s.Ts >= t.LastTs) { t.LastTs = s.Ts; t.Model = s.Model; }
                 if (!s.Agent && s.Ts >= t.CtxTs) { t.Ctx = s.Context; t.CtxTs = s.Ts; }
-                t.Mix[0] += s.Cr; t.Mix[1] += s.Cw; t.Mix[2] += s.In; t.Mix[3] += s.Out;
+                var parts = S.ValueParts(s);
+                for (int i = 0; i < t.Mix.Length; i++) t.Mix[i] += parts[i];
             }
             t.Cache = CacheHistoryOf(own.Steps.Where(s => !s.Agent));
             return own.Totals = t;
         }
 
         object SessionRow(string sid, bool live, string name, string cwd, string status, string group, string kind, string entry, string branch,
-            long started, long last, (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs) a, long lastPrompt, int pid,
-            CacheInfo cache, long[] mix, int parts, object forkOf, List<string> pins, int forks, object helpers)
+            long started, long last, (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs, double[] mix) a, long lastPrompt, int pid,
+            CacheInfo cache, int parts, object forkOf, List<string> pins, int forks, object helpers)
         {
             bool git = InGitRepo(cwd);
+            var mix = a.mix ?? new double[4];
             return new
             {
                 sid, live, pid, name = string.IsNullOrEmpty(name) ? "(untitled)" : name, cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)),
                 projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd), status, group, kind, entry, git, branch = BranchLabel(cwd, branch), startedAt = started, lastActivity = last, lastPrompt,
                 raw = a.raw, valueUsd = Math.Round(a.value, 4), steps = a.steps, outPerMin = Math.Round(a.outLast5 / 5.0), model = a.model, context = a.ctx,
-                mix = new { cacheRead = mix[0], cacheWrite = mix[1], input = mix[2], output = mix[3] },
+                // What valueUsd consists of.
+                valueMix = new { cacheRead = Math.Round(mix[0], 6), cacheWrite = Math.Round(mix[1], 6), input = Math.Round(mix[2], 6), output = Math.Round(mix[3], 6) },
                 cache = cache.ToJson(),
                 parts, forkOf, pins, forks, helpers, excluded = S.IsExcluded(sid),
                 // Shared by a chat and all its forks and continuations.
@@ -4013,7 +4017,7 @@ namespace CcDash
                 toolsAll = allTools.OrderByDescending(x => x.Value.Sum()).Take(40).Select(x => new { tool = x.Key, calls = x.Value.Sum(), perPeriod = x.Value }).ToList(),
                 unknownModels = unknownModels.ToList(),
                 pricingNote = "Value is an estimate at API list prices from pricing.json, not what a subscription costs.",
-                weightNote = "Weighted units use list-price ratios: uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.",
+                weightNote = "Weighted units use fixed weights, close to the list-price ratios: uncached input 1, cache write 1.25 (5 min) or 2 (1 h), cache read 0.1, output 5.",
                 periods = periods.Select(Out).ToList(),
                 sessionsAll = SessionRollup(from, to, periods.Select(p => (p.From, p.To)).ToList(), s => ProjOk(S.ProjCwd(s.Sid, s.Cwd)) && ScopeOk(s.Agent), promptsByRoot)
             };

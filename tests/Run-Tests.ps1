@@ -2019,6 +2019,11 @@ Test-Case 'live: an older transcript folds into one continuation only' {
     Assert-Near $total 5.58 'O8 counted once across the cards' 1e-6
     Assert-True (@($r.sessions | Where-Object sid -eq 'O8').Count -eq 0) 'O8 folded'
     Assert-Equal ($r.sessions | Where-Object sid -eq 'M8').parts 2 'newest one takes it'
+    # The split adds up to the amount on the card, with the older parts, and a second answer has the same one.
+    foreach ($live in $r, (ConvertTo-Plain ([CcDash.Analytics]::new($s).Live()))) {
+        $mix = ($live.sessions | Where-Object sid -eq 'M8').valueMix
+        Assert-Equal ($mix | ConvertTo-Json -Compress) '{"cacheRead":0.4,"cacheWrite":1.24,"input":0.08,"output":2}' 'two steps, by category'
+    }
     Assert-Equal ($r.sessions | Where-Object sid -eq 'N8').parts 1 'the other does not'
     # Projects() counts the chain once.
     $p = ConvertTo-Plain ([CcDash.Analytics]::new($s).Projects($t - $MS_HOUR, $now + $MS_HOUR))
@@ -2042,6 +2047,7 @@ Test-Case 'live: ended forks fold into the main session card, whatever their age
     Assert-SetEqual @($rows | ForEach-Object sid) @('MB', 'G3') 'the ended forks have no card'
     $mb = $rows | Where-Object sid -eq 'MB'
     Assert-Equal $mb.forks 2 'both ended forks'; Assert-Equal $mb.steps 3 'steps'; Assert-Near $mb.valueUsd 5.58 'value' 1e-6
+    Assert-Equal ($mb.valueMix | ConvertTo-Json -Compress) '{"cacheRead":0.6,"cacheWrite":1.86,"input":0.12,"output":3}' 'the split has the folded forks too'
     Assert-Equal ($rows | Where-Object sid -eq 'G3').forks 0 'the running fork has its own card'
     foreach ($x in $rows) { Assert-Equal $x.root 'MB' 'the chat and its forks share a root' }
     Assert-Equal (ConvertTo-Plain $an.Session('G2')).root 'MB' 'root in the details'
@@ -5783,15 +5789,15 @@ $text
 [[3, 3, 0], [1, 1, 0], [3, 1, 2], [2, 0, 0], [0, 0, 1], [0, 0, 0]].forEach(function (x) { console.log(helpersText({ live: x[0], working: x[1], ended: x[2] })); });
 console.log(helpersText(null) + '|' + helpersTitle({ live: 3, list: [{ name: 'a', group: 'idle' }] }).split('\n').slice(1).join('/'));
 console.log([0, 1, 2].map(function (n) { return helpersTitle({ live: 2, apart: n }).slice(32); }).join('|'));
-function row() { return { sessions: [{ sid: 'M', root: 'M', valueUsd: 5, projectKey: 'c:\\work\\a', helpers: { live: 1, list: [{ name: 'secret plan' }], keys: [{ root: 'H', projectKey: 'c:\\work\\b' }] } }] }; }
-[{}, { H: { on: true } }, { X: { on: true, hideProject: true, projectKey: 'c:\\work\\b' } }, { M: { on: true, real: { cost: true } } }].forEach(function (p) {
-  privacy = p; var x = applyPrivacy('/api/live', row()).sessions[0]; console.log(x.valueUsd + ' ' + x.helpers.list.length);
+function row() { return { sessions: [{ sid: 'M', root: 'M', valueUsd: 5, valueMix: { output: 5 }, projectKey: 'c:\\work\\a', helpers: { live: 1, list: [{ name: 'secret plan' }], keys: [{ root: 'H', projectKey: 'c:\\work\\b' }] } }] }; }
+[{}, { H: { on: true } }, { X: { on: true, hideProject: true, projectKey: 'c:\\work\\b' } }, { M: { on: true, real: { cost: true } } }, { M: { on: true } }, { M: { on: true, cost: '1' } }].forEach(function (p) {
+  privacy = p; var x = applyPrivacy('/api/live', row()).sessions[0]; console.log(x.valueUsd + ' ' + x.helpers.list.length + (x.valueMix ? ' split' : ''));
 });
 privacy = { H0: { on: true } };
 console.log(applyPrivacy('/api/session', { root: 'M', sid: 'M', projectKey: 'k', links: { children: [{ sid: 'H', root: 'H0', kind: 'helper', projectKey: 'k' }, { sid: 'I', kind: 'helper', projectKey: 'k' }] } }).links.children.length);
 "@, $Utf8)
     $out = @(node $script 2>&1) -join "`n"
-    Assert-Equal $out (@('3 helpers working', '1 helper working', '3 helpers, 1 working, 2 ended', '2 helpers idle', '1 ended helper', '', '|a (idle)/and 2 more', 'Value and steps include them.|Value and steps include them, but not the 1 on the list of excluded sessions.|Value and steps do not include them: they are on the list of excluded sessions.', '5 1', '- 0', '- 0', '5 0', '1') -join "`n") 'texts and masking'
+    Assert-Equal $out (@('3 helpers working', '1 helper working', '3 helpers, 1 working, 2 ended', '2 helpers idle', '1 ended helper', '', '|a (idle)/and 2 more', 'Value and steps include them.|Value and steps include them, but not the 1 on the list of excluded sessions.|Value and steps do not include them: they are on the list of excluded sessions.', '5 1 split', '- 0', '- 0', '5 0 split', '- 0', '1 0', '1') -join "`n") 'texts and masking'
 }
 
 . (Join-Path $RepoRoot 'tools\lib\Plan-Reading.ps1')
@@ -6276,7 +6282,7 @@ Test-Case 'live: nothing new gives a short answer, and each input gives the whol
     Assert-Equal (& $changed 'a new step').sessions[0].steps 2 'two steps'
     $line = New-AssistantLine -Ts ($now - $MS_HOUR) -MsgId 'uv2' -Usage (New-Usage -In 10000 -Cw5 60000 -Cw1h 40000 -Cr 1000000 -Out 60000)
     Add-Lines $f @($line); [void]$s.ScanHot()
-    Assert-Equal (& $changed 'more output in a step that is there').sessions[0].mix.output 110000 'the higher count'
+    Assert-Equal (& $changed 'more output in a step that is there').sessions[0].valueMix.output 2.2 'the higher count'
     Add-Lines $f @((New-TitleLine 'S1' 'A title')); [void]$s.ScanHot(); [void](& $changed 'a title')
 
     # The session files, and whether the process runs.

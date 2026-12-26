@@ -310,8 +310,8 @@ namespace CcDash
         public long Raw, Steps, LastTs, Ctx, CtxTs;
         public double Value;
         public string Model;
-        /// <summary>Cache read, cache write, uncached input, output.</summary>
-        public readonly long[] Mix = new long[4];
+        /// <summary>Value split like Store.ValueParts: cache read, cache write, uncached input, output.</summary>
+        public readonly double[] Mix = new double[4];
         public Analytics.CacheHistory Cache;
     }
 
@@ -2218,7 +2218,7 @@ namespace CcDash
             return s.VP;
         }
 
-        /// <summary>Weighted units with Opus-style list-price ratios: input 1, cache write 1.25 (5m) / 2 (1h), cache read 0.1, output 5.</summary>
+        /// <summary>Weighted units with fixed weights, close to the list-price ratios: input 1, cache write 1.25 (5m) / 2 (1h), cache read 0.1, output 5.</summary>
         public static double Weighted(Step s) => s.In + s.Cw5 * 1.25 + s.Cw1h * 2.0 + s.Cr * 0.1 + s.Out * 5.0;
 
         /// <summary>Stable project key: the full working directory, normalised (case-insensitive on Windows).</summary>
