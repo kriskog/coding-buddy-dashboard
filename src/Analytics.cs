@@ -1173,7 +1173,7 @@ namespace CcDash
                 projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd), status, group, kind, entry, git, branch = BranchLabel(cwd, branch), startedAt = started, lastActivity = last, lastPrompt,
                 raw = a.raw, valueUsd = Math.Round(a.value, 4), steps = a.steps, outPerMin = Math.Round(a.outLast5 / 5.0), model = a.model, context = a.ctx,
                 // What valueUsd consists of.
-                valueMix = new { cacheRead = Math.Round(mix[0], 6), cacheWrite = Math.Round(mix[1], 6), input = Math.Round(mix[2], 6), output = Math.Round(mix[3], 6) },
+                valueMix = MixOut(mix),
                 cache = cache.ToJson(),
                 parts, forkOf, pins, forks, helpers, excluded = S.IsExcluded(sid),
                 // Shared by a chat and all its forks and continuations.
@@ -3859,11 +3859,21 @@ namespace CcDash
             public double Recache;
             public double Weighted, WCr, WCw, WIn, WOut, Value, VCr, VCw, VIn, VOut, AgentValue;
             public HashSet<string> Sids = new HashSet<string>();
-            public Dictionary<string, (long steps, long raw, double value)> Models = new Dictionary<string, (long, long, double)>();
+            public Dictionary<string, (long steps, long raw, double value, double[] mix)> Models = new Dictionary<string, (long, long, double, double[])>();
             public Dictionary<string, (long steps, long raw, double value, HashSet<string> sids)> Projects = new Dictionary<string, (long, long, double, HashSet<string>)>();
             public SortedDictionary<string, double[]> Daily = new SortedDictionary<string, double[]>(StringComparer.Ordinal);
             public Dictionary<string, int> Tools = new Dictionary<string, int>();
         }
+
+        /// <summary>Adds the value parts of a step (Store.ValueParts) to a sum. A null sum starts a new one.</summary>
+        static double[] AddParts(double[] sum, double[] parts)
+        {
+            sum ??= new double[4];
+            for (int i = 0; i < 4; i++) sum[i] += parts[i];
+            return sum;
+        }
+
+        static object MixOut(double[] mix) => new { cacheRead = Math.Round(mix[0], 6), cacheWrite = Math.Round(mix[1], 6), input = Math.Round(mix[2], 6), output = Math.Round(mix[3], 6) };
 
         public object Report(long from, long to, long split, HashSet<string> projects, string scope)
         {
@@ -3881,7 +3891,7 @@ namespace CcDash
             // The filter accepts project keys (full path) or labels.
             var projSet = projects == null ? null : new HashSet<string>(projects, StringComparer.OrdinalIgnoreCase);
             bool ProjOk(string cwd) => projSet == null || projSet.Count == 0 || projSet.Contains(Store.ProjectKey(cwd)) || projSet.Contains(S.ProjectLabel(cwd));
-            var allProjects = new Dictionary<string, (string label, long steps, long raw, double value, HashSet<string> sids)>();
+            var allProjects = new Dictionary<string, (string label, long steps, long raw, double value, double[] mix, HashSet<string> sids)>();
             var allTools = new Dictionary<string, int[]>();
             bool ScopeOk(bool agent) => scope == "main" ? !agent : scope == "sub" ? agent : true;
             Period Find(long ts) => periods.FirstOrDefault(p => ts >= p.From && ts < p.To);
@@ -3913,16 +3923,16 @@ namespace CcDash
                 p.Sids.Add(root); sidsAny.Add(root);
 
                 var mk = string.IsNullOrEmpty(s.Model) ? "(unknown)" : s.Model;
-                p.Models.TryGetValue(mk, out var mv); p.Models[mk] = (mv.steps + 1, mv.raw + s.Raw, mv.value + v);
+                p.Models.TryGetValue(mk, out var mv); p.Models[mk] = (mv.steps + 1, mv.raw + s.Raw, mv.value + v, AddParts(mv.mix, vp));
 
                 var pcwd = S.ProjCwd(s.Sid, s.Cwd);
                 var pk = Store.ProjectKey(pcwd);
                 if (!p.Projects.TryGetValue(pk, out var pv)) pv = (0, 0, 0, new HashSet<string>());
                 pv.sids.Add(root);
                 p.Projects[pk] = (pv.steps + 1, pv.raw + s.Raw, pv.value + v, pv.sids);
-                if (!allProjects.TryGetValue(pk, out var ap)) ap = (S.ProjectLabel(pcwd), 0, 0, 0, new HashSet<string>());
+                if (!allProjects.TryGetValue(pk, out var ap)) ap = (S.ProjectLabel(pcwd), 0, 0, 0, null, new HashSet<string>());
                 ap.sids.Add(root);
-                allProjects[pk] = (ap.label, ap.steps + 1, ap.raw + s.Raw, ap.value + v, ap.sids);
+                allProjects[pk] = (ap.label, ap.steps + 1, ap.raw + s.Raw, ap.value + v, AddParts(ap.mix, vp), ap.sids);
 
                 var day = DateTimeOffset.FromUnixTimeMilliseconds(s.Ts).ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 if (!p.Daily.TryGetValue(day, out var d)) { d = new double[9]; p.Daily[day] = d; }
@@ -4000,7 +4010,7 @@ namespace CcDash
                     valuePerPrompt = p.Prompts > 0 ? Math.Round(p.Value / p.Prompts, 4) : (double?)null,
                     cacheHitRate = p.Cr + p.Cw + p.In > 0 ? Math.Round((double)p.Cr / (p.Cr + p.Cw + p.In), 4) : (double?)null,
                     coldStarts = p.ColdStarts, recacheUsd = Math.Round(p.Recache, 4),
-                    models = p.Models.OrderByDescending(x => x.Value.value).Select(x => new { model = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4) }).ToList(),
+                    models = p.Models.OrderByDescending(x => x.Value.value).Select(x => new { model = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4), valueMix = MixOut(x.Value.mix) }).ToList(),
                     projects = p.Projects.OrderByDescending(x => x.Value.value).Select(x => new { project = allProjects.TryGetValue(x.Key, out var ap2) ? ap2.label : x.Key, projectKey = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4), sessions = x.Value.sids.Count }).ToList(),
                     daily = p.Daily.Select(x => new { day = x.Key, vCacheRead = Math.Round(x.Value[0], 4), vCacheWrite = Math.Round(x.Value[1], 4), vUncachedInput = Math.Round(x.Value[2], 4), vOutput = Math.Round(x.Value[3], 4), raw = (long)x.Value[4], cacheRead = (long)x.Value[5], cacheWrite = (long)x.Value[6], uncachedInput = (long)x.Value[7], output = (long)x.Value[8] }).ToList(),
                     tools = p.Tools.OrderByDescending(x => x.Value).Take(15).Select(x => new { tool = x.Key, calls = x.Value }).ToList()
@@ -4013,7 +4023,7 @@ namespace CcDash
                 projectsFilter = projects?.ToList() ?? new List<string>(),
                 sessionsTotal = sidsAny.Count,
                 // Whole-range rollups, so the UI does not have to merge per-period top lists.
-                projectsAll = allProjects.OrderByDescending(x => x.Value.value).Select(x => new { project = x.Value.label, projectKey = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4), sessions = x.Value.sids.Count }).ToList(),
+                projectsAll = allProjects.OrderByDescending(x => x.Value.value).Select(x => new { project = x.Value.label, projectKey = x.Key, steps = x.Value.steps, raw = x.Value.raw, valueUsd = Math.Round(x.Value.value, 4), valueMix = MixOut(x.Value.mix), sessions = x.Value.sids.Count }).ToList(),
                 toolsAll = allTools.OrderByDescending(x => x.Value.Sum()).Take(40).Select(x => new { tool = x.Key, calls = x.Value.Sum(), perPeriod = x.Value }).ToList(),
                 unknownModels = unknownModels.ToList(),
                 pricingNote = "Value is an estimate at API list prices from pricing.json, not what a subscription costs.",
@@ -4301,7 +4311,7 @@ namespace CcDash
             var roots = S.RootMap();
             string Root(string sid) => roots.TryGetValue(sid, out var r) ? r : sid;
             var parts = new Dictionary<string, HashSet<string>>();
-            var bySid = new Dictionary<string, (long steps, long raw, double value, long cr, long denom, double[] per, long first, long last)>();
+            var bySid = new Dictionary<string, (long steps, long raw, double value, double[] mix, long cr, long denom, double[] per, long first, long last)>();
             foreach (var s in S.StepList)
             {
                 if (s.Ts < from || s.Ts >= to || !keep(s)) continue;
@@ -4310,8 +4320,9 @@ namespace CcDash
                 ps.Add(s.Sid);
                 bySid.TryGetValue(root, out var a);
                 if (a.per == null) { a.per = new double[periods.Count]; a.first = s.Ts; }
-                double v = S.Value(s);
-                a.steps++; a.raw += s.Raw; a.value += v; a.cr += s.Cr; a.denom += s.Cr + s.Cw + s.In; a.last = s.Ts;
+                var vp = S.ValueParts(s);
+                double v = vp.Sum();
+                a.steps++; a.raw += s.Raw; a.value += v; a.mix = AddParts(a.mix, vp); a.cr += s.Cr; a.denom += s.Cr + s.Cw + s.In; a.last = s.Ts;
                 for (int i = 0; i < periods.Count; i++) if (s.Ts >= periods[i].from && s.Ts < periods[i].to) { a.per[i] += v; break; }
                 bySid[root] = a;
             }
@@ -4339,7 +4350,7 @@ namespace CcDash
                     // autoName: the name is text of the prompt, which an exported report leaves out.
                     sid = id, root = x.Key, name = m?.Name ?? Store.ProjectName(m?.Cwd), autoName = m?.Name != null && !m.IsForgotten && string.IsNullOrEmpty(m.Title), project = S.ProjectLabel(S.ProjCwd(id, m?.Cwd)),
                     projectKey = Store.ProjectKey(S.ProjCwd(id, m?.Cwd)), cwdKey = Store.ProjectKey(m?.Cwd),
-                    first = a.first, last = a.last, steps = a.steps, raw = a.raw, valueUsd = Math.Round(a.value, 4),
+                    first = a.first, last = a.last, steps = a.steps, raw = a.raw, valueUsd = Math.Round(a.value, 4), valueMix = MixOut(a.mix),
                     cacheHitRate = a.denom > 0 ? Math.Round((double)a.cr / a.denom, 4) : (double?)null,
                     prompts = prompts.TryGetValue(x.Key, out var pc) ? pc : 0,
                     coldStarts = ci.n, recacheUsd = Math.Round(ci.usd, 4),

@@ -568,6 +568,41 @@ table.r-sessions td:first-child { max-width: 30em; overflow: hidden; text-overfl
 .r-stack { display: flex; flex-direction: column; min-width: 0; }
 .s-folder { font-size: 11px; color: var(--muted); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 
+/* ---------- report: the simple part at the top ----------
+   The bars always have their token types in them. Without the class "types" all parts have one color. */
+.r-hero { padding: 14px 18px 16px; }
+.r-hero-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.report .r-hero h1.r-title { font-size: 13px; font-weight: 400; letter-spacing: 0; color: var(--muted); }
+.r-types[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.r-amount { font-size: 48px; font-weight: 600; line-height: 1.15; letter-spacing: -1px; margin-top: 4px; }
+.r-lead { font-size: 15px; margin: 2px 0 0; }
+.r-lead.muted { font-size: 13px; margin-top: 6px; color: var(--muted); }
+.r-hero .r-chart { margin-top: 12px; }
+.r-hls { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0 16px; }
+.r-hl { padding: 12px 18px; min-width: 0; }
+.r-hl .l { font-size: 12px; color: var(--muted); }
+.r-hl .v { font-size: 20px; font-weight: 600; margin: 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r-hbars { display: grid; gap: 12px; }
+.r-hrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; font-size: 13px; }
+.r-hname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r-hname .link-btn + .muted { margin-left: 8px; font-size: 12px; color: var(--muted); }
+.r-hval { font-variant-numeric: tabular-nums; }
+.r-htrack { grid-column: 1 / -1; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.r-htrack.none { background: none; }
+.r-hfill { display: flex; height: 100%; min-width: 2px; border-radius: 4px; overflow: hidden; }
+.r-hfill span { display: block; height: 100%; }
+.types .r-hfill { gap: 1px; min-width: 6px; }
+.r-hfill .whole, .r-top:not(.types) .r-hfill span { background: var(--accent); }
+.r-top:not(.types) .r-hero .r-chart rect[class] { fill: var(--accent); shape-rendering: crispEdges; }
+.types .r-chart rect[class] { stroke: var(--card); stroke-width: 1; }
+.r-top:not(.types) .r-chart .r-legend { display: none; }
+.r-all { margin-top: 16px; }
+.r-all .r-card { scroll-margin-top: 72px; }
+.r-all > summary { cursor: pointer; font-size: 15px; font-weight: 600; padding: 12px 18px; background: var(--card); border: 1px solid var(--card-line); border-radius: var(--rc); }
+.r-all > summary:hover { border-color: var(--line2); }
+.r-all .tiles { margin-top: 16px; }
+@media print { :root { --accent: #2f5fa8; --card: #ffffff; --card-line: #e4e2dd; } .r-types { display: none; } .r-hrow, .r-hero, .r-hl { break-inside: avoid; } }
+
 /* "Show diff" points at the Changes panel for a moment. */
 @keyframes panel-flash { from { box-shadow: inset 0 0 0 2px var(--accent); } to { box-shadow: inset 0 0 0 2px transparent; } }
 .diff-panel.flash { animation: panel-flash 1.2s ease-out; }

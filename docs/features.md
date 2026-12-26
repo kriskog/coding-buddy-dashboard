@@ -35,6 +35,8 @@ The dashboard reads the transcripts from `~/.claude`, or from `$env:CLAUDE_CONFI
 
 **Report**
 - One period, or two periods split at a point in time (for example "this week vs last week").
+- The top has the short version: the estimated value, sessions and active hours, the value per day, the busiest day, the biggest project, the average prompt, and bars for projects, models and the most expensive sessions. **Show types** colors all bars by token type: cache read, cache write, uncached input and output.
+- **All the numbers** opens the rest, described below. The page remembers both choices. A print and an exported file always have all the numbers and the token types.
 - Raw tokens, weighted units and estimated value, each split into cache read / cache write / uncached input / output. Also the total input, an estimate of the tokens in your own messages, sessions, steps, active hours, prompts, tool calls, lines changed, compactions and rates. Breakdowns by day, model, project and tool.
 - **Export HTML** writes a self-contained file with no scripts and a CSP that blocks all loading. It names your projects and the sessions in the report (their titles, up to 50; an untitled one has its project name), but leaves out the full folder paths and the text of prompts. Read it before you share it.
 

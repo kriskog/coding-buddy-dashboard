@@ -185,6 +185,7 @@
   try { sess = loadStore(window.sessionStorage, SESSION_KEY); } catch (e) { sess = {}; }
   function savePrefs() {
     var out = { view: prefs.view, preset: prefs.preset, scope: prefs.scope, mode: prefs.mode, layout: prefs.layout,
+      types: prefs.types, allNumbers: prefs.allNumbers,
       dismissedDrop: isNum(prefs.dismissedDrop) ? prefs.dismissedDrop : undefined };
     if (prefs.preset === 'custom') { out.from = prefs.from; out.to = prefs.to; out.split = prefs.split; }
     try { saveStore(window.localStorage, PREFS_KEY, out); } catch (e) { }
@@ -2335,10 +2336,9 @@
     var sub = 'Claude Code steps in ' + projLabel(d) + ' from ' + fmtDateTime(d.from) + ' to ' + fmtDateTime(d.to) +
       (hasSplit ? ', split at ' + fmtDateTime(d.split) : '') + '. ' +
       fmtInt(d.sessionsTotal) + ' sessions, ' + fmtInt(steps) + ' steps.' + scopeTxt;
-    var head = h('header', { class: 'r-head' }, h('h1', { class: 'r-title', text: title }), h('p', { class: 'r-sub', text: sub }));
     reportChart = null;
     if (!steps) {
-      replace($('report'), head,
+      replace($('report'), h('header', { class: 'r-head' }, h('h1', { class: 'r-title', text: title }), h('p', { class: 'r-sub', text: sub })),
         h('div', { class: 'empty' }, h('strong', { text: 'No steps in this range' }),
           (function () {
             var o = ['Pick a longer range'];
@@ -2356,10 +2356,11 @@
         content);
     }
     var tableSplitHint = hasSplit ? 'Before and After are value at API list prices' : null;
-    replace($('report'),
-      head,
+    var sessionsCard = card('Sessions', 'Top sessions by value. Click a row to open its details.', sessionsTable(d, periods, hasSplit));
+    // The figures in full. Open or closed is remembered. An export and a print have it open.
+    var all = h('details', { class: 'r-all' }, h('summary', null, 'All the numbers'),
+      h('p', { class: 'r-sub', text: sub }),
       reportTiles(periods, hasSplit),
-      card('Value per day', 'Estimated value at API list prices, by token category', chartHost),
       card('Token mix', 'Share of each token category', h('div', { class: 'r-mix' }, periods.map(function (p) { return periodMix(p, periods.length); }))),
       // The long figures table on the left; the three shorter tables stacked on the right.
       h('div', { class: 'r-cols' },
@@ -2368,9 +2369,14 @@
           card('By model', tableSplitHint, modelTable(periods, hasSplit)),
           card('By project', tableSplitHint, projectTable(d, periods, hasSplit)),
           card('Top tools', 'Calls per tool', toolsTable(d, periods, hasSplit)))),
-      card('Sessions', 'Top sessions by value. Click a row to open its details.', sessionsTable(d, periods, hasSplit)),
+      sessionsCard,
       footnotes(d)
     );
+    all.open = !!prefs.allNumbers;
+    // Not the toggle event: a print opens the section too, and that is not the user's choice.
+    all.firstChild.addEventListener('click', function () { prefs.allNumbers = !all.open; savePrefs(); });
+    var showSessions = function () { all.open = prefs.allNumbers = true; savePrefs(); sessionsCard.scrollIntoView({ block: 'start' }); };
+    replace($('report'), reportTop(d, periods, hasSplit, title + ', ' + projLabel(d) + (scopeTxt ? '.' + scopeTxt : ''), chartHost, card, showSessions), all);
     reportChart = { host: chartHost, d: d, periods: periods, hasSplit: hasSplit, w: 0 };
     drawReportChart();
   }
@@ -2381,6 +2387,125 @@
     if (w === reportChart.w) return;
     reportChart.w = w;
     replace(reportChart.host, dailyChart(reportChart.d, reportChart.periods, reportChart.hasSplit, w));
+  }
+
+  // ----- the simple part at the top -----
+  var TOP_BARS = 6, TOP_SESSIONS = 5;
+  function mixText(v) {
+    return 'cache read ' + fmtUsd(v[0]) + ', cache write ' + fmtUsd(v[1]) + ', uncached input ' + fmtUsd(v[2]) + ', output ' + fmtUsd(v[3]);
+  }
+  function mixParts(m) { return m ? [num(m.cacheRead), num(m.cacheWrite), num(m.input), num(m.output)] : null; }
+  function addParts(a, b) { return a && b ? a.map(function (v, i) { return v + b[i]; }) : null; }
+  /** One row: name, amount and a bar. The bar always has its parts; the class "types" on the top part gives them their own colors.
+      A hidden amount has no bar. per: the amounts before and after a split. */
+  function barRow(r, max) {
+    var masked = !isNum(r.value);
+    var amount = r.per && !masked ? fmtUsd(r.per[0]) + ' → ' + fmtUsd(r.per[1]) : fmtUsd(r.value);
+    var tot = r.mix ? sum(r.mix) : 0, bar = null;
+    if (!masked) {
+      bar = h('div', { class: 'r-hfill', style: { width: (max > 0 ? r.value / max * 100 : 0).toFixed(2) + '%' } });
+      if (tot > 0) CAT4.forEach(function (c, i) { if (r.mix[i] > 0) bar.appendChild(h('span', { class: 'c-' + c.cls, style: { width: (r.mix[i] / tot * 100).toFixed(3) + '%' } })); });
+      else bar.appendChild(h('span', { class: 'whole', style: { width: '100%' } }));
+    }
+    var tip = !masked && tot > 0 ? fmtUsd(r.value) + ': ' + mixText(r.mix) : null;
+    return h('div', { class: 'r-hrow' }, h('div', { class: 'r-hname' }, r.name), h('div', { class: 'r-hval', text: amount }),
+      h('div', { class: 'r-htrack' + (masked ? ' none' : ''), title: tip, role: tip ? 'img' : null, 'aria-label': tip }, bar));
+  }
+  /** The first rows, and the others together in one row. */
+  function barRows(rows, what) {
+    var shown = rows.length > TOP_BARS + 1 ? rows.slice(0, TOP_BARS) : rows;
+    var rest = rows.slice(shown.length);
+    if (rest.length) {
+      shown = shown.concat(rest.reduce(function (a, r) {
+        return { name: a.name, value: a.value + r.value, mix: addParts(a.mix, r.mix), per: a.per && a.per.map(function (v, i) { return v + r.per[i]; }) };
+      }, { name: h('span', { class: 'muted', text: rest.length + ' other ' + what }), value: 0, mix: [0, 0, 0, 0], per: rows[0].per && [0, 0] }));
+    }
+    var max = shown.reduce(function (a, r) { return Math.max(a, num(r.value)); }, 0);
+    return h('div', { class: 'r-hbars' }, shown.map(function (r) { return barRow(r, max); }));
+  }
+  /** "claude-opus-5-6" becomes "Opus 5.6". Another form of name stays as it is. */
+  function modelName(m) {
+    var x = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(m || '');
+    return x ? x[1].charAt(0).toUpperCase() + x[1].slice(1) + ' ' + x[2] + (x[3] ? '.' + x[3] : '') : shortModel(m);
+  }
+  function modelBars(periods, hasSplit) {
+    var map = new Map();
+    periods.forEach(function (p, pi) {
+      (p.models || []).forEach(function (x) {
+        var name = modelName(x.model), r = map.get(name);
+        if (!r) { r = { name: name, value: 0, mix: [0, 0, 0, 0], per: hasSplit ? [0, 0] : null }; map.set(name, r); }
+        r.value += num(x.valueUsd); r.mix = addParts(r.mix, mixParts(x.valueMix));
+        if (r.per) r.per[pi] += num(x.valueUsd);
+      });
+    });
+    return barRows(Array.from(map.values()).sort(function (a, b) { return b.value - a.value; }), 'models');
+  }
+  function projectBars(d, periods, hasSplit) {
+    return barRows((d.projectsAll || []).map(function (r) {
+      var key = projKey(r);
+      return { name: h('span', { class: 'r-path', title: key, text: r.project }), value: num(r.valueUsd), mix: mixParts(r.valueMix),
+        per: hasSplit ? periods.map(function (p) { return (p.projects || []).reduce(function (a, x) { return projKey(x) === key ? a + num(x.valueUsd) : a; }, 0); }) : null };
+    }), 'projects');
+  }
+  function sessionBars(d, hasSplit) {
+    var list = (d.sessionsAll || []).slice(0, TOP_SESSIONS);
+    var max = list.reduce(function (a, r) { return Math.max(a, num(r.valueUsd)); }, 0);
+    return h('div', { class: 'r-hbars' }, list.map(function (r) {
+      return barRow({ name: [sessionLink(r, true), h('span', { class: 'muted' + (r.autoName ? ' r-twice' : ''), text: r.project || '' })], value: r.valueUsd, mix: mixParts(r.valueMix), per: hasSplit ? r.perPeriod : null }, max);
+    }));
+  }
+  /** The three cards. With a split they are about the time after it, as the large amount is. */
+  function highlights(d, periods, hasSplit) {
+    var cur = periods[periods.length - 1], byDay = new Map(), out = [];
+    var item = function (label, v, note) { out.push(h('div', { class: 'r-card r-hl' }, h('div', { class: 'l', text: label }), h('div', { class: 'v' }, v), h('div', { class: 'l', text: note }))); };
+    (cur.daily || []).forEach(function (x) { byDay.set(x.day, num(byDay.get(x.day)) + num(x.vCacheRead) + num(x.vCacheWrite) + num(x.vUncachedInput) + num(x.vOutput)); });
+    var top = Array.from(byDay).sort(function (a, b) { return b[1] - a[1]; })[0];
+    if (byDay.size > 1) {
+      var t = new Date(top[0] + 'T00:00');
+      item('Busiest day', ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][t.getDay()] + ' ' + t.getDate() + ' ' + MONTHS[t.getMonth()], fmtUsd(top[1]));
+    }
+    var pr = ((hasSplit ? cur.projects : d.projectsAll) || []).slice().sort(function (a, b) { return num(b.valueUsd) - num(a.valueUsd); }), total = num(cur.valueUsd);
+    // A hidden project is not in the list, and it can be the biggest one.
+    if (pr.length > 1 && total > 0 && !anyProjectHidden()) item('Biggest project', h('span', { class: 'r-path', title: projKey(pr[0]), text: pr[0].project }), Math.round(num(pr[0].valueUsd) / total * 100) + '% of the value');
+    if (isNum(cur.valuePerPrompt)) {
+      item('Average prompt', fmtUsd(cur.valuePerPrompt), hasSplit && isNum(periods[0].valuePerPrompt) ? 'was ' + fmtUsd(periods[0].valuePerPrompt)
+        : 'over ' + fmtInt(cur.prompts) + (cur.prompts === 1 ? ' prompt' : ' prompts'));
+    }
+    return out.length ? h('div', { class: 'r-hls' }, out) : null;
+  }
+  function reportTop(d, periods, hasSplit, title, chartHost, card, showSessions) {
+    var cur = periods[periods.length - 1], prev = hasSplit ? periods[0] : null;
+    var plural = function (n, one) { return fmtInt(n) + ' ' + one + (n === 1 ? '' : 's'); };
+    var was = null;
+    if (prev) {
+      was = 'Before the split: ' + fmtUsd(prev.valueUsd) + '.';
+      if (isNum(prev.valuePerActiveHour) && isNum(cur.valuePerActiveHour)) {
+        was += ' Per active hour: ' + fmtUsd(prev.valuePerActiveHour) + ' before, ' + fmtUsd(cur.valuePerActiveHour) + ' after (' + change(prev.valuePerActiveHour, cur.valuePerActiveHour) + ').';
+      }
+    }
+    // Only when it is an amount worth a change of habits.
+    var cold = num(cur.recacheUsd) >= 1 && num(cur.recacheUsd) >= 0.05 * num(cur.valueUsd);
+    var types = h('button', { type: 'button', class: 'btn r-types', 'aria-pressed': String(!!prefs.types), title: 'Color the bars by token type', text: 'Show types' });
+    var hint = hasSplit ? 'Before → after' : null;
+    var top = h('div', { class: 'r-top' + (prefs.types ? ' types' : '') },
+      h('section', { class: 'r-card r-hero' },
+        h('div', { class: 'r-hero-head' }, h('h1', { class: 'r-title', text: title }), types),
+        h('div', { class: 'r-amount', text: fmtUsd(cur.valueUsd) }),
+        h('p', { class: 'r-lead' }, term('worth of Claude at API prices', 'est'), (hasSplit ? ' after the split' : '') + ', over ' + plural(num(cur.sessions), 'session') + ' and ' +
+          num(cur.activeHours).toFixed(num(cur.activeHours) < 10 ? 1 : 0) + ' ', term('active hours', 'active')),
+        was ? h('p', { class: 'r-lead muted', text: was }) : null,
+        cold ? h('p', { class: 'r-lead muted' }, 'About ' + fmtUsd(cur.recacheUsd) + ' of it went to ', term('rebuilding caches', 'recache'), ' that ran out during breaks.') : null,
+        (d.unknownModels || []).length ? h('p', { class: 'r-lead muted', text: 'Some models have no price of their own, so their part is a guess. All the numbers has the list.' }) : null,
+        chartHost),
+      highlights(d, periods, hasSplit),
+      h('div', { class: 'r-cols' }, card('Projects', hint, projectBars(d, periods, hasSplit)), card('Models', hint, modelBars(periods, hasSplit))),
+      card('Most expensive sessions', hint, [sessionBars(d, hasSplit),
+        (d.sessionsAll || []).length > TOP_SESSIONS ? h('button', { type: 'button', class: 'text-btn r-more', text: 'Show all sessions', on: { click: showSessions } }) : null]));
+    types.addEventListener('click', function () {
+      prefs.types = top.classList.toggle('types'); savePrefs();
+      types.setAttribute('aria-pressed', String(prefs.types));
+    });
+    return top;
   }
 
   /** P4: four headline numbers with the change against Before. */
@@ -2546,7 +2671,7 @@
     byDay.forEach(function (v, k) { if (!known.has(k)) days.push({ key: k, start: new Date(k + 'T00:00').getTime() }); });
     days.sort(function (a, b) { return a.start - b.start; });
     var n = Math.max(1, days.length);
-    var H = 280, ml = 56, mr = 8, mt = 24, mb = 28;
+    var H = 240, ml = 56, mr = 8, mt = 24, mb = 28;
     var pw = W - ml - mr, ph = H - mt - mb;
     var max = 0;
     days.forEach(function (x) { var v = byDay.get(x.key); if (v) max = Math.max(max, v[0] + v[1] + v[2] + v[3]); });
@@ -2564,14 +2689,12 @@
       var v = byDay.get(x.key) || [0, 0, 0, 0];
       var x0 = ml + i * bw + gap / 2, yAcc = mt + ph;
       var tot = v[0] + v[1] + v[2] + v[3];
-      var g = s('g', null, s('title', null, x.key + ': ' + fmtUsd(tot) + ' (cache read ' + fmtUsd(v[0]) + ', cache write ' + fmtUsd(v[1]) +
-        ', uncached input ' + fmtUsd(v[2]) + ', output ' + fmtUsd(v[3]) + ')'));
+      var g = s('g', null, s('title', null, x.key + ': ' + fmtUsd(tot) + ' (' + mixText(v) + ')'));
       CAT4.forEach(function (c, ci) {
         var hgt = v[ci] / ymax * ph;
         if (hgt <= 0) return;
         yAcc -= hgt;
-        g.appendChild(s('rect', { x: x0.toFixed(2), y: yAcc.toFixed(2), width: Math.max(1, bw - gap).toFixed(2), height: hgt.toFixed(2), class: 'f-' + c.cls,
-          style: 'stroke: var(--bg); stroke-width: 1' }));
+        g.appendChild(s('rect', { x: x0.toFixed(2), y: yAcc.toFixed(2), width: Math.max(1, bw - gap).toFixed(2), height: hgt.toFixed(2), class: 'f-' + c.cls }));
       });
       // Hit target: the whole column, so thin bars are easy to hover.
       g.appendChild(s('rect', { x: (ml + i * bw).toFixed(2), y: mt, width: bw.toFixed(2), height: ph, fill: 'transparent' }));
@@ -2667,6 +2790,12 @@
     return collapsible(h('table', { class: 't r-table zebra' }, h('thead', null, head), h('tbody', null, rows)), SHOW_ROWS, 'projects');
   }
 
+  /** The name of a session as a button. It opens the details when it has no row that does. */
+  function sessionLink(r, open) {
+    return h('button', { type: 'button', class: 'link-btn' + (r.autoName ? ' r-prompt' : ''), 'data-export': r.autoName ? r.project || '(untitled)' : null,
+      text: r.name || '(untitled)', on: open ? { click: function () { openFromReport(r.sid); } } : null });
+  }
+
   /** Per-session rows (top 50 by value). A click opens the session panel in the live view. */
   function sessionsTable(d, periods, hasSplit) {
     var list = d.sessionsAll || [];
@@ -2681,8 +2810,7 @@
       var multi = num(r.parts) > 1;
       var tr = h('tr', { class: 'click', title: fmtShortDT(r.first) + ' to ' + fmtShortDT(r.last) +
         (multi ? '. Includes ' + (num(r.parts) - 1) + ' fork(s) or continued chat(s).' : '') + ' Open the session panel.' },
-        h('td', null, h('button', { type: 'button', class: 'link-btn' + (r.autoName ? ' r-prompt' : ''), 'data-export': r.autoName ? r.project || '(untitled)' : null, text: r.name || '(untitled)' }),
-          multi ? h('span', { class: 'muted', text: ' +' + (num(r.parts) - 1) }) : null),
+        h('td', null, sessionLink(r), multi ? h('span', { class: 'muted', text: ' +' + (num(r.parts) - 1) }) : null),
         h('td', { text: r.project || '–' }),
         h('td', { class: 'n', text: fmtInt(r.steps) }), h('td', { class: 'n', text: fmtN(r.raw) }),
         hasSplit ? [h('td', { class: 'n', text: fmtUsd(pp[0]) }), h('td', { class: 'n', text: fmtUsd(pp[1]) })] : null,
@@ -2743,12 +2871,21 @@
   }
 
   // ----- export and print -----
+  /** Paper has all the numbers and the token types, also when the page does not show them. After the print, the page is as the user left it. */
+  function reportForPrint(on) {
+    $('report').querySelectorAll('.r-all').forEach(function (e) { e.open = on || !!prefs.allNumbers; });
+    $('report').querySelectorAll('.r-top').forEach(function (e) { e.classList.toggle('types', on || !!prefs.types); });
+  }
   function exportHtml() {
     if (!lastReport) { setStatus('Run a report first.'); return; }
     // The file is made to be shared: leave out the full folder paths that the page shows as tooltips, and names that are text of a prompt.
     var copy = $('report').cloneNode(true);
+    copy.querySelectorAll('.r-all').forEach(function (e) { e.setAttribute('open', ''); });
+    copy.querySelectorAll('.r-top').forEach(function (e) { e.classList.add('types'); });
+    copy.querySelectorAll('.r-types').forEach(function (e) { e.remove(); });
     copy.querySelectorAll('.r-path').forEach(function (e) { e.removeAttribute('title'); });
     copy.querySelectorAll('.r-prompt').forEach(function (e) { e.textContent = e.getAttribute('data-export'); });
+    copy.querySelectorAll('.r-twice').forEach(function (e) { e.remove(); }); // the project stands in for the name there
     var reportHtml = copy.innerHTML;
     fetch('/style.css', { cache: 'no-store' }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -2914,6 +3051,8 @@
     $('r-run').addEventListener('click', runReport);
     $('r-export').addEventListener('click', exportHtml);
     $('r-print').addEventListener('click', function () { window.print(); });
+    window.addEventListener('beforeprint', function () { reportForPrint(true); });
+    window.addEventListener('afterprint', function () { reportForPrint(false); });
 
     $('proj-btn').addEventListener('click', function (e) { e.stopPropagation(); $('proj-menu').hidden = !$('proj-menu').hidden; });
     document.addEventListener('click', function (e) {

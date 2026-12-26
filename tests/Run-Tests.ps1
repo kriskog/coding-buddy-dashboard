@@ -2237,6 +2237,14 @@ Test-Case 'report: forks and continued chats roll up under their main session' {
     Assert-True (@($r.sessionsAll | Where-Object sid -eq 'F4').Count -eq 0) 'no separate fork row'
     Assert-Equal $r.periods[0].sessions 2 'period sessions'
     Assert-Equal $r.projectsAll[0].sessions 2 'project sessions'
+    # The parts of the value: of the chain, of the project and of the model.
+    $p = $r.periods[0]
+    foreach ($x in @(@($main, (2 / 3)), @($r.projectsAll[0], 1), @($p.models[0], 1))) {
+        $m = $x[0].valueMix
+        Assert-Near ($m.cacheRead + $m.cacheWrite + $m.input + $m.output) $x[0].valueUsd 'the parts add up' 1e-5
+        Assert-Near $m.cacheRead ($p.vCacheRead * $x[1]) 'cache read' 1e-5; Assert-Near $m.cacheWrite ($p.vCacheWrite * $x[1]) 'cache write' 1e-5
+        Assert-Near $m.input ($p.vUncachedInput * $x[1]) 'uncached input' 1e-5; Assert-Near $m.output ($p.vOutput * $x[1]) 'output' 1e-5
+    }
 }
 
 Test-Case 'plan memory: the five-hour budget is the median of recent windows, one sample per window' {
@@ -9851,7 +9859,7 @@ Test-Case 'page: the figures of a report are from the right period, day and tota
     Invoke-Page ($ReportJs + @'
 renderReport(report());
 var el = $('report');
-assert.strictEqual(byTag(el, 'H1')[0].textContent, 'Token use before and after 9 Mar 2026');
+assert.strictEqual(byTag(el, 'H1')[0].textContent, 'Token use before and after 9 Mar 2026, all projects');
 // The tiles show After, with the change against Before.
 assert.deepStrictEqual(el.querySelectorAll('.tile').map(function (t) { return t.textContent; }), ['$5.50Est. value, After−50% vs $11.00', '$5.50Value per active hour0.0% vs $5.50',
   '62.5%Cache hit rate+12.5 pt vs 50.0%', '1.0Active hours−50% vs 2.0']);
@@ -9872,6 +9880,90 @@ assert.deepStrictEqual(rowsOf(el, 'Edit')[0], ['Edit', '8', '2', '−75%', '10',
 // The day of the split has the value of both periods, and the day after the range is not there.
 assert.deepStrictEqual(byTag(el, 'TITLE').map(function (t) { return t.textContent; }), ['2026-03-08: $10.00 (cache read $1.00, cache write $2.00, uncached input $3.00, output $4.00)',
   '2026-03-09: $6.50 (cache read $1.00, cache write $0, uncached input $0, output $5.50)']);
+'@)
+}
+Test-Case 'page: the simple part of a report has the main figures, and bars that can show the token types' {
+    Invoke-Page ($ReportJs + @'
+var el = $('report'), all = function (c) { return el.querySelectorAll(c); }, texts = function (c) { return all(c).map(function (e) { return e.textContent; }); };
+var widths = function (e) { return e.childNodes.map(function (k) { return k.className + ' ' + k.style.width; }); };
+var mix = function (a, b, c, d) { return { cacheRead: a, cacheWrite: b, input: c, output: d }; };
+// One period.
+var one = report({ split: 0 }), p = one.periods[0];
+Object.assign(p, { valueUsd: 10, sessions: 1, activeHours: 12.4, prompts: 4, valuePerPrompt: 2.5, recacheUsd: 0.9 });
+one.periods = [p];
+p.models = [{ model: 'claude-opus-4-5-20251101', valueUsd: 4, valueMix: mix(1, 0, 0, 3) }, { model: 'claude-opus-4-5', valueUsd: 4, valueMix: mix(1, 0, 0, 3) }, { model: 'other-model', valueUsd: 2, valueMix: mix(2, 0, 0, 0) }];
+one.projectsAll = [6, 5, 4, 3, 2, 1, 1, 1].map(function (v, i) { return { project: 'P' + i, projectKey: 'c:\\work\\p' + i, valueUsd: v, valueMix: mix(0, v, 0, 0) }; });
+one.sessionsAll = [1, 2, 3, 4, 5, 6].map(function (i) { return { sid: 'S' + i, root: 'S' + i, name: 'N' + i, project: 'P0', projectKey: 'c:\\work\\p0', valueUsd: 7 - i, valueMix: mix(1, 0, 0, 6 - i), perPeriod: [7 - i] }; });
+privacy = { S2: { on: true } };
+one = applyPrivacy('/api/report', one); renderReport(one);
+assert.strictEqual(texts('.r-amount')[0], '$10.00');
+assert.strictEqual(texts('.r-lead').join('|'), 'worth of Claude at API prices, over 1 session and 12 active hours');
+assert.deepStrictEqual(texts('.r-hl'), ['Busiest daySunday 8 Mar$10.00', 'Biggest projectP060% of the value', 'Average prompt$2.50over 4 prompts']);
+var rows = all('.r-hrow').map(function (e) { return e.childNodes[0].textContent + ' ' + e.childNodes[1].textContent; });
+assert.deepStrictEqual(rows, ['P0 $6.00', 'P1 $5.00', 'P2 $4.00', 'P3 $3.00', 'P4 $2.00', 'P5 $1.00', '2 other projects $2.00', 'Opus 4.5 $8.00', 'other-model $2.00',
+  'N1P0 $6.00', 'Private sessionPrivate ' + HIDDEN, 'N3P0 $4.00', 'N4P0 $3.00', 'N5P0 $2.00']);
+assert.deepStrictEqual(widths(all('.r-hfill')[7]), ['c-cr 25.000%', 'c-out 75.000%']);
+assert.strictEqual(all('.r-hfill')[8].style.width, '25.00%');
+// A hidden amount: no bar, and no parts that tell it.
+var hid = all('.r-htrack')[10];
+assert.ok(!hid.childNodes.length && !hid.getAttribute('title'));
+
+// The button changes the colors of all bars, and the page remembers it.
+var top = all('.r-top')[0], btn = all('.r-types')[0];
+assert.ok(!top.classList.contains('types') && btn.getAttribute('aria-pressed') === 'false');
+btn.click();
+assert.ok(top.classList.contains('types') && btn.getAttribute('aria-pressed') === 'true' && prefs.types === true);
+renderReport(one);
+assert.ok(all('.r-top')[0].classList.contains('types'));
+all('.r-types')[0].click();
+assert.strictEqual(prefs.types, false);
+
+// All the numbers: closed until the user opens it.
+assert.strictEqual(all('.r-all')[0].open, false);
+all('.r-all')[0].firstChild.click();
+assert.strictEqual(prefs.allNumbers, true);
+renderReport(one);
+assert.strictEqual(all('.r-all')[0].open, true);
+
+// With a split: the amount is the one after it, and the rows show both. The cost of cold starts only when it is a real part.
+var two = report(); two.periods[1].recacheUsd = 2; renderReport(two);
+assert.strictEqual(texts('.r-amount')[0], '$5.50');
+assert.deepStrictEqual(texts('.r-lead').slice(1), ['Before the split: $11.00. Per active hour: $5.50 before, $5.50 after (0.0%).', 'About $2.00 of it went to rebuilding caches that ran out during breaks.']);
+assert.deepStrictEqual(texts('.r-hval'), ['$11.00 → $5.50', '$11.00 → $5.50', '$11.00 → $5.50']);
+// An older server sends no parts: the bar is whole.
+assert.deepStrictEqual(widths(all('.r-hfill')[0]), ['whole 100%']);
+// The cards are about the time after the split too.
+two.periods[0].projects.push({ project: 'Beta', projectKey: 'c:\\work\\beta', valueUsd: 90 });
+two.periods[1].projects = [{ project: 'Beta', projectKey: 'c:\\work\\beta', valueUsd: 1.1 }, { project: 'Alpha', projectKey: 'c:\\work\\alpha', valueUsd: 4.4 }];
+two.periods[1].daily.push(day('2026-03-10', [0, 0, 0, 0.5]));
+two.unknownModels = ['x']; renderReport(two);
+assert.deepStrictEqual(texts('.r-hl'), ['Busiest dayMonday 9 Mar$5.50', 'Biggest projectAlpha80% of the value']);
+assert.ok(/no price of their own/.test(texts('.r-lead').pop()));
+
+// A print has everything. After it, the page is as it was.
+prefs.types = prefs.allNumbers = false; renderReport(two);
+reportForPrint(true);
+assert.ok(all('.r-all')[0].open && all('.r-top')[0].classList.contains('types'));
+reportForPrint(false);
+assert.ok(!all('.r-all')[0].open && !all('.r-top')[0].classList.contains('types') && !prefs.types && !prefs.allNumbers);
+
+// All sessions are in the full table. A click on a session at the top opens it.
+renderReport(one);
+var went = 0; all('.r-all')[0].querySelectorAll('.r-card').forEach(function (e) { e.scrollIntoView = function () { went++; }; });
+all('.r-more')[0].click();
+assert.ok(went === 1 && all('.r-all')[0].open && prefs.allNumbers === true);
+var opened = []; openFromReport = function (sid) { opened.push(sid); };
+all('.r-top')[0].querySelectorAll('.link-btn')[2].click();
+assert.deepStrictEqual(opened, ['S3']);
+
+// A hidden project can be the biggest one, so the card does not name another.
+anyProjectHidden = function () { return true; };
+renderReport(one);
+assert.deepStrictEqual(texts('.r-hl').map(function (t) { return t.slice(0, 7); }), ['Busiest', 'Average']);
+// A hidden session in a report with a split: no amounts, no bar.
+two.sessionsAll[0].valueUsd = HIDDEN; renderReport(two);
+assert.strictEqual(texts('.r-hval').pop(), HIDDEN);
+assert.ok(!all('.r-htrack').pop().childNodes.length);
 '@)
 }
 Test-Case 'page: a report asks for the range on the page, and an older answer does not replace a newer one' {
@@ -9923,7 +10015,10 @@ exportHtml();
 assert.strictEqual(await reply('.r-path { color: red }'), '/style.css');
 assert.ok(saved.indexOf('Alpha') > 0 && saved.indexOf('$16.50') > 0 && saved.indexOf('.r-path { color: red }') > 0);
 assert.strictEqual(saved.toLowerCase().indexOf('c:\\work'), -1);
+assert.ok(/<details[^>]* open/i.test(saved) && saved.indexOf('Show types') < 0, 'all the numbers are open, and there is no button that does nothing');
+assert.ok(/class="r-top types"/.test(saved) && $('report').innerHTML.indexOf('r-top types') < 0, 'the file shows the token types');
 assert.ok(saved.indexOf('Tidy') > 0 && saved.indexOf('Text of a prompt') < 0, 'a title stays, a prompt does not');
+assert.ok(saved.indexOf('r-twice') < 0 && $('report').innerHTML.indexOf('r-twice') > 0, 'a project that stands in for the name is there once');
 assert.ok(/^Saved claude-usage-report-\d{8}-\d{4}\.html$/.test($('r-status').textContent));
 assert.ok($('report').innerHTML.indexOf('c:\\work\\alpha') > 0, 'the page itself keeps it');
 '@)
