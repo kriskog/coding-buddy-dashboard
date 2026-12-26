@@ -20,7 +20,12 @@ defaults:
 
 jobs:
   tests:
-    name: Tests
+    # Each part has a computer of its own, so the parts cannot get in each other's way.
+    name: Tests ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ['1/4', '2/4', '3/4', '4/4']
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -32,7 +37,7 @@ jobs:
         # a trusted root certificate, a certificate binding and an address reservation (CONTRIBUTING.md).
         env:
           CBD_TEST_HTTPS: '1'
-        run: ./tests/Run-Tests.ps1
+        run: ./tests/Run-Tests.ps1 -Shard ${{ matrix.part }}
 
   lint:
     name: Lint

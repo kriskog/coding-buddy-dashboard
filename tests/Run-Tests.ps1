@@ -4,17 +4,29 @@
     Test suite for the C# core of the dashboard (src\Core.cs, src\Analytics.cs).
 .DESCRIPTION
     No Pester dependency. All fixtures are synthetic and built under fresh temp dirs.
-    Run:  pwsh -NoProfile -File tests\Run-Tests.ps1 [-Filter 'report:*']
+    Run:  pwsh -NoProfile -File tests\Run-Tests.ps1 [-Filter 'report:*'] [-Parallel]
     Exit code 1 when any test fails.
+.PARAMETER Filter
+    Run only the tests with a name like this.
+.PARAMETER Parallel
+    Run the tests in several processes at once, with a lower priority than your other programs.
+.PARAMETER Jobs
+    How many processes -Parallel starts. Default: a quarter of the logical processors, from 2 to 8.
+.PARAMETER Shard
+    Run one part of the tests, for example 2/4: the second of four parts. For a run that is spread over several computers.
+.PARAMETER ClaimDir
+    Only for the processes that -Parallel starts: the folder in which they agree who runs which test.
 #>
 [CmdletBinding()]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'i', Justification = 'Counter used inside a ForEach-Object block.')]
-param([string]$Filter = '*')
+param([string]$Filter = '*', [switch]$Parallel, [ValidateRange(0, 64)][int]$Jobs = 0, [ValidatePattern('^([1-9]\d?/[1-9]\d?)?$')][string]$Shard = '', [string]$ClaimDir = '')
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PricingPath = Join-Path $RepoRoot 'pricing.json'
-. (Join-Path $RepoRoot 'src\Load-Core.ps1')
+$ShardNo, $ShardCount = if ($Shard) { [int[]]($Shard -split '/') } else { 1, 1 }
+if ($ShardNo -gt $ShardCount) { throw "-Shard $Shard : there are only $ShardCount parts" }
+if (-not $Parallel) { . (Join-Path $RepoRoot 'src\Load-Core.ps1') }
 Set-StrictMode -Version 3.0
 
 $script:Results = [Collections.Generic.List[object]]::new()
@@ -42,6 +54,19 @@ function Skip-Test([string]$Why) { throw "SKIP: $Why" }
 function Test-Case {
     param([string]$Name, [scriptblock]$Body)
     if ($Name -notlike $Filter) { return }
+    $script:Matched++
+    if (($script:Matched - 1) % $ShardCount -ne $ShardNo - 1) { return }
+    $script:Chosen++
+    $claim = if ($ClaimDir) { Join-Path $ClaimDir $script:Matched }
+    # The process that makes the file runs the test.
+    if ($claim) { try { [IO.File]::Open("$claim.claim", 'CreateNew').Dispose() } catch [IO.IOException] { return } }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-TestBody $Name $Body
+    if ($claim) { [IO.File]::WriteAllText("$claim.json", (@{ Name = $Name; Status = $script:Results[-1].Status; Seconds = $watch.Elapsed.TotalSeconds } | ConvertTo-Json)) }
+}
+$script:Matched = $script:Chosen = 0
+
+function Invoke-TestBody([string]$Name, [scriptblock]$Body) {
     try {
         & $Body
         $script:Results.Add([pscustomobject]@{ Name = $Name; Status = 'PASS' })
@@ -86,6 +111,59 @@ function Remove-StaleRunDir([string]$Base) {
 }
 $tempBase = [IO.Path]::GetTempPath()
 Remove-StaleRunDir $tempBase
+
+# Runs this script in several processes. Each one goes through all tests and runs those that no other has claimed.
+function Invoke-ParallelRun([int]$Count) {
+    $run = New-RunDir $tempBase
+    $me = [Diagnostics.Process]::GetCurrentProcess(); $priority = $me.PriorityClass
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        # The processes that this one starts, and those that they start, get the same priority.
+        $me.PriorityClass = 'BelowNormal'
+        $script = $PSCommandPath; $filter = $Filter; $shard = $Shard
+        1..$Count | ForEach-Object -ThrottleLimit $Count -Parallel {
+            $block = [Collections.Generic.List[string]]::new()
+            $options = @('-Filter', $using:filter, '-ClaimDir', ($using:run).dir) + $(if ($using:shard) { '-Shard', $using:shard })
+            pwsh -NoProfile -File $using:script @options 2>&1 | ForEach-Object {
+                # A failure and its details stay together, also when another process writes at the same time. What other programs
+                # print between two tests is left out.
+                if ("$_" -match '^(PASS|FAIL|SKIP)  |^Summary: ' -and $block.Count) {
+                    if ($block[0] -like 'FAIL  *') { $block -join "`n" } elseif ($block[0] -match '^(PASS|SKIP)  ') { $block[0] }
+                    $block.Clear()
+                }
+                if ("$_".Trim()) { $block.Add("$_") }
+            }
+            # A process that stopped before its summary: the last lines can say why.
+            if ($block.Count -and $block[0] -notlike 'Summary: *') { $block -join "`n" }
+        } | ForEach-Object {
+            Write-Host $_ -ForegroundColor $(if ($_ -like 'PASS  *' -and $_ -notlike "*`n*") { 'Green' } elseif ($_ -like 'SKIP  *') { 'Yellow' } else { 'Red' })
+        }
+        $results = @(Get-ChildItem -LiteralPath $run.dir -Filter *.json | ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName | ConvertFrom-Json })
+        $done = @(Get-ChildItem -LiteralPath $run.dir -Filter *.total | ForEach-Object { [int](Get-Content -Raw -LiteralPath $_.FullName) })
+    }
+    finally {
+        try { $me.PriorityClass = $priority } catch { Write-Verbose $_.Exception.Message }
+        $run.lock.Dispose()
+        Remove-Item -LiteralPath $run.dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $by = @{ PASS = 0; FAIL = 0; SKIP = 0 }; foreach ($r in $results) { $by[$r.Status]++ }
+    Write-Host ''
+    Write-Host "Slowest: $(($results | Sort-Object Seconds -Descending | Select-Object -First 5 | ForEach-Object { "$([math]::Round($_.Seconds)) s  $($_.Name)" }) -join "`n         ")"
+    Write-Host "Summary: $($by.PASS) passed, $($by.FAIL) failed, $($by.SKIP) skipped, $($results.Count) total, in $([math]::Round($watch.Elapsed.TotalSeconds)) s with $Count processes"
+    # A process that stopped half way has no total, and its last test has no result.
+    if ($done.Count -ne $Count -or @($done | Where-Object { $_ -ne $results.Count }).Count) {
+        Write-Host "Not all tests ran: $($done.Count) of $Count processes came to the end." -ForegroundColor Red
+        return 1
+    }
+    if ($by.FAIL) {
+        Write-Host 'Failed tests:' -ForegroundColor Red
+        $results | Where-Object Status -eq 'FAIL' | ForEach-Object { Write-Host "  - $($_.Name)" -ForegroundColor Red }
+        return 1
+    }
+    0
+}
+if ($Parallel) { exit (Invoke-ParallelRun $(if ($Jobs) { $Jobs } else { [math]::Clamp([int][math]::Floor([Environment]::ProcessorCount / 4), 2, 8) })) }
+
 $script:Run = New-RunDir $tempBase
 # The programs that the tests start use the folder too. This process is the only one that sees the change.
 $oldTemp = $env:TEMP, $env:TMP
@@ -9899,8 +9977,22 @@ assert.strictEqual(line(t(2, 28, 12, 0), t(2, 28, 0, 0)), '0.50');
 '@
 }
 
+Test-Case 'tests: a parallel run and the parts of a run have every test once' {
+    # A few quick tests from another group.
+    $me = Join-Path $RepoRoot 'tests\Run-Tests.ps1'; $two = 'links: a f*'
+    $names = { param($Out) @($Out | ForEach-Object { "$_" } | Where-Object { $_ -match '^PASS  ' } | Sort-Object) -join '|' }
+    $all = & $names (pwsh -NoProfile -File $me -Filter $two 2>&1)
+    Assert-True (($all -split '\|').Count -ge 2) "fixture: some tests: $all"
+    $out = pwsh -NoProfile -File $me -Filter $two -Parallel -Jobs 2 2>&1
+    Assert-Equal $LASTEXITCODE 0 "exit code: $out"
+    Assert-Equal (& $names $out) $all 'in two processes'
+    $parts = foreach ($part in '1/2', '2/2') { $o = pwsh -NoProfile -File $me -Filter $two -Shard $part 2>&1; Assert-True ("$o" -match 'PASS') "part $part has tests"; $o }
+    Assert-Equal (& $names $parts) $all 'in two parts'
+}
+
 # ---------------------------------------------------------------- summary and cleanup
 
+if ($ClaimDir) { [IO.File]::WriteAllText((Join-Path $ClaimDir "$PID.total"), "$($script:Chosen)") }
 }
 finally {
     $env:TEMP, $env:TMP = $oldTemp
