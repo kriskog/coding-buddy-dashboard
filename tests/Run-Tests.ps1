@@ -2039,6 +2039,25 @@ function Assert-PanelIsCard($An, $Row, [string[]]$Pins = @()) {
     Assert-Near ($d.main.valueUsd + $d.sub.valueUsd) $d.valueUsd "panel of $($Row.sid): the parts" 1e-3
 }
 
+Test-Case 'report: a chat that went on in another folder has the total of its panel' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    $t = $now - 3 * $MS_HOUR
+    Add-Lines (Get-TranscriptPath $e 'O9' 'C--work-old') @((New-UserLine -Sid O9 -Uuid o9u -Ts $t -Cwd 'C:\work\old'), (New-StdStepLine -Sid O9 -Ts ($t + 1000) -MsgId o9m -Cwd 'C:\work\old'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines (Get-TranscriptPath $e 'N9') @((New-UserLine -Sid O9 -Uuid o9u -Ts $t), (New-UserLine -Sid N9 -Uuid n9u -Ts ($now - 60000)), (New-StdStepLine -Sid N9 -Ts ($now - 50000) -MsgId n9m))
+    [void]$s.Scan($null)
+    $an = [CcDash.Analytics]::new($s)
+    $d = ConvertTo-Plain $an.Session('N9')
+    Assert-Equal $d.parts 2 'fixture: the older transcript is in the panel'
+    # As the page asks: with the folders of all that the panel counts.
+    [string[]]$folders = @($d.projectKey) + @($d.keys | ForEach-Object projectKey) | Select-Object -Unique
+    Assert-SetEqual $folders @('c:\work\alpha', 'c:\work\old') 'both folders'
+    $total = { param($Keys) (ConvertTo-Plain $an.Report($d.firstStep, $d.lastStep + 1, 0, [Collections.Generic.HashSet[string]]::new([string[]]$Keys), 'all')).periods[0].valueUsd }
+    Assert-Near (& $total $folders) $d.valueUsd 'the same total' 1e-6
+    Assert-Near (& $total $d.projectKey) ($d.valueUsd / 2) 'its own folder has only a part' 1e-6
+}
+
 Test-Case 'live: ended forks fold into the main session card, whatever their age' {
     $e = New-TestEnv
     $now = Get-NowMs
@@ -9668,7 +9687,7 @@ buildDetail(); detailSid = 'S1'; $('detail').hidden = false;
 renderDetail({ sid: 'S1', live: true }); assert.strictEqual(D.btnForget.disabled, true);
 renderDetail({ sid: 'S1', forgotten: true }); assert.strictEqual(D.btnForget.disabled, true);
 renderDetail({ sid: 'S1', projectKey: 'c:\\work\\alpha' }); assert.strictEqual(D.btnForget.disabled, false);
-selectedProjects = ['c:\\work\\alpha', 'c:\\work\\gamma'];
+selectedProjects = ['c:\\work\\alpha', 'c:\\work\\old', 'c:\\work\\gamma'];
 D.btnForget.click(); await settle();
 assert.strictEqual(asked.length, 0); assert(/cannot undo/.test(said));
 yes = true;
@@ -9677,7 +9696,7 @@ var r = asked.filter(function (x) { return x.url.indexOf('/api/forget') === 0; }
 assert.strictEqual(r.url, '/api/forget?sid=S1&pins=P2');
 await answer(r, { error: 'running' }, 409);
 assert(/is running/.test(said));
-renderDetail({ sid: 'S1', forgotten: true, projectKey: 'c:\\work\\alpha' }); assert.strictEqual(D.btnForget.disabled, false); assert.strictEqual(pins.join(), 'S1,P2'); assert.strictEqual($('detail').hidden, false);
+renderDetail({ sid: 'S1', forgotten: true, projectKey: 'c:\\work\\alpha', keys: [{ root: 'S1', projectKey: 'c:\\work\\old' }] }); assert.strictEqual(D.btnForget.disabled, false); assert.strictEqual(pins.join(), 'S1,P2'); assert.strictEqual($('detail').hidden, false);
 D.btnForget.click(); await settle();
 await answer(asked.filter(function (x) { return x.url.indexOf('/api/forget') === 0; })[0], { ok: true, sessions: ['S1', 'S2'] });
 assert.strictEqual(pins.join(), 'P2'); assert.strictEqual($('detail').hidden, true);
@@ -10083,6 +10102,29 @@ assert.ok(/ 22 sessions/.test($('report').textContent));
 openInReport({ sid: 'S', project: 'a', projectKey: 'c:\\work\\a', firstStep: at(7, 8) + 30000, startedAt: at(9), lastActivity: at(9, 10) });
 await reply({ projects: [{ project: 'a', projectKey: 'c:\\work\\a' }, { project: 'a', projectKey: 'd:\\a' }] });
 assert.deepStrictEqual([q(asked[0].url).from, q(asked[0].url).to, q(asked[0].url).projects], [String(at(7, 8)), String(at(9, 10) + 120000), 'c:\\work\\a']);
+
+// With the folders of all that the panel counts (an older transcript, a helper), and with every scope.
+asked.length = 0; $('r-scope').value = 'main';
+openInReport({ sid: 'S', project: 'a', projectKey: 'c:\\work\\a', keys: [{ root: 'O', projectKey: 'c:\\work\\old' }, { root: 'S', projectKey: 'c:\\work\\a' }, { root: 'H', projectKey: 'c:\\work\\hush' }], firstStep: at(7, 8), startedAt: at(9), lastActivity: at(9, 10) });
+await reply({ projects: [{ project: 'other', projectKey: 'c:\\work\\other' }, { project: 'old', projectKey: 'c:\\work\\old' }, { project: 'a', projectKey: 'c:\\work\\a' }] });
+var both = asked.filter(function (a) { return /^.api.report/.test(a.url); }).map(function (a) { return [q(a.url).projects, q(a.url).scope]; });
+assert.deepStrictEqual(both, [['c:\\work\\old|c:\\work\\a', 'all']]);
+// Forget takes all of them out of the filter again.
+assert.deepStrictEqual(foldersOf({ projectKey: 'a', keys: [{ projectKey: 'b' }, { projectKey: null }] }), ['a', 'b']);
+// Not the folder of an incognito helper. And when the chat's own project is hidden, not a report of only the others.
+async function picked(d, list) {
+  asked.length = 0; openInReport(Object.assign({ sid: 'S', project: 'a', firstStep: at(7, 8), startedAt: at(9), lastActivity: at(9, 10) }, d));
+  await reply({ projects: list.map(function (k) { return { project: k, projectKey: k }; }) });
+  return selectedProjects.join();
+}
+privacy.H = { on: true, real: {} };
+assert.strictEqual(await picked({ projectKey: 'a', keys: [{ root: 'H', projectKey: 'b' }, { root: 'O', projectKey: 'c' }] }, ['a', 'b', 'c']), 'a,c');
+delete privacy.H;
+privacy.X = { on: true, real: {}, hideProject: true, projectKey: 'a' };
+assert.strictEqual(await picked({ projectKey: 'a', keys: [{ root: 'O', projectKey: 'c' }] }, ['a', 'c']), '');
+delete privacy.X;
+// Moved, with no reply in the new folder yet.
+assert.strictEqual(await picked({ projectKey: 'new', keys: [{ root: 'O', projectKey: 'c' }] }, ['a', 'c']), 'c');
 '@)
 }
 Test-Case 'page: an exported report has the figures and no folder paths' {

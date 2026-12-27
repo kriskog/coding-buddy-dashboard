@@ -848,8 +848,9 @@
         var gone = x.sessions || [d.sid];
         forgetFailed = null;
         forgetInBrowser(gone);
-        // The report's project choice has the real folder. (The entry of a hidden project is not in it.)
-        selectedProjects = selectedProjects.filter(function (k) { return k !== d.projectKey; });
+        // The report's project choice has the real folders. (The entry of a hidden project is not in it.)
+        var folders = foldersOf(d);
+        selectedProjects = selectedProjects.filter(function (k) { return folders.indexOf(k) < 0; });
         sess.projects = selectedProjects.slice();
         if (gone.indexOf(sess.sid) >= 0) sess.sid = null;
         saveSess();
@@ -1722,7 +1723,7 @@
     D.close = h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Close details', title: 'Close (Esc)' }, closeIcon());
     D.facts = h('dl', { class: 'd-facts' });
     D.btnDiff = h('button', { type: 'button', class: 'btn', title: 'Show the changes of this session in the Changes panel' }, 'Show diff');
-    D.btnReport = h('button', { type: 'button', class: 'btn', title: 'Open the report for this session\'s time range and project' }, 'Open in report');
+    D.btnReport = h('button', { type: 'button', class: 'btn', title: 'Open the report for this session\'s time range, with the projects of all that it includes' }, 'Open in report');
     D.btnInc = h('button', { type: 'button', class: 'btn', 'aria-expanded': 'false', title: 'Show this session under another name, folder and amount' }, 'Incognito');
     D.btnForget = h('button', { type: 'button', class: 'btn d-forget' }, 'Forget…');
     buildIncognitoForm();
@@ -2157,6 +2158,11 @@
     return svg;
   }
 
+  /** The project folders of all that the panel counts: an older transcript or a helper can have run in another one. */
+  function foldersOf(d) {
+    return [d.projectKey].concat((d.keys || []).map(function (k) { return k.projectKey; })).filter(Boolean);
+  }
+
   function openInReport(d) {
     var first = num(d.firstStep) || num(d.startedAt);
     var last = Math.max(num(d.lastActivity), num(d.lastStep), first);
@@ -2170,15 +2176,19 @@
     $('r-from').value = toLocalInput(from);
     $('r-to').value = toLocalInput(to);
     $('r-split').value = '';
+    $('r-scope').value = 'all';
     selectedProjects = [];
     var label = d.project;
-    // Prefer the project key from the session API; fall back to a unique label match.
+    // Not the folder of an incognito helper: the filter would name it.
+    var folders = foldersOf({ projectKey: d.projectKey, keys: (d.keys || []).filter(function (k) { return !incognito(k.root); }) });
+    // Prefer the project keys from the session API; fall back to a unique label match.
     getJson('/api/projects?from=' + from + '&to=' + to).then(function (r) {
       var list = (r && r.projects) || [];
       var matches = d.projectKey
-        ? list.filter(function (p) { return projKey(p) === d.projectKey; })
+        ? list.filter(function (p) { return folders.indexOf(projKey(p)) >= 0; })
         : list.filter(function (p) { return p.project === label; });
-      if (matches.length === 1) selectedProjects = [projKey(matches[0])];
+      // The list has no hidden projects. Without the chat's own one, the others are not a report about it: show all.
+      if (d.projectKey ? !projectHidden(d.projectKey) : matches.length === 1) selectedProjects = matches.map(projKey);
       (r && r.projects || []).forEach(function (p) { projectLabels.set(projKey(p), p.project); });
     }).catch(function () { }).then(function () {
       saveForm(); updateProjBtn(); loadProjects(); runReport();

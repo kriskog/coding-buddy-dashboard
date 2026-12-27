@@ -35,6 +35,7 @@ The dashboard reads the transcripts from `~/.claude`, or from `$env:CLAUDE_CONFI
 - Token heat (output tokens/min), files touched today, and today's totals.
 
 **Report**
+- "Open in report" in the session panel opens the time range of that chat, with the projects of all that the panel counts (a chat that moved to another folder has more than one). Hidden projects, and the project of an incognito helper, are not selected. When the chat's own project is hidden, the report shows all projects. Other sessions in those projects are in the report too.
 - One period, or two periods split at a point in time (for example "this week vs last week").
 - The top has the short version: the estimated value, sessions and active hours, the value per day, the busiest day, the biggest project, the average prompt, and bars for projects, models and the most expensive sessions. **Show types** colors all bars by token type: cache read, cache write, uncached input and output.
 - **All the numbers** opens the rest, described below. The page remembers both choices. A print and an exported file always have all the numbers and the token types.
