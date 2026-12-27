@@ -186,7 +186,7 @@
   try { sess = loadStore(window.sessionStorage, SESSION_KEY); } catch (e) { sess = {}; }
   function savePrefs() {
     var out = { view: prefs.view, preset: prefs.preset, scope: prefs.scope, mode: prefs.mode, layout: prefs.layout,
-      types: prefs.types, allNumbers: prefs.allNumbers,
+      types: prefs.types, allNumbers: prefs.allNumbers, withExcluded: prefs.withExcluded === true || undefined,
       dismissedDrop: isNum(prefs.dismissedDrop) ? prefs.dismissedDrop : undefined };
     if (prefs.preset === 'custom') { out.from = prefs.from; out.to = prefs.to; out.split = prefs.split; }
     try { saveStore(window.localStorage, PREFS_KEY, out); } catch (e) { }
@@ -214,9 +214,10 @@
     try { saveStore(window.localStorage, PINS_KEY, pins); } catch (e) { }
   }
   /** The request for the live view, without a version. */
-  function liveUrl() { return '/api/live' + (pins.length ? '?pins=' + pins.map(encodeURIComponent).join(',') : ''); }
-  /** The pins decide what has a card of its own, so the panel counts the same as the card. */
-  function detailUrl(sid) { return '/api/session?sid=' + encodeURIComponent(sid) + (pins.length ? '&pins=' + pins.map(encodeURIComponent).join(',') : ''); }
+  function liveUrl() { return '/api/live' + cardQuery().replace('&', '?'); }
+  /** What decides which sessions are in a card: the pins, and whether excluded helpers count. The panel asks with the same. */
+  function cardQuery() { return (pins.length ? '&pins=' + pins.map(encodeURIComponent).join(',') : '') + (prefs.withExcluded === true ? '&excluded=1' : ''); }
+  function detailUrl(sid) { return '/api/session?sid=' + encodeURIComponent(sid) + cardQuery(); }
 
   // ---------- incognito sessions ----------
   // Per chat (key: the root session id, shared with its forks and continued transcripts):
@@ -359,6 +360,7 @@
   /** The parts of the amount in the session panel. */
   function maskSplit(d) {
     d.valuePerPrompt = null; d.value = { masked: true };
+    if (d.excluded) d.excluded.valueUsd = HIDDEN;
     [d.main, d.sub].concat(d.models || []).forEach(function (x) { if (x) x.valueUsd = HIDDEN; });
   }
   /** Another session of a hidden project: shown as an incognito one with no text of its own. It keeps its keys (nothing shows them),
@@ -405,6 +407,7 @@
         d.links.children = (d.links.children || []).filter(linkOk);
       }
       if (maskHelpers(d)) maskSplit(d);
+      if (d.excluded && d.excluded.keys.some(function (k) { return incognito(k.root) || rowHidden(k); })) d.excluded.valueUsd = HIDDEN;
       // The tools of all that the panel counts, and a tool can be named after a project.
       if ((d.keys || []).some(function (k) { return incognito(k.root) || rowHidden(k); })) { d.tools = []; d.toolsHidden = true; }
     } else if (path === '/api/projects') {
@@ -825,7 +828,7 @@
   function forgetSession(d) {
     if (!window.confirm('Forget this session?\n\n' +
       'The dashboard deletes its title, project, branch, file names and links to its transcript, and the card goes away. ' +
-      'Older parts of the chat, and its ended forks and helpers, go with it, except pinned ones.\n\n' +
+      'Older parts of the chat, and its ended forks and helpers, go with it, except pinned ones.' + (d.excluded ? ' Sessions on the list of excluded sessions stay.' : '') + '\n\n' +
       'Tokens, times and amounts stay in your totals, under "Forgotten sessions".\n\n' +
       'You cannot undo this. Claude Code\'s own transcript is not deleted.')) return Promise.resolve();
     var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -1726,6 +1729,7 @@
     D.btnReport = h('button', { type: 'button', class: 'btn', title: 'Open the report for this session\'s time range, with the projects of all that it includes' }, 'Open in report');
     D.btnInc = h('button', { type: 'button', class: 'btn', 'aria-expanded': 'false', title: 'Show this session under another name, folder and amount' }, 'Incognito');
     D.btnForget = h('button', { type: 'button', class: 'btn d-forget' }, 'Forget…');
+    D.btnExcluded = h('button', { type: 'button', class: 'text-btn d-excluded' });
     buildIncognitoForm();
     D.again = h('button', { type: 'button', class: 'btn' }, 'Show this project again');
     D.againText = h('span', { text: 'Hidden because the project of another session is hidden.' });
@@ -1753,6 +1757,11 @@
     D.btnDiff.addEventListener('click', function () { if (detailSid) showDiffFor(detailSid); });
     D.btnReport.addEventListener('click', function () { if (detailData) openInReport(detailData); });
     D.btnForget.addEventListener('click', function () { if (detailData) forgetSession(detailData); });
+    D.btnExcluded.addEventListener('click', function () {
+      if (!detailData || !detailData.excluded) return;
+      prefs.withExcluded = !detailData.excluded.included; savePrefs();
+      livePoller.kick(); detailPoller.kick();
+    });
     [D.tTok, D.tVal].forEach(function (b) {
       b.addEventListener('click', function () {
         detailMode = b === D.tVal ? 'value' : 'tokens';
@@ -1966,8 +1975,10 @@
       p: d.project, b: d.branch, g: d.git, m: (d.models || []).map(function (x) { return shortModel(x.model); }), e: d.entry, st: d.startedAt, fs: d.firstStep,
       // With older transcripts, the active time is from the first one on, so the duration is too.
       dur: Math.round(Math.max(0, Math.max(num(d.lastActivity), num(d.lastStep)) - (num(d.parts) > 1 && d.firstStep ? Math.min(d.firstStep, num(d.startedAt)) : num(d.startedAt))) / 60000), a: Math.round(num(d.activeMs) / 60000), steps: d.steps, cwd: d.cwd, sid: d.sid,
+      ex: d.excluded ? [d.excluded.label, d.excluded.included, d.excluded.count, d.excluded.valueUsd] : null,
       lk: d.links || null, inc: d.incognito || null, ic: [num(d.parts) - 1, num(d.forks), num(hs.live) + num(hs.ended) - num(hs.apart)]
     }, function (m) {
+      var focused = document.activeElement === D.btnExcluded;
       clear(D.facts);
       factsRow(D.facts, 'Project', m.p || '–', m.cwd);
       factsRow(D.facts, 'Folder', (m.inc && !m.inc.realFolder ? m.inc.folder : shortPath(m.cwd)) || '–', m.cwd);
@@ -1990,7 +2001,15 @@
         factsRow(D.facts, c.kind === 'fork' ? 'Fork' : c.kind === 'helper' ? 'Helper' : 'Continued in', (c.name || String(c.sid).slice(0, 8)) + ', ' + fmtUsd(c.valueUsd));
       });
       var inc = ['older transcript', 'ended fork', 'helper'].map(function (w, i) { return m.ic[i] > 0 ? plural(m.ic[i], w) : ''; }).filter(Boolean);
-      factsRow(D.facts, 'Includes', inc.join(', '), 'As on the card: the amount, tokens, steps, prompts and tools count these too. The prompt cache, context, lines and files are of this transcript only.');
+      var counts = 'As on the card: the amount, tokens, steps, prompts and tools count these too. The prompt cache, context, lines and files are of this transcript only.';
+      var ex = m.ex && { text: m.ex[0] + ': ' + plural(m.ex[2], 'session') + ', ' + fmtUsd(m.ex[3]), on: m.ex[1] };
+      if (ex) {
+        setText(D.btnExcluded, ex.on ? 'Leave out' : 'Include');
+        D.btnExcluded.title = (ex.on ? 'Leave them out of the numbers of' : 'Count them in the numbers of') + ' this panel and of all cards. The plan gauges never count them.';
+      }
+      factsRow(D.facts, 'Includes', ex && ex.on ? [inc.join(', ') + ' (' + ex.text + ') ', D.btnExcluded] : inc.join(', '), counts);
+      if (ex && !ex.on) factsRow(D.facts, 'Not included', [ex.text + ' ', D.btnExcluded], 'This session started them, and they are on the list of excluded sessions.');
+      if (focused && ex) D.btnExcluded.focus({ preventScroll: true });
     });
 
     dsec('tiles', [d.valueUsd, d.raw, d.cacheHitRate, d.valuePerPrompt, d.prompts], function () {
@@ -3091,6 +3110,16 @@
   // =====================================================================
   // wiring
   // =====================================================================
+  /** Pins, incognito settings or the choice to include excluded sessions changed in another tab. */
+  function otherTabChanged(ev) {
+    if (ev.key === PRIVACY_KEY || ev.key === null) { privacy = loadPrivacy(); privacyChanged(); }
+    var before = cardQuery();
+    if (ev.key === PINS_KEY || ev.key === null) pins = loadPins();
+    // Only this one: the view, the dates and the sizes are of each tab.
+    if (ev.key === PREFS_KEY || ev.key === null) prefs.withExcluded = loadStore(window.localStorage, PREFS_KEY).withExcluded === true;
+    if (cardQuery() !== before) { livePoller.kick(); detailPoller.kick(); }
+  }
+
   function init() {
     initSplits();
     initPlanReset();
@@ -3137,13 +3166,7 @@
       }, 150);
     });
 
-    // Pins or incognito settings changed in another tab.
-    window.addEventListener('storage', function (ev) {
-      if (ev.key === PRIVACY_KEY || ev.key === null) { privacy = loadPrivacy(); privacyChanged(); }
-      if (ev.key !== PINS_KEY && ev.key !== null) return;
-      pins = loadPins();
-      livePoller.kick(); detailPoller.kick();
-    });
+    window.addEventListener('storage', otherTabChanged);
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden && view === 'live') { livePoller.kick(); feedPoller.kick(); diffPoller.kick(); detailPoller.kick(); }
     });

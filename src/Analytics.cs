@@ -830,9 +830,9 @@ namespace CcDash
         /// <summary>Everything the live view is made from, except the clock and the Git branch of a folder (GitInfo keeps that
         /// for 60 s anyway). What was read counts, not the state of the file: a file that cannot be read now then shows as
         /// changed when the read works again.</summary>
-        string LiveInputs(List<LiveSession> live, object planJob, List<string> pins, long now)
+        string LiveInputs(List<LiveSession> live, object planJob, List<string> pins, long now, bool withExcluded)
         {
-            var x = new List<object> { _run, S.Changes, LocalMidnight(now), pins.Count };
+            var x = new List<object> { _run, S.Changes, LocalMidnight(now), withExcluded, pins.Count };
             x.AddRange(pins);
             x.Add(live.Count);
             foreach (var l in live)
@@ -860,15 +860,17 @@ namespace CcDash
 
         public object Live(IEnumerable<string> pins, string version, long tick) => Live(pins, version, tick, Now());
 
-        /// <summary>now: the time to make the answer for. The cost follows the recent use, not the whole history: what is summed over
-        /// all time comes from Totals, the rest from the steps and events of a time range.</summary>
-        public object Live(IEnumerable<string> pins, string version, long tick, long now)
+        public object Live(IEnumerable<string> pins, string version, long tick, bool withExcluded) => Live(pins, version, tick, Now(), withExcluded);
+
+        /// <summary>now: the time to make the answer for. withExcluded: see GroupCards. The cost follows the recent use, not the
+        /// whole history: what is summed over all time comes from Totals, the rest from the steps and events of a time range.</summary>
+        public object Live(IEnumerable<string> pins, string version, long tick, long now, bool withExcluded = false)
         {
             var pinList = (pins ?? Enumerable.Empty<string>()).ToList();
             // Read once: the version and the answer must be about the same state.
             var live = ReadLiveSessions();
             var planJob = PlanJob();
-            var inputs = LiveInputs(live, planJob, pinList, now);
+            var inputs = LiveInputs(live, planJob, pinList, now, withExcluded);
             if (SameAnswer(version, inputs, tick)) return new { unchanged = true, version, now };
             long midnight = LocalMidnight(now);
             var liveBySid = live.GroupBy(l => l.Sid).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.UpdatedAt).First());
@@ -903,7 +905,7 @@ namespace CcDash
             CacheInfo Cache(string sid) => CacheState(Totals(sid)?.Cache, now);
             // A new array each time: the ones of the sessions are kept.
             double[] AddMix(double[] x, double[] y) => x == null ? y : y == null ? x : x.Zip(y, (p, q) => p + q).ToArray();
-            var cards = GroupCards(liveBySid, pinList, now);
+            var cards = GroupCards(liveBySid, pinList, now, withExcluded: withExcluded);
             (long raw, double value, long steps, long outLast5, long lastTs, string model, long ctx, long ctxTs, double[] mix) Combined(string sid, out int parts)
             {
                 var a = Agg(sid);
@@ -958,7 +960,9 @@ namespace CcDash
             var cardsLeft = cards.Recent.Where(x => !cards.Folded.Contains(x.Sid) && (cards.Excluded.Contains(x.Sid) || CardTotals(x.Sid, out _, out _).steps > 0))
                 .OrderByDescending(LastUse).ToList();
             var excludedCards = cardsLeft.Where(x => cards.Excluded.Contains(x.Sid)).ToList();
-            foreach (var m in cards.Ended.Where(x => cards.Pins.ContainsKey(x.Sid)).Concat(cardsLeft.Where(x => !cards.Excluded.Contains(x.Sid)).Take(RecentEndedMax))
+            // A card that includes excluded sessions stays past the limit: they are not in the list of the excluded ones then.
+            bool HoldsExcluded(string sid) => withExcluded && cards.Folds.TryGetValue(sid, out var list) && list.Any(cards.Excluded.Contains);
+            foreach (var m in cards.Ended.Where(x => cards.Pins.ContainsKey(x.Sid)).Concat(cardsLeft.Where(x => !cards.Excluded.Contains(x.Sid)).Where((x, i) => i < RecentEndedMax || HoldsExcluded(x.Sid)))
                          .Concat(excludedCards.Take(RecentEndedMax)))
             {
                 var a = CardTotals(m.Sid, out var eparts, out var eforks);
@@ -1054,17 +1058,19 @@ namespace CcDash
             public Func<string, string> NewestOf;
 
             /// <summary>An excluded session on a normal card: it is listed there, but adds nothing to the numbers.</summary>
-            public bool Apart(string sid, string card) => Excluded.Contains(sid) && !Excluded.Contains(card);
+            public bool Apart(string sid, string card) => !WithExcluded && Excluded.Contains(sid) && !Excluded.Contains(card);
+            public bool WithExcluded;
         }
 
-        /// <summary>also: a session to group as if it had a card, for one that is too old for the list.</summary>
-        CardGroups GroupCards(Dictionary<string, LiveSession> liveBySid, IEnumerable<string> pins, long now, string also = null)
+        /// <summary>also: a session to group as if it had a card, for one that is too old for the list. withExcluded: an excluded
+        /// helper counts in the card of the normal session that started it, as any other helper. The plan gauges never count it.</summary>
+        CardGroups GroupCards(Dictionary<string, LiveSession> liveBySid, IEnumerable<string> pins, long now, string also = null, bool withExcluded = false)
         {
             // Forks and continued chats. An ended older transcript folds into the card of the chat that continues it;
             // a fork keeps its own card with a label.
             var excluded = S.ExcludedSids();
             var (parents, heir) = Chats(excluded);
-            var g = new CardGroups { Excluded = excluded, Parents = parents };
+            var g = new CardGroups { Excluded = excluded, Parents = parents, WithExcluded = withExcluded };
             var continued = new HashSet<string>(heir.Keys);
             List<string> Parts(string sid)
             {
@@ -1117,7 +1123,7 @@ namespace CcDash
             // the user, or is pinned, keeps its own card. An excluded one that runs folds into a normal card too, but adds nothing to
             // its totals; when it has ended, it is in the list of the excluded ones.
             var host = new Dictionary<string, (string sid, bool helper)>();
-            bool SameList(string x, string y) => excluded.Contains(x) == excluded.Contains(y);
+            bool SameList(string x, string y) => excluded.Contains(x) == excluded.Contains(y) || (withExcluded && excluded.Contains(x));
             foreach (var l in liveBySid.Values)
                 if (l.Owner != null && liveBySid.ContainsKey(l.Owner) && !pinsBySid.ContainsKey(l.Sid) && StatusGroup(l.Status) != "waiting" && (SameList(l.Sid, l.Owner) || g.Apart(l.Sid, l.Owner)))
                     host[l.Sid] = (l.Owner, true);
@@ -1170,8 +1176,19 @@ namespace CcDash
             {
                 live = running.Count, working = running.Count(x => StatusGroup(x.Status) == "working"), ended = all.Count - running.Count, apart = all.Count(x => g.Apart(x, card)),
                 list = running.Take(20).Select(x => new { name = !string.IsNullOrEmpty(x.Name) ? x.Name : (S.Sessions.TryGetValue(x.Sid, out var hm) ? hm.Name : null) ?? "(untitled)", group = StatusGroup(x.Status) }).ToList(),
-                keys = KeysOf(liveBySid, all)
+                keys = KeysOf(liveBySid, all.SelectMany(g.Parts).Distinct())   // the amount has their older transcripts too
             };
+        }
+
+        /// <summary>The excluded sessions that a normal card counts, or could count. Null when there are none.</summary>
+        object ExcludedIn(string sid, CardGroups cards, Dictionary<string, LiveSession> liveBySid, List<string> pins, long now)
+        {
+            if (cards.Excluded.Count == 0 || cards.Excluded.Contains(sid)) return null;
+            var all = cards.WithExcluded ? cards : GroupCards(liveBySid, pins, now, sid, true);
+            var list = all.Folds.TryGetValue(sid, out var folds) ? folds.Where(cards.Excluded.Contains).ToList() : new List<string>();
+            if (list.Count == 0) return null;
+            var sids = list.SelectMany(all.Parts).Distinct().ToList();
+            return new { label = C.ExcludedSessionsLabel, included = cards.WithExcluded, count = list.Count, valueUsd = Math.Round(sids.Sum(x => Totals(x)?.Value ?? 0), 4), keys = KeysOf(liveBySid, sids) };
         }
 
         /// <summary>What the page needs to see whether one of these sessions is incognito or in a hidden project.</summary>
@@ -4272,9 +4289,9 @@ namespace CcDash
         /// <summary>
         /// Everything about one session: token and value split, cache, models, context growth, tools. Null if unknown. The amount,
         /// tokens, steps, prompts and tools are those of its card: with the older transcripts, ended forks and helpers in it. The
-        /// cache, context, compactions and edits are of this transcript only. pins: as in Live, they decide what has its own card.
+        /// cache, context, compactions and edits are of this transcript only. pins, withExcluded: as in Live, they decide what is in the card.
         /// </summary>
-        public object Session(string sid, IEnumerable<string> pins)
+        public object Session(string sid, IEnumerable<string> pins, bool withExcluded = false)
         {
             if (string.IsNullOrEmpty(sid)) return null;
             long now = Now();
@@ -4284,7 +4301,8 @@ namespace CcDash
             var allLive = ReadLiveSessions();
             var liveBySid = allLive.GroupBy(l => l.Sid).ToDictionary(x => x.Key, x => x.OrderByDescending(l => l.UpdatedAt).First());
             liveBySid.TryGetValue(sid, out var live);
-            var cards = GroupCards(liveBySid, pins ?? Enumerable.Empty<string>(), now, sid);
+            var pinList = (pins ?? Enumerable.Empty<string>()).ToList();
+            var cards = GroupCards(liveBySid, pinList, now, sid, withExcluded);
             var chat = cards.Parts(sid);
             var folds = cards.Folds.TryGetValue(sid, out var fl) ? fl.Where(x => !cards.Apart(x, sid)).ToList() : new List<string>();
             var members = new HashSet<string>(chat.Concat(folds.SelectMany(cards.Parts)));
@@ -4335,6 +4353,7 @@ namespace CcDash
                 sid, root = S.RootOf(sid), forgotten = m?.IsForgotten == true, live = live != null, pid = live?.Pid ?? 0, links = Links(sid, allLive),
                 // What the numbers include, and the transcript that shows this chat.
                 parts = chat.Count, forks = folds.Count(x => !cards.Helpers.Contains(x)), helpers = HelpersIn(cards, liveBySid, sid), keys = KeysOf(liveBySid, members.Where(x => x != sid)), newest = cards.NewestOf(sid),
+                excluded = ExcludedIn(sid, cards, liveBySid, pinList, now),
                 name = live?.Name ?? m?.Name ?? Store.ProjectName(cwd),
                 cwd, project = S.ProjectLabel(S.ProjCwd(sid, cwd)), projectKey = Store.ProjectKey(S.ProjCwd(sid, cwd)), cwdKey = Store.ProjectKey(cwd),
                 broadFolder = Store.IsBroadFolder(S.ProjCwd(sid, cwd), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)), git = InGitRepo(cwd), branch = BranchLabel(cwd, m?.Branch), entry = live?.Entry ?? m?.Entry,

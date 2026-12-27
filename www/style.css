@@ -315,6 +315,7 @@ button, input, select { font: inherit; color: inherit; }
 .d-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); gap: 4px 16px; margin: 12px 0 0; font-size: 12px; }
 .d-facts dt { color: var(--muted); }
 .d-facts dd { margin: 0; color: var(--fg2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.d-facts .d-excluded, .d-facts .d-excluded:hover { padding: 0; color: var(--accent); }
 .d-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
 .d-forget { margin-left: auto; }
 .d-inc { margin: 12px 0 0; padding: 12px; border: 1px solid var(--line2); border-radius: var(--r); display: flex; flex-direction: column; gap: 8px; font-size: 12px; }

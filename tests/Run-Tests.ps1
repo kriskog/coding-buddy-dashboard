@@ -2031,8 +2031,8 @@ Test-Case 'live: an older transcript folds into one continuation only' {
 }
 
 # The session panel must count what the card counts.
-function Assert-PanelIsCard($An, $Row, [string[]]$Pins = @()) {
-    $d = ConvertTo-Plain $An.Session($Row.sid, $Pins)
+function Assert-PanelIsCard($An, $Row, [string[]]$Pins = @(), [switch]$WithExcluded) {
+    $d = ConvertTo-Plain $An.Session($Row.sid, $Pins, $WithExcluded.IsPresent)
     Assert-Near $d.valueUsd $Row.valueUsd "panel of $($Row.sid): value" 1e-4
     Assert-Equal "$($d.steps) $($d.raw) $($d.parts) $($d.forks) $($d.outPerMin)" "$($Row.steps) $($Row.raw) $($Row.parts) $($Row.forks) $($Row.outPerMin)" "panel of $($Row.sid): steps, tokens, transcripts, forks, rate"
     Assert-Equal ($d.helpers | ConvertTo-Json -Depth 5 -Compress) ($Row.helpers | ConvertTo-Json -Depth 5 -Compress) "panel of $($Row.sid): helpers"
@@ -6778,7 +6778,7 @@ Test-Case 'live: the page keeps its data when nothing is new, and masks it again
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Skip-Test 'node not found' }
     $js = Get-Content -Raw (Join-Path $RepoRoot 'www\app.js')
     $mask = [regex]::Match($js, '(?s)  function privacyEntry\(root, sid\).*?(?=  // ---------- fetch ----------)').Value
-    $url = [regex]::Match($js, '  function liveUrl\(\).*').Value
+    $url = [regex]::Match($js, '(?s)  function liveUrl\(\).*?(?=  function detailUrl)').Value
     $poller = [regex]::Match($js, '(?s)  var pollers = \[\];.*?(?=  // ---------- view switching)').Value
     $live = [regex]::Match($js, '(?s)  // The live and feed answers that the page holds:.*?(?=  /\*\* Quiet status text)').Value
     $feed = [regex]::Match($js, '(?s)  // ----- feed -----.*?(?=  // ----- heat -----)').Value
@@ -6786,7 +6786,7 @@ Test-Case 'live: the page keeps its data when nothing is new, and masks it again
     $script = Join-Path (New-TempDir) 'held.js'
     [IO.File]::WriteAllText($script, @"
 var assert = require('assert');
-var HIDDEN = '-', privacy = {}, pins = [], authFailed = false, lastLive = null, detailData = null, lastReport = null, reportInit = false;
+var HIDDEN = '-', privacy = {}, prefs = {}, pins = [], authFailed = false, lastLive = null, detailData = null, lastReport = null, reportInit = false;
 var selectedProjects = [], sess = {}, serverStart = 0, clockOffset = 0, lastOkAt = 0, offline = null, lastDiffSig = '';
 var none = { kick: function () { } }, diffPoller = none, detailPoller = none;
 function num(v) { return typeof v === 'number' ? v : 0; }
@@ -9147,6 +9147,63 @@ Test-Case 'helpers: an ended excluded helper does not share the card of a normal
     foreach ($x in $r.sessions) { Assert-Near $x.valueUsd 1.86 "own value only: $($x.sid)" 1e-6 }
     Assert-Equal $r.excludedSummary.count 1 'counted as excluded'
 }
+Test-Case 'helpers: the numbers of a card can include the excluded helpers, and the plan gauges do not change' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    # MAIN started HELP (runs), DONE and NORM (ended). DONE started DEEP. ALONE is excluded, and nobody started it.
+    foreach ($x in 'MAIN', 'HELP', 'DONE', 'DEEP', 'NORM', 'ALONE') { Add-Lines (Get-TranscriptPath $e $x) @((New-StdStepLine -Sid $x -Ts ($now - $MS_MIN) -MsgId "ie$x")) }
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    [void]$s.SetHelperOf('DONE', 'MAIN'); [void]$s.SetHelperOf('DEEP', 'DONE'); [void]$s.SetHelperOf('NORM', 'MAIN')
+    Set-ExcludedSessions $e @('HELP', 'DONE', 'DEEP', 'ALONE')
+    $runner = Start-Headless '-NoProfile', '-Command', '"Start-Sleep 60"'
+    try {
+        Write-LiveSession $e 'main.json' $PID 'MAIN' 'idle' 'Main'
+        Write-LiveSession $e 'help.json' $runner.Id 'HELP' 'busy' 'play-1a' -NameSource 'derived'
+        $an = [CcDash.Analytics]::new($s); [string[]]$none = @()
+        $off = ConvertTo-Plain $an.Live($none, '', 1000, $now, $false); $on = ConvertTo-Plain $an.Live($none, '', 1000, $now, $true)
+        $main = { param($R) $R.sessions | Where-Object sid -EQ 'MAIN' }
+        Assert-Near (& $main $off).valueUsd (2 * 1.86) 'off: its own and the normal helper' 1e-6
+        Assert-Near (& $main $on).valueUsd (5 * 1.86) 'on: all that it started' 1e-6
+        Assert-Equal "$((& $main $on).helpers.live) $((& $main $on).helpers.ended) $((& $main $on).helpers.apart)" '1 3 0' 'on: all are counted helpers'
+        Assert-SetEqual @($on.sessions | ForEach-Object sid) @('MAIN', 'ALONE') 'on: no second card'
+        Assert-Equal "$($off.excludedSummary.count) $($on.excludedSummary.count)" '2 1' 'the list keeps those that are on no card'
+        Assert-Equal ($on.windows | ConvertTo-Json -Depth 9 -Compress) ($off.windows | ConvertTo-Json -Depth 9 -Compress) 'the gauges are the same'
+        Assert-Near $on.windows.fiveHour.valueUsd (2 * 1.86) 'fixture: the gauge has only the normal ones' 1e-6
+        Assert-True ($on.version -ne $off.version) 'an answer for the other choice is not "unchanged"'
+        Assert-PanelIsCard $an (& $main $off); Assert-PanelIsCard $an (& $main $on) -WithExcluded
+        foreach ($with in $false, $true) {
+            $x = (ConvertTo-Plain $an.Session('MAIN', $none, $with)).excluded
+            Assert-Equal "$($x.included) $($x.count) $($x.label)" "$with 3 Excluded" 'the panel says what it can include'
+            Assert-Near $x.valueUsd (3 * 1.86) 'and its value' 1e-6
+        }
+        foreach ($sid in 'HELP', 'ALONE', 'NORM') { Assert-Equal (ConvertTo-Plain $an.Session($sid, $none, $false)).excluded $null "nothing to include: $sid" }
+    }
+    finally { Stop-Tree $runner.Id; $runner.WaitForExit() }
+}
+Test-Case 'helpers: a card gives the folders of the older transcripts of its helpers, so the page can hide their amount' {
+    $e = New-TestEnv
+    $now = Get-NowMs; $t = $now - 3 * $MS_HOUR
+    Add-Lines (Get-TranscriptPath $e 'MAIN') @((New-StdStepLine -Sid 'MAIN' -Ts ($now - $MS_MIN) -MsgId 'okM'))
+    Add-Lines (Get-TranscriptPath $e 'O9' 'C--work-beta') @((New-UserLine -Sid O9 -Uuid o9u -Ts $t), (New-StdStepLine -Sid O9 -Ts ($t + 1000) -MsgId o9m -Cwd 'C:\work\beta'))
+    $s = New-LoadedStore $e; [void]$s.Scan($null)
+    Add-Lines (Get-TranscriptPath $e 'N9') @((New-UserLine -Sid O9 -Uuid o9u -Ts $t), (New-UserLine -Sid N9 -Uuid n9u -Ts ($now - 60000)), (New-StdStepLine -Sid N9 -Ts ($now - 50000) -MsgId n9m))
+    [void]$s.Scan($null); [void]$s.SetHelperOf('N9', 'MAIN')
+    Set-ExcludedSessions $e @('O9', 'N9')
+    $an = [CcDash.Analytics]::new($s)
+    $row = (ConvertTo-Plain $an.Live([string[]]@(), '', 1000, $now, $true)).sessions | Where-Object sid -EQ 'MAIN'
+    Assert-Near $row.valueUsd (3 * 1.86) 'fixture: the amount has both transcripts' 1e-6
+    Assert-True (@($row.helpers.keys | ForEach-Object projectKey) -contains 'c:\work\beta') 'the folder of the older one'
+}
+Test-Case 'helpers: a card that includes excluded sessions stays in the list past the limit' {
+    $e = New-TestEnv
+    $now = Get-NowMs
+    foreach ($x in 'MAIN', 'EXC') { Add-Lines (Get-TranscriptPath $e $x) @((New-StdStepLine -Sid $x -Ts ($now - 10 * $MS_HOUR) -MsgId "pl$x")) }
+    foreach ($i in 1..[CcDash.Analytics]::RecentEndedMax) { Add-Lines (Get-TranscriptPath $e "S$i") @((New-StdStepLine -Sid "S$i" -Ts ($now - $MS_HOUR) -MsgId "plS$i")) }
+    $s = New-LoadedStore $e; [void]$s.Scan($null); [void]$s.SetHelperOf('EXC', 'MAIN')
+    Set-ExcludedSessions $e @('EXC')
+    $has = { param([bool]$With) @((ConvertTo-Plain ([CcDash.Analytics]::new($s).Live([string[]]@(), '', 1000, $now, $With))).sessions | Where-Object sid -In 'MAIN', 'EXC' | ForEach-Object sid) -join ' ' }
+    Assert-Equal "$(& $has $false)|$(& $has $true)" 'EXC|MAIN' 'one of the two shows it'
+}
 Test-Case 'feed: a relative path of a tool belongs to the folder of its line, not of the session' {
     $e = New-TestEnv
     $t = (Get-NowMs) - 10 * $MS_MIN
@@ -10182,15 +10239,59 @@ openFromReport('B'); await reply({ sid: 'B' });
 assert.deepStrictEqual(opened, ['NEW', 'B']);
 '@
 }
-Test-Case 'server: the session panel gets the pins, so a pinned fork is not in it' {
+Test-Case 'page: the session panel offers to include excluded sessions, and the cards follow' {
+    Invoke-Page @'
+buildDetail(); detailSid = 'S';
+var kicks = []; livePoller.kick = function () { kicks.push(liveUrl()); }; detailPoller.kick = function () { kicks.push(detailUrl('S')); };
+var d = function (on) { return { sid: 'S', name: 'Tidy', valueUsd: 2, parts: 2, helpers: on ? { live: 0, ended: 3, apart: 0, list: [], keys: [] } : null,
+  excluded: { label: 'Elsewhere', included: on, count: 3, valueUsd: 5.5, keys: [{ root: 'X', projectKey: 'c:\\work\\x' }] } }; };
+renderDetail(applyPrivacy('/api/session', d(false)));
+assert.ok(/Not includedElsewhere: 3 sessions, \$5\.50 Include/.test(D.facts.textContent), D.facts.textContent);
+D.btnExcluded.click();
+assert.deepStrictEqual(kicks, ['/api/live?excluded=1', '/api/session?sid=S&excluded=1']);
+assert.strictEqual(JSON.parse(window.localStorage.getItem(PREFS_KEY)).withExcluded, true);
+renderDetail(applyPrivacy('/api/session', d(true)));
+assert.ok(/Includes1 older transcript, 3 helpers \(Elsewhere: 3 sessions, \$5\.50\) Leave out/.test(D.facts.textContent), D.facts.textContent);
+assert.ok(D.facts.textContent.indexOf('Not included') < 0);
+pins = ['P'];
+assert.strictEqual(liveUrl(), '/api/live?pins=P&excluded=1');
+D.btnExcluded.click();
+assert.strictEqual(liveUrl(), '/api/live?pins=P');
+// Another tab changed it: this one follows, and does not write the old choice back.
+kicks = []; window.localStorage.setItem(PREFS_KEY, JSON.stringify({ withExcluded: true, view: 'report' }));
+otherTabChanged({ key: PREFS_KEY }); otherTabChanged({ key: PREFS_KEY });
+assert.strictEqual(kicks.length, 2, 'asked once');
+assert.ok(prefs.withExcluded === true && prefs.view !== 'report');
+savePrefs(); assert.strictEqual(JSON.parse(window.localStorage.getItem(PREFS_KEY)).withExcluded, true);
+// Forget keeps them, and says so.
+var said = ''; window.confirm = function (x) { said = x; return false; };
+forgetSession(d(true)); assert.ok(/on the list of excluded sessions stay/.test(said));
+forgetSession({ sid: 'S' }); assert.ok(!/excluded sessions/.test(said));
+// The amount of an incognito one does not show here either, nor does one next to a hidden amount.
+privacy.X = { on: true, real: {} };
+assert.strictEqual(applyPrivacy('/api/session', d(false)).excluded.valueUsd, HIDDEN);
+delete privacy.X; privacy.S = { on: true, real: {} };
+assert.strictEqual(applyPrivacy('/api/session', d(false)).excluded.valueUsd, HIDDEN);
+delete privacy.S;
+renderDetail(Object.assign(d(false), { excluded: null }));
+assert.ok(D.facts.textContent.indexOf('Elsewhere') < 0);
+'@
+}
+Test-Case 'server: the session panel gets the pins and the choice to include excluded sessions' {
     $e = New-TestEnv
     $now = Get-NowMs
     Add-Lines (Get-TranscriptPath $e 'MP') @((New-TitleLine 'MP' 'Main'), (New-UserLine -Sid MP -Uuid mpu -Ts ($now - $MS_HOUR)), (New-StdStepLine -Sid MP -Ts ($now - 60000) -MsgId mpm))
     Add-Lines (Get-TranscriptPath $e 'FP') @((New-UserLine -Sid MP -Uuid mpu -Ts ($now - $MS_HOUR)), (New-TitleLine 'FP' 'Main (fork)'), (New-StdStepLine -Sid FP -Ts ($now - 50000) -MsgId fpm))
+    Add-Lines (Get-TranscriptPath $e 'XP') @((New-StdStepLine -Sid XP -Ts ($now - 40000) -MsgId xpm))
+    Set-ExcludedSessions $e @('XP')
     $web = Start-WebServer $e
     try {
+        [void]$web.store.Scan($null); [void]$web.store.SetHelperOf('XP', 'MP')
         $steps = { param($Query) ((Invoke-Web $web "/api/session?sid=MP$Query" -SignedIn).text | ConvertFrom-Json).steps }
         Assert-Equal "$(& $steps '') $(& $steps '&pins=FP')" '2 1' 'steps without and with the pin'
+        $x = { param($Query) ((Invoke-Web $web "/api/session?sid=MP$Query" -SignedIn).text | ConvertFrom-Json).excluded.included }
+        $n = { param($Query) @(((Invoke-Web $web "/api/live$Query" -SignedIn).text | ConvertFrom-Json).sessions | Where-Object sid -EQ 'MP')[0].steps }
+        Assert-Equal "$(& $x '') $(& $x '&excluded=1') $(& $n '') $(& $n '?excluded=1')" 'False True 2 3' 'the choice to include excluded sessions'
     }
     finally { Stop-WebServer $web }
 }

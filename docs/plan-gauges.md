@@ -50,6 +50,8 @@ Some sessions on this computer may not count towards this account's plan, for ex
 
 The option is off by default. The dashboard only reads the file, and reads it again when it changes. Listed sessions are left out of the 5-hour, weekly and per-model gauges. All other totals and the reports still include them. One that another session started is on that session's card while it runs, without its value. Ended ones are in a closed list of their own under the ended sessions, with the label as its heading.
 
+When a session started some of them, its session panel says what is not included, for example "Excluded: 3 sessions, $5.50". Click **Include** there to count them in the numbers of the cards and the panel, as normal helpers. Ended ones then move from the closed list to the card of the session that started them. The choice is for all cards in this browser, and **Leave out** undoes it. It never changes the gauges.
+
 When you change the list, the dashboard drops the 5-hour budgets of the windows in which a session that you added or removed was used, and the weekly budget. The next reading learns them again.
 
 A listed ID stays left out as long as it is in the file, also when you resume that session later.

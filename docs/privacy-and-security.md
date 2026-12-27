@@ -32,7 +32,7 @@ It does not read your Claude login. Only `Setup.ps1` changes your Claude Code se
 
 There are two ways to delete the text that the dashboard keeps about a session. Tokens, times, models and line counts stay in both, so your totals do not change. Neither can be undone.
 
-**One session.** Click an ended session, then **Forget…**. The card goes away, and the store keeps nothing about the session that says what it was: no title, project folder, branch, file names, transcript path or names of tools from connected servers. Older parts of the chat, and its ended forks and helpers, go with it, except those you pinned. A fork that stays keeps its own title, which can be the old title with "(fork)" behind it: forget the fork too if that says too much. In reports it counts under "Forgotten sessions".
+**One session.** Click an ended session, then **Forget…**. The card goes away, and the store keeps nothing about the session that says what it was: no title, project folder, branch, file names, transcript path or names of tools from connected servers. Older parts of the chat, and its ended forks and helpers, go with it, except those you pinned and those on your list of excluded sessions. A fork that stays keeps its own title, which can be the old title with "(fork)" behind it: forget the fork too if that says too much. In reports it counts under "Forgotten sessions".
 
 **By age.** Set `forgetAfterDays` in `config.local.json` and restart the dashboard:
 
