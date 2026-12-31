@@ -23,7 +23,7 @@ function Test-SameWindow($A, $B) { [Math]::Abs([long]$A['resetsAt'] - [long]$B['
 
 # ---------- the text of /usage ----------
 
-# Reset text as /usage prints it ("Mar 3, 9am", "Mar 3, 9:30pm", "11:10pm"), in the time zone it names
+# Reset text as /usage prints it ("Mar 3, 9am", "Mar 3, 9:30pm", "11:10pm", "Jan 5, 2027, 9am"), in the time zone it names
 # (IANA id), else local time. Returns Unix ms, or 0 when the text has another form.
 function ConvertFrom-ResetText([string]$text, [string]$zone, [DateTime]$nowUtc) {
     $tz = [TimeZoneInfo]::Local
@@ -34,9 +34,11 @@ function ConvertFrom-ResetText([string]$text, [string]$zone, [DateTime]$nowUtc) 
     $nowLocal = [TimeZoneInfo]::ConvertTimeFromUtc($nowUtc, $tz)
     $parsed = [DateTime]::MinValue
     $best = $null
-    # The text has no year: take the one that puts the time nearest to now. "Jan 2" read in late December is next year,
-    # "Dec 31" read just after midnight on January 1 is last year.
-    foreach ($year in ($nowLocal.Year - 1), $nowLocal.Year, ($nowLocal.Year + 1)) {
+    # Claude Code writes the year when it is not this one. Without it, take the year that puts the time nearest to now:
+    # "Jan 2" read in late December is next year, "Dec 31" read just after midnight on January 1 is last year.
+    $years = ($nowLocal.Year - 1), $nowLocal.Year, ($nowLocal.Year + 1)
+    if ($t -match '^(?<day>[a-z]+ \d{1,2}), (?<year>\d{4}), (?<time>.+)$') { $years = @($Matches['year']); $t = "$($Matches['day']), $($Matches['time'])" }
+    foreach ($year in $years) {
         if (-not [DateTime]::TryParseExact("$year $t", [string[]]@('yyyy MMM d, htt', 'yyyy MMM d, h:mmtt'), $inv, 'None', [ref]$parsed)) { continue }
         if ($null -eq $best -or ($parsed - $nowLocal).Duration() -lt ($best - $nowLocal).Duration()) { $best = $parsed }
     }
@@ -55,6 +57,7 @@ function ConvertFrom-ResetText([string]$text, [string]$zone, [DateTime]$nowUtc) 
 #   Current session: 12% used · 1h 5m of 5h · resets Mar 3, 9pm (UTC)
 #   Current week (all models): 34% used · day 2 of 7 · resets Mar 8, 9am (UTC)
 #   Current week (Fable): 45% used · resets Mar 8, 9am (UTC)
+# A reset in another year has the year: "resets Jan 5, 2027, 9am (UTC)".
 # Returns fiveHour and sevenDay (usedPct, resetsAt; null when not read), models (name, usedPct, resetsAt; 0: reset time
 # unknown) and unreadable: the names of the lines that are missing or have another form. A 5-hour or weekly line with 0 %
 # and no reset time is a window that has not started: it is null, but not unreadable.

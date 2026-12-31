@@ -5925,6 +5925,12 @@ Test-Case 'usage text: reset times at a year change, and times with no date' {
     Assert-Equal (ConvertFrom-ResetText '3am' 'UTC' $dec) (Get-Ms 2026 12 31 3) 'time only: tomorrow'
     Assert-Equal (ConvertFrom-ResetText '12am' 'UTC' $jan) (Get-Ms 2027 1 1) 'time only: a few minutes ago stays today'
     Assert-Equal (ConvertFrom-ResetText 'in 2 hours' 'UTC' $dec) 0 'another form'
+    # Claude Code writes the year when the reset is in another one.
+    Assert-Equal (ConvertFrom-ResetText 'Jan 5, 2027, 9am' 'UTC' $dec) (Get-Ms 2027 1 5 9) 'with a year'
+    Assert-Equal (ConvertFrom-ResetText 'Jan 5,  2027, 9:30 pm' 'Europe/Oslo' $dec) (Get-Ms 2027 1 5 20 30) 'with a year, minutes and a time zone'
+    Assert-Equal (ConvertFrom-ResetText 'Jan 5, 2029, 9am' 'UTC' $dec) (Get-Ms 2029 1 5 9) 'the year in the text counts, not the nearest one'
+    $u = ConvertFrom-UsageText "Current session: 5% used · resets Dec 30, 3pm (UTC)`nCurrent week (all models): 3% used · day 1 of 7 · resets Jan 5, 2027, 9am (UTC)`nCurrent week (Fable): 1% used · resets Jan 5, 2027, 9am (UTC)" $dec
+    Assert-Equal "$($u.unreadable -join ',')|$($u.sevenDay.usedPct)|$($u.sevenDay.resetsAt)|$($u.models[0].resetsAt)" "|3|$(Get-Ms 2027 1 5 9)|$(Get-Ms 2027 1 5 9)" 'the lines of a week that ends next year'
 }
 
 Test-Case 'reading rule: /usage renews an agreeing %, takes a higher or lower one, and keeps the exact reset time' {
